@@ -4,8 +4,8 @@ Shared skill definitions for every AI agent working on this project.
 
 ## How it works
 
-`.skills/` is the **single source of truth**. Each agent's skills directory is a
-link to it:
+`.skills/` is the **single source of truth**. Each agent directory holds a
+plain text file named `skills` whose content is the relative path to it:
 
 ```
 .skills/                    ← real directory, committed to git
@@ -16,25 +16,20 @@ link to it:
 ├── skill-creator/
 └── webapp-testing/
 
-.claude/skills    ──┐
-.cursor/skills    ──┼──→  .skills/
-.workbuddy/skills ──┤
-.agents/skills    ──┘
+.claude/skills      →  ../.skills/
+.cursor/skills      →  ../.skills/
+.workbuddy/skills   →  ../.skills/
+.agents/skills      →  ../.skills/
 ```
 
-Add a skill once under `.skills/` and every agent sees it.
+Each `skills` file is 11 bytes — just the path, no trailing newline:
 
-## Setup after a fresh clone
-
-The links are **not** committed — git cannot represent Windows junctions, and
-storing them as symlinks would break on checkout without Developer Mode. Run
-the setup script once:
-
-```bash
-./scripts/setup-skills.sh
+```
+../.skills/
 ```
 
-It is idempotent, so re-running is safe.
+Add a skill once under `.skills/` and every agent sees it. No setup step, no
+links to rebuild — the path files are ordinary tracked files.
 
 ## Available skills
 
@@ -110,15 +105,15 @@ description: Helps with development.
 | `license` | no | License reference |
 | `allowed-tools` | no | Comma-separated tool allowlist |
 
-## Why junctions, not symlinks
+## Adding another agent
 
-On Windows, creating a real symlink requires administrator rights or Developer
-Mode. This machine has neither. `ln -s` in Git Bash silently creates a **copy**
-instead — which would drift out of sync.
+Create the agent's directory and drop in a `skills` file pointing at the shared
+folder:
 
-Directory junctions (`mklink /J`) work without elevation and are transparent to
-every tool that reads the filesystem. The setup script uses them on Windows and
-relative symlinks elsewhere.
+```bash
+mkdir -p .newagent
+printf '../.skills/' > .newagent/skills
+```
 
 ## Attribution
 
