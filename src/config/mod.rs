@@ -56,6 +56,8 @@ pub struct ScanConfig {
     pub max_body_bytes: usize,
     /// Run the L1 rule engine.
     pub rules_enabled: bool,
+    /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
+    pub rules_dir: PathBuf,
     /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
     /// Score at or above which a payload is [`Verdict::Malicious`].
@@ -75,6 +77,7 @@ impl Default for ScanConfig {
         Self {
             max_body_bytes: 32 * 1024 * 1024,
             rules_enabled: true,
+            rules_dir: PathBuf::from("rules"),
             ai_enabled: false,
             block_threshold: 0.8,
             suspect_threshold: 0.3,

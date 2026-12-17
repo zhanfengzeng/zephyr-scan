@@ -41,6 +41,7 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "rules_enabled": scan.rules_enabled,
         "ai_enabled": scan.ai_enabled,
         "rules_loaded": pipeline::rules::rule_count(),
+        "rules_backend": pipeline::rules::backend(),
         "max_body_bytes": scan.max_body_bytes,
         "cache_enabled": state.settings.cache.enabled,
     }))

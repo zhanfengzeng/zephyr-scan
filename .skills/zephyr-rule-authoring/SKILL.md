@@ -10,11 +10,16 @@ version: 1.0.0
 
 | Layer | Location | Status |
 |---|---|---|
-| Built-in signatures | `src/pipeline/rules.rs` | Active now |
-| YARA corpus | `rules/xml_rules.yar`, `rules/hl7_rules.yar` | Loaded by yara-x from Phase 2 |
+| YARA corpus | `rules/xml_rules.yar`, `rules/hl7_rules.yar` | **Active** — compiled by yara-x at startup |
+| Built-in signatures | `src/pipeline/rules.rs` | Fallback when no corpus is loaded |
 
-Until Phase 2 lands, the built-in engine is what actually runs. The `.yar`
-files are the target format — keep them in sync with the built-in rules.
+The yara-x engine compiles every `*.yar` file in `scan.rules_dir` at startup.
+If compilation fails, the scanner logs a warning and falls back to the built-in
+set — it does not refuse to start. Check `GET /api/v1/status` →
+`rules_backend` to see which is active.
+
+Keep the two in sync: a rule that exists only in the built-in set will not fire
+in production, and vice versa.
 
 ## Built-in rule format
 

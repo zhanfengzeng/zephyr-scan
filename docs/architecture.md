@@ -104,8 +104,22 @@ fusion do not change when inference lands.
 ### 4. Rule matching (L1)
 
 Matched against raw bytes, so rules still fire on payloads the parser could not
-handle. The built-in engine in `rules.rs` is a placeholder for `yara-x`; the
-rule corpus in `rules/*.yar` is already written in YARA syntax.
+handle.
+
+Two backends:
+
+| Backend | When | Source |
+|---|---|---|
+| **yara-x** | `rules_dir` loads successfully | `rules/*.yar` |
+| **built-in** | fallback, or no corpus loaded | `src/pipeline/rules.rs` |
+
+The yara-x engine compiles every `*.yar` file in `scan.rules_dir` at startup.
+A corpus that fails to compile logs a warning and falls back to the built-in
+set — the scanner keeps running rather than refusing to start. The active
+backend is reported by `GET /api/v1/status` as `rules_backend`.
+
+Severity comes from each rule's `meta.severity`; `meta.description` becomes the
+finding message.
 
 ### 5. Verdict fusion
 

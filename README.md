@@ -35,7 +35,7 @@ seam is in place so Phase 3 only needs to drop in a model.
 | HTTP scan + management API | ✅ |
 | Pre-check (size, type, bomb guards) | ✅ |
 | XML / HL7 / JSON parser | ✅ |
-| Rule engine (L1) | ✅ built-in, yara-x in Phase 2 |
+| Rule engine (L1) | ✅ yara-x + built-in fallback |
 | Verdict fusion | ✅ |
 | Redis result cache | ✅ |
 | AI analyzer (L2) | 🚧 stub, Phase 3 |

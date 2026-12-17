@@ -33,6 +33,9 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 # --- parsing ---
 quick-xml = "0.37"
 
+# --- rule engine (L1) ---
+yara-x = "1.25"
+
 # --- file type identification ---
 infer = "0.19"
 

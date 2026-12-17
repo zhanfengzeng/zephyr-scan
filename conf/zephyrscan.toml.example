@@ -20,6 +20,8 @@ max_body_bytes = 33554432        # 32 MiB
 
 # L1 — signature / rule matching.
 rules_enabled = true
+# Directory of *.yar files, compiled by the yara-x backend at startup.
+rules_dir = "rules"
 
 # L2 — AI inference. Requires a model at `model_path`.
 ai_enabled = false

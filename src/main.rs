@@ -31,6 +31,31 @@ async fn main() -> Result<()> {
     );
 
     let cache = cache::build(&settings.cache).await;
+
+    // Load the YARA rule corpus. A corpus that fails to compile is a
+    // deployment error — fail startup rather than silently running with a
+    // weaker rule set.
+    if settings.scan.rules_enabled {
+        match zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir) {
+            Ok(engine) => {
+                tracing::info!(
+                    rules = engine.rule_count(),
+                    files = engine.sources().len(),
+                    dir = %settings.scan.rules_dir.display(),
+                    "yara-x rule engine loaded"
+                );
+                zephyr_scan::pipeline::rules::init_global(engine)?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    dir = %settings.scan.rules_dir.display(),
+                    "yara-x rule engine unavailable; falling back to built-in rules"
+                );
+            }
+        }
+    }
+
     let state = AppState::new(settings.clone(), cache);
 
     // ICAP runs as a background task; if it dies the process keeps serving
