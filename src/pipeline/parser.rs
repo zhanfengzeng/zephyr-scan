@@ -22,6 +22,25 @@ pub enum Format {
     Unknown,
 }
 
+/// A single extracted field: its path in the document and its text value.
+///
+/// Paths are dot-separated and format-specific:
+///
+/// | Format | Example |
+/// |---|---|
+/// | XML | `clinicalDocument.recordTarget.patientRole.patient.name.given` |
+/// | HL7 | `MSH.3`, `PID.5.1` |
+/// | JSON | `patient.name.given` |
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldValue {
+    /// Dot-separated path from the document root.
+    pub path: String,
+    /// Local field name (the last path segment).
+    pub name: String,
+    /// Text content, trimmed and length-capped.
+    pub value: String,
+}
+
 /// A normalized, engine-agnostic view of the payload.
 #[derive(Debug, Clone)]
 pub struct Parsed {
@@ -34,6 +53,25 @@ pub struct Parsed {
     pub max_depth: usize,
     /// Findings raised during parsing itself.
     pub findings: Vec<Finding>,
+    /// Concatenated text content, for AI tokenization. Length-capped.
+    pub text: String,
+    /// Structured field values, in document order.
+    pub values: Vec<FieldValue>,
+}
+
+impl Parsed {
+    /// An empty result for an unrecognised format.
+    fn empty(format: Format) -> Self {
+        Self {
+            format,
+            fields: Vec::new(),
+            node_count: 0,
+            max_depth: 0,
+            findings: Vec::new(),
+            text: String::new(),
+            values: Vec::new(),
+        }
+    }
 }
 
 /// Hard ceiling on nodes visited, independent of byte size. Guards against
@@ -43,6 +81,14 @@ const MAX_NODES: usize = 200_000;
 /// Hard ceiling on nesting depth.
 const MAX_DEPTH: usize = 128;
 
+/// Hard ceiling on extracted text, in bytes. Bounds memory when a document
+/// is mostly text rather than structure.
+const MAX_TEXT: usize = 4 * 1024 * 1024;
+
+/// Hard ceiling on a single field value, in bytes. A single enormous value
+/// is truncated rather than allowed to dominate the text budget.
+const MAX_VALUE: usize = 8 * 1024;
+
 /// Parse a request body into a [`Parsed`] view.
 pub fn parse(req: &ScanRequest) -> Result<Parsed, Error> {
     let format = detect_format(req);
@@ -50,13 +96,7 @@ pub fn parse(req: &ScanRequest) -> Result<Parsed, Error> {
         Format::Xml => parse_xml(&req.body),
         Format::Hl7 => parse_hl7(&req.body),
         Format::Json => parse_json(&req.body),
-        Format::Unknown => Ok(Parsed {
-            format,
-            fields: Vec::new(),
-            node_count: 0,
-            max_depth: 0,
-            findings: Vec::new(),
-        }),
+        Format::Unknown => Ok(Parsed::empty(format)),
     }
 }
 
@@ -116,6 +156,11 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
     let mut node_count: usize = 0;
     let mut buf = Vec::new();
 
+    // Element-name stack, used to build the path for each extracted value.
+    let mut stack: Vec<String> = Vec::new();
+    let mut values: Vec<FieldValue> = Vec::new();
+    let mut extracted = String::new();
+
     loop {
         let event = reader.read_event_into(&mut buf).map_err(|e| {
             Error::Parse(format!(
@@ -138,14 +183,53 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 check_element(&name, &mut findings);
-                fields.push(name);
+                fields.push(name.clone());
+                stack.push(name);
             }
             Event::Empty(ref e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 check_element(&name, &mut findings);
-                fields.push(name);
+                fields.push(name.clone());
+                // A self-closing element has no text, but its presence is
+                // still worth recording as an empty field.
+                let path = join_path(&stack, &name);
+                values.push(FieldValue {
+                    path,
+                    name,
+                    value: String::new(),
+                });
             }
-            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                stack.pop();
+            }
+            Event::Text(ref e) => {
+                let content = e.unescape().unwrap_or_default();
+                let content = content.trim();
+                if !content.is_empty() {
+                    append_text(&mut extracted, content);
+                    if let Some(name) = stack.last() {
+                        values.push(FieldValue {
+                            path: stack.join("."),
+                            name: name.clone(),
+                            value: truncate(content, MAX_VALUE),
+                        });
+                    }
+                }
+            }
+            Event::CData(ref e) => {
+                let content = String::from_utf8_lossy(e.as_ref()).trim().to_owned();
+                if !content.is_empty() {
+                    append_text(&mut extracted, &content);
+                    if let Some(name) = stack.last() {
+                        values.push(FieldValue {
+                            path: stack.join("."),
+                            name: name.clone(),
+                            value: truncate(&content, MAX_VALUE),
+                        });
+                    }
+                }
+            }
             Event::DocType(ref e) => {
                 // A DOCTYPE is not malicious by itself, but it is the vehicle
                 // for XXE and entity-expansion attacks, so always surface it.
@@ -175,7 +259,51 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
         node_count,
         max_depth,
         findings,
+        text: extracted,
+        values,
     })
+}
+
+/// Build a dot-separated path from the current stack plus a leaf name.
+fn join_path(stack: &[String], leaf: &str) -> String {
+    if stack.is_empty() {
+        leaf.to_owned()
+    } else {
+        format!("{}.{leaf}", stack.join("."))
+    }
+}
+
+/// Append text to the extraction buffer, respecting [`MAX_TEXT`].
+fn append_text(buf: &mut String, content: &str) {
+    if buf.len() >= MAX_TEXT {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+    let remaining = MAX_TEXT - buf.len();
+    if content.len() <= remaining {
+        buf.push_str(content);
+    } else {
+        // Truncate on a char boundary.
+        let mut end = remaining;
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&content[..end]);
+    }
+}
+
+/// Truncate a string to at most `max` bytes on a char boundary.
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 /// Flag element names that are dangerous in a healthcare/document context.
@@ -216,6 +344,8 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
     let mut fields = Vec::new();
     let mut findings = Vec::new();
     let mut node_count = 0usize;
+    let mut values: Vec<FieldValue> = Vec::new();
+    let mut extracted = String::new();
 
     for line in text.split(['\r', '\n']) {
         let line = line.trim();
@@ -229,8 +359,8 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
             )));
         }
 
-        let mut parts = line.split('|');
-        let seg = parts.next().unwrap_or_default();
+        let parts: Vec<&str> = line.split('|').collect();
+        let seg = parts.first().copied().unwrap_or_default();
         if seg.len() != 3 || !seg.chars().all(|c| c.is_ascii_alphanumeric()) {
             findings.push(Finding::new(
                 Engine::Parser,
@@ -240,6 +370,28 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
             ));
         }
         fields.push(seg.to_owned());
+
+        // HL7 field numbering is 1-based and segment-dependent:
+        //   MSH-1 is the field separator itself, so the first split part
+        //   after "MSH" is MSH-2.
+        //   Every other segment starts at SEG-1.
+        let is_msh = seg == "MSH";
+        let first_field = if is_msh { 2 } else { 1 };
+
+        for (idx, raw) in parts.iter().enumerate().skip(1) {
+            let value = raw.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let field_no = first_field + idx - 1;
+            let path = format!("{seg}.{field_no}");
+            append_text(&mut extracted, value);
+            values.push(FieldValue {
+                path,
+                name: seg.to_owned(),
+                value: truncate(value, MAX_VALUE),
+            });
+        }
     }
 
     Ok(Parsed {
@@ -248,6 +400,8 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
         node_count,
         max_depth: 1,
         findings,
+        text: extracted,
+        values,
     })
 }
 
@@ -257,7 +411,19 @@ fn parse_json(body: &[u8]) -> Result<Parsed, Error> {
 
     let mut fields = Vec::new();
     let mut node_count = 0usize;
-    let max_depth = walk_json(&value, 0, &mut fields, &mut node_count)?;
+    let mut values = Vec::new();
+    let mut extracted = String::new();
+    let mut path = Vec::new();
+
+    let max_depth = walk_json(
+        &value,
+        0,
+        &mut path,
+        &mut fields,
+        &mut values,
+        &mut extracted,
+        &mut node_count,
+    )?;
 
     Ok(Parsed {
         format: Format::Json,
@@ -265,13 +431,18 @@ fn parse_json(body: &[u8]) -> Result<Parsed, Error> {
         node_count,
         max_depth,
         findings: Vec::new(),
+        text: extracted,
+        values,
     })
 }
 
 fn walk_json(
     value: &serde_json::Value,
     depth: usize,
+    path: &mut Vec<String>,
     fields: &mut Vec<String>,
+    values: &mut Vec<FieldValue>,
+    extracted: &mut String,
     node_count: &mut usize,
 ) -> Result<usize, Error> {
     *node_count += 1;
@@ -287,15 +458,64 @@ fn walk_json(
         serde_json::Value::Object(map) => {
             for (k, v) in map {
                 fields.push(k.clone());
-                deepest = deepest.max(walk_json(v, depth + 1, fields, node_count)?);
+                path.push(k.clone());
+                deepest = deepest.max(walk_json(
+                    v,
+                    depth + 1,
+                    path,
+                    fields,
+                    values,
+                    extracted,
+                    node_count,
+                )?);
+                path.pop();
             }
         }
         serde_json::Value::Array(items) => {
-            for v in items {
-                deepest = deepest.max(walk_json(v, depth + 1, fields, node_count)?);
+            for (i, v) in items.iter().enumerate() {
+                path.push(i.to_string());
+                deepest = deepest.max(walk_json(
+                    v,
+                    depth + 1,
+                    path,
+                    fields,
+                    values,
+                    extracted,
+                    node_count,
+                )?);
+                path.pop();
             }
         }
-        _ => {}
+        // Scalars are the extractable values.
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                append_text(extracted, trimmed);
+                values.push(FieldValue {
+                    path: path.join("."),
+                    name: path.last().cloned().unwrap_or_default(),
+                    value: truncate(trimmed, MAX_VALUE),
+                });
+            }
+        }
+        serde_json::Value::Number(n) => {
+            let s = n.to_string();
+            append_text(extracted, &s);
+            values.push(FieldValue {
+                path: path.join("."),
+                name: path.last().cloned().unwrap_or_default(),
+                value: s,
+            });
+        }
+        serde_json::Value::Bool(b) => {
+            let s = b.to_string();
+            values.push(FieldValue {
+                path: path.join("."),
+                name: path.last().cloned().unwrap_or_default(),
+                value: s,
+            });
+        }
+        serde_json::Value::Null => {}
     }
     Ok(deepest)
 }
@@ -376,5 +596,159 @@ mod tests {
     #[test]
     fn malformed_xml_is_an_error() {
         assert!(parse(&req(Some("application/xml"), "<a><b></a>")).is_err());
+    }
+
+    // --- field value extraction -------------------------------------------
+
+    #[test]
+    fn xml_extracts_values_with_paths() {
+        let doc = "<patient><name><given>Jane</given><family>Doe</family></name></patient>";
+        let parsed = parse(&req(Some("application/xml"), doc)).unwrap();
+
+        let given = parsed
+            .values
+            .iter()
+            .find(|v| v.name == "given")
+            .expect("given should be extracted");
+        assert_eq!(given.path, "patient.name.given");
+        assert_eq!(given.value, "Jane");
+
+        let family = parsed
+            .values
+            .iter()
+            .find(|v| v.name == "family")
+            .expect("family should be extracted");
+        assert_eq!(family.path, "patient.name.family");
+        assert_eq!(family.value, "Doe");
+    }
+
+    #[test]
+    fn xml_concatenates_text_content() {
+        let doc = "<doc><a>hello</a><b>world</b></doc>";
+        let parsed = parse(&req(Some("application/xml"), doc)).unwrap();
+        assert_eq!(parsed.text, "hello world");
+    }
+
+    #[test]
+    fn xml_records_empty_elements() {
+        let parsed = parse(&req(Some("application/xml"), "<doc><empty/></doc>")).unwrap();
+        let empty = parsed
+            .values
+            .iter()
+            .find(|v| v.name == "empty")
+            .expect("empty element should be recorded");
+        assert_eq!(empty.path, "doc.empty");
+        assert_eq!(empty.value, "");
+    }
+
+    #[test]
+    fn xml_extracts_cdata() {
+        let doc = "<doc><![CDATA[raw <text> here]]></doc>";
+        let parsed = parse(&req(Some("application/xml"), doc)).unwrap();
+        assert!(parsed.text.contains("raw <text> here"));
+    }
+
+    #[test]
+    fn hl7_extracts_positional_fields() {
+        let msg = "MSH|^~\\&|SEND|FAC|RECV|FAC|20240101||ADT^A01|1|P|2.4\rPID|1||12345||DOE^JOHN";
+        let parsed = parse(&req(Some("application/hl7-v2"), msg)).unwrap();
+
+        // MSH-1 is the field separator, so the first split part is MSH-2.
+        let msh3 = parsed
+            .values
+            .iter()
+            .find(|v| v.path == "MSH.3")
+            .expect("MSH.3 should be extracted");
+        assert_eq!(msh3.value, "SEND");
+
+        let pid5 = parsed
+            .values
+            .iter()
+            .find(|v| v.path == "PID.5")
+            .expect("PID.5 should be extracted");
+        assert_eq!(pid5.value, "DOE^JOHN");
+    }
+
+    #[test]
+    fn hl7_concatenates_field_text() {
+        let msg = "MSH|^~\\&|SEND|FAC\rPID|1||12345";
+        let parsed = parse(&req(Some("application/hl7-v2"), msg)).unwrap();
+        assert!(parsed.text.contains("SEND"));
+        assert!(parsed.text.contains("12345"));
+    }
+
+    #[test]
+    fn json_extracts_values_with_paths() {
+        let doc = r#"{"patient":{"name":{"given":"Jane"}}}"#;
+        let parsed = parse(&req(Some("application/json"), doc)).unwrap();
+
+        let given = parsed
+            .values
+            .iter()
+            .find(|v| v.name == "given")
+            .expect("given should be extracted");
+        assert_eq!(given.path, "patient.name.given");
+        assert_eq!(given.value, "Jane");
+    }
+
+    #[test]
+    fn json_extracts_array_values() {
+        let doc = r#"{"tags":["alpha","beta"]}"#;
+        let parsed = parse(&req(Some("application/json"), doc)).unwrap();
+
+        let alpha = parsed
+            .values
+            .iter()
+            .find(|v| v.value == "alpha")
+            .expect("array element should be extracted");
+        assert_eq!(alpha.path, "tags.0");
+    }
+
+    #[test]
+    fn json_extracts_numbers_and_bools() {
+        let doc = r#"{"count":42,"active":true}"#;
+        let parsed = parse(&req(Some("application/json"), doc)).unwrap();
+
+        assert!(parsed
+            .values
+            .iter()
+            .any(|v| v.path == "count" && v.value == "42"));
+        assert!(parsed
+            .values
+            .iter()
+            .any(|v| v.path == "active" && v.value == "true"));
+    }
+
+    #[test]
+    fn long_values_are_truncated() {
+        let long = "x".repeat(MAX_VALUE + 1000);
+        let doc = format!("<doc><f>{long}</f></doc>");
+        let parsed = parse(&req(Some("application/xml"), &doc)).unwrap();
+
+        let field = parsed
+            .values
+            .iter()
+            .find(|v| v.name == "f")
+            .expect("field should be extracted");
+        assert_eq!(field.value.len(), MAX_VALUE);
+    }
+
+    #[test]
+    fn text_budget_is_enforced() {
+        // Many medium values that together exceed MAX_TEXT.
+        let mut doc = String::from("<doc>");
+        let chunk = "y".repeat(1000);
+        for _ in 0..(MAX_TEXT / 1000 + 100) {
+            doc.push_str(&format!("<f>{chunk}</f>"));
+        }
+        doc.push_str("</doc>");
+
+        let parsed = parse(&req(Some("application/xml"), &doc)).unwrap();
+        assert!(
+            parsed.text.len() <= MAX_TEXT,
+            "text length {} exceeds budget {}",
+            parsed.text.len(),
+            MAX_TEXT
+        );
     }
 }

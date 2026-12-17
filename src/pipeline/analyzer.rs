@@ -77,6 +77,8 @@ mod tests {
             node_count: 1,
             max_depth: 1,
             findings: Vec::new(),
+            text: String::new(),
+            values: Vec::new(),
         };
         assert!(analyze(&parsed).is_empty());
     }
