@@ -23,3 +23,12 @@ conf/zephyrscan.toml
 # OS
 .DS_Store
 Thumbs.db
+
+# Agent skill links — created by scripts/setup-skills.sh
+# .skills/ is the real source of truth and IS committed.
+# These are Windows junctions (or symlinks on Unix); git cannot represent
+# them correctly, so they are regenerated after each clone.
+.agents/skills
+.claude/skills
+.cursor/skills
+.workbuddy/skills
