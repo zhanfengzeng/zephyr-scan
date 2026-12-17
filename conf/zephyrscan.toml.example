@@ -26,6 +26,8 @@ rules_dir = "rules"
 # L2 — AI inference. Requires a model at `model_path`.
 ai_enabled = false
 model_path = "models/zephyrscan-v1.onnx"
+# Malicious probability at or above which the AI layer flags a payload.
+ai_threshold = 0.5
 
 # Verdict thresholds. `suspect_threshold` must not exceed `block_threshold`.
 block_threshold = 0.8

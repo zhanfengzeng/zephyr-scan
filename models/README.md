@@ -4,10 +4,19 @@ ONNX models used by the L2 AI analyzer.
 
 ## Status
 
-**No model ships with Phase 1.** `scan.ai_enabled` defaults to `false`, and
-`src/pipeline/analyzer.rs` is a stub. The pipeline, config and verdict fusion
-are already wired so that dropping a model in here and flipping the flag is
-the only integration step.
+**No trained model ships yet.** `scan.ai_enabled` defaults to `false`.
+
+A **placeholder** model can be generated to exercise the inference pipeline
+end to end:
+
+```bash
+pip install onnx
+python scripts/make_placeholder_model.py
+```
+
+It computes `sigmoid(mean(input_ids) / 1000)` — not a classifier, but it
+matches the contract and produces different outputs for different inputs, so
+the full path (load → tokenize → infer → verdict) can be verified.
 
 ## Expected file
 

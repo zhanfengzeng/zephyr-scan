@@ -56,6 +56,31 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Load the AI model. A model that fails to load must not fail open —
+    // the pipeline records the failure and runs degraded.
+    if settings.scan.ai_enabled {
+        match zephyr_scan::pipeline::analyzer::Analyzer::load(
+            &settings.scan.model_path,
+            settings.scan.ai_threshold,
+        ) {
+            Ok(analyzer) => {
+                tracing::info!(
+                    model = %settings.scan.model_path.display(),
+                    threshold = analyzer.threshold(),
+                    "AI analyzer loaded"
+                );
+                zephyr_scan::pipeline::analyzer::init_global(analyzer)?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    model = %settings.scan.model_path.display(),
+                    "AI model unavailable; running degraded"
+                );
+            }
+        }
+    }
+
     let state = AppState::new(settings.clone(), cache);
 
     // ICAP runs as a background task; if it dies the process keeps serving

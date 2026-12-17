@@ -98,8 +98,24 @@ and the pipeline continues to rule matching, which operates on raw bytes.
 
 ### 3. AI analysis (L2)
 
-Stubbed until Phase 3. The seam is in place so the pipeline, config and verdict
-fusion do not change when inference lands.
+Runs an ONNX classifier over the parsed payload. The model contract is fixed:
+
+| | |
+|---|---|
+| Input | `input_ids`, `int64`, shape `[batch, 512]` |
+| Output | `malicious_prob`, `float32`, shape `[batch, 1]`, range `0..1` |
+
+Tokenization is currently **byte-level** — each byte becomes its numeric value,
+padded with zeros and truncated to 512. This exists so the pipeline can be
+exercised before a real vocabulary is trained; Phase 3.2 replaces it with the
+tokenizer that ships alongside the trained model.
+
+A payload whose probability clears `scan.ai_threshold` produces a `critical`
+finding. Inference failures produce a `warn` finding rather than passing
+silently — the layer never fails open.
+
+The model is loaded once at startup and shared immutably. If loading fails, the
+scanner logs a warning and runs degraded; it does not refuse to start.
 
 ### 4. Rule matching (L1)
 

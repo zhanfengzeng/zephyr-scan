@@ -36,6 +36,9 @@ quick-xml = "0.37"
 # --- rule engine (L1) ---
 yara-x = "1.25"
 
+# --- AI inference (L2) ---
+ort = "2.0.0-rc.15"
+
 # --- file type identification ---
 infer = "0.19"
 

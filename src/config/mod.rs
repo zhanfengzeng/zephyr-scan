@@ -60,6 +60,8 @@ pub struct ScanConfig {
     pub rules_dir: PathBuf,
     /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
+    /// Malicious probability at or above which the AI layer flags a payload.
+    pub ai_threshold: f32,
     /// Score at or above which a payload is [`Verdict::Malicious`].
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
@@ -79,6 +81,7 @@ impl Default for ScanConfig {
             rules_enabled: true,
             rules_dir: PathBuf::from("rules"),
             ai_enabled: false,
+            ai_threshold: 0.5,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             model_path: PathBuf::from("models/zephyrscan-v1.onnx"),
