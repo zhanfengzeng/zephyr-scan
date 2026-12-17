@@ -56,6 +56,13 @@ impl Default for ServerConfig {
 pub struct ScanConfig {
     /// Hard cap on payload size. Anything larger is rejected outright.
     pub max_body_bytes: usize,
+    /// Run the pre-check stage. Off means payloads go straight to parsing.
+    pub precheck_enabled: bool,
+    /// Pre-check: reject payloads whose sniffed type contradicts the declared
+    /// Content-Type.
+    pub precheck_type_sniff: bool,
+    /// Pre-check: reject XML documents declaring DTD entities.
+    pub precheck_bomb_guard: bool,
     /// Run the L1 rule engine.
     pub rules_enabled: bool,
     /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
@@ -80,6 +87,9 @@ impl Default for ScanConfig {
     fn default() -> Self {
         Self {
             max_body_bytes: 32 * 1024 * 1024,
+            precheck_enabled: true,
+            precheck_type_sniff: true,
+            precheck_bomb_guard: true,
             rules_enabled: true,
             rules_dir: PathBuf::from("rules"),
             ai_enabled: false,

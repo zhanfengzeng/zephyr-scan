@@ -144,12 +144,14 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     let mut findings = Vec::new();
 
     // Stage 1 — pre-check. A rejection here is terminal.
-    if let Err(rejection) = precheck::check(req, cfg) {
-        return ScanReport::failed(
-            req.id.clone(),
-            &rejection.to_string(),
-            started.elapsed().as_millis() as u64,
-        );
+    if cfg.precheck_enabled {
+        if let Err(rejection) = precheck::check(req, cfg) {
+            return ScanReport::failed(
+                req.id.clone(),
+                &rejection.to_string(),
+                started.elapsed().as_millis() as u64,
+            );
+        }
     }
 
     // Stage 2 — parse. Parse failures are recorded, not fatal: an unparseable

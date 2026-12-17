@@ -10,8 +10,13 @@ use crate::Error;
 /// Guard the payload against size and shape abuse.
 ///
 /// Returns `Err(Error::Rejected(_))` when the payload must not be scanned.
+///
+/// Each guard is individually switchable via [`ScanConfig`]. The size limit is
+/// always enforced — it is the primary defence against resource exhaustion and
+/// is controlled by `max_body_bytes` rather than a boolean.
 pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
-    // 1. Size limit — the primary defence against resource exhaustion.
+    // 1. Size limit — always on. The primary defence against resource
+    //    exhaustion; raise max_body_bytes to relax it.
     if req.len() > cfg.max_body_bytes {
         return Err(Error::Rejected(format!(
             "payload of {} bytes exceeds limit of {} bytes",
@@ -27,17 +32,19 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
 
     // 3. Declared vs. actual type. A mismatch is not fatal on its own, but a
     //    declared XML/HL7 payload that sniffs as an archive is a red flag.
-    if let Some(declared) = &req.content_type {
-        if let Some(actual) = infer::get(&req.body) {
-            let declared_is_text = declared.starts_with("text/")
-                || declared.contains("xml")
-                || declared.contains("json")
-                || declared.contains("hl7");
-            if declared_is_text && !actual.mime_type().starts_with("text/") {
-                return Err(Error::Rejected(format!(
-                    "declared content-type {declared} but payload sniffs as {}",
-                    actual.mime_type()
-                )));
+    if cfg.precheck_type_sniff {
+        if let Some(declared) = &req.content_type {
+            if let Some(actual) = infer::get(&req.body) {
+                let declared_is_text = declared.starts_with("text/")
+                    || declared.contains("xml")
+                    || declared.contains("json")
+                    || declared.contains("hl7");
+                if declared_is_text && !actual.mime_type().starts_with("text/") {
+                    return Err(Error::Rejected(format!(
+                        "declared content-type {declared} but payload sniffs as {}",
+                        actual.mime_type()
+                    )));
+                }
             }
         }
     }
@@ -45,7 +52,7 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
     // 4. XML bomb guard: reject documents carrying a DTD with entity
     //    declarations. This is a byte-level heuristic that runs before the
     //    parser ever sees the document.
-    if looks_like_xml(&req.body) && has_dtd_entity(&req.body) {
+    if cfg.precheck_bomb_guard && looks_like_xml(&req.body) && has_dtd_entity(&req.body) {
         return Err(Error::Rejected(
             "XML document declares DTD entities (possible entity-expansion attack)".into(),
         ));
@@ -118,5 +125,43 @@ mod tests {
     fn empty_payload_passes() {
         let cfg = ScanConfig::default();
         assert!(check(&req(None, ""), &cfg).is_ok());
+    }
+
+    // --- switchable guards -------------------------------------------------
+
+    #[test]
+    fn bomb_guard_can_be_disabled() {
+        let cfg = ScanConfig {
+            precheck_bomb_guard: false,
+            ..Default::default()
+        };
+        let bomb =
+            r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><lolz>&lol;</lolz>"#;
+        assert!(check(&req(Some("application/xml"), bomb), &cfg).is_ok());
+    }
+
+    #[test]
+    fn type_sniff_can_be_disabled() {
+        let cfg = ScanConfig {
+            precheck_type_sniff: false,
+            ..Default::default()
+        };
+        // A ZIP header declared as XML would normally be rejected.
+        let zip_like = "PK\x03\x04not really xml";
+        assert!(check(&req(Some("application/xml"), zip_like), &cfg).is_ok());
+    }
+
+    #[test]
+    fn size_limit_is_always_enforced() {
+        // The size limit has no boolean switch — it is controlled by
+        // max_body_bytes and stays active even with every guard off.
+        let cfg = ScanConfig {
+            precheck_enabled: false,
+            precheck_type_sniff: false,
+            precheck_bomb_guard: false,
+            max_body_bytes: 4,
+            ..Default::default()
+        };
+        assert!(check(&req(None, "0123456789"), &cfg).is_err());
     }
 }

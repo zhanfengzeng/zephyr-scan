@@ -18,6 +18,12 @@ max_concurrency = 256
 # Hard cap on payload size. Larger payloads are rejected before parsing.
 max_body_bytes = 33554432        # 32 MiB
 
+# Pre-check stage. Each guard is individually switchable; the size limit is
+# always on and controlled by max_body_bytes.
+precheck_enabled = true
+precheck_type_sniff = true
+precheck_bomb_guard = true
+
 # L1 — signature / rule matching.
 rules_enabled = true
 # Directory of *.yar files, compiled by the yara-x backend at startup.
