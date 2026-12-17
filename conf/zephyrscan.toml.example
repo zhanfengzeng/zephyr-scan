@@ -1,0 +1,43 @@
+# ZephyrScan configuration example.
+#
+# Copy to `conf/zephyrscan.toml` and adjust. Every value shown here is the
+# built-in default, so an empty file is also valid.
+#
+# Environment variables override this file. Prefix `ZEPHYR_`, use `__` for
+# nesting: `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`.
+
+[server]
+# HTTP scan + management API.
+http_addr = "0.0.0.0:8080"
+# ICAP listener for proxy integration.
+icap_addr = "0.0.0.0:1344"
+# Maximum concurrent in-flight scans.
+max_concurrency = 256
+
+[scan]
+# Hard cap on payload size. Larger payloads are rejected before parsing.
+max_body_bytes = 33554432        # 32 MiB
+
+# L1 — signature / rule matching.
+rules_enabled = true
+
+# L2 — AI inference. Requires a model at `model_path`.
+ai_enabled = false
+model_path = "models/zephyrscan-v1.onnx"
+
+# Verdict thresholds. `suspect_threshold` must not exceed `block_threshold`.
+block_threshold = 0.8
+suspect_threshold = 0.3
+
+[cache]
+# Result caching. Disabled by default; enable once Redis is available.
+enabled = false
+url = "redis://127.0.0.1:6379"
+ttl_secs = 3600
+key_prefix = "zephyr"
+
+[logging]
+# "json" for production, "pretty" for local development.
+format = "json"
+# tracing env-filter directive.
+level = "info"
