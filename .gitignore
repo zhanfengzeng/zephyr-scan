@@ -1,0 +1,25 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Python (model training)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Models (large binaries, tracked separately)
+*.onnx
+
+# Config with secrets
+conf/zephyrscan.toml
+.env
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
