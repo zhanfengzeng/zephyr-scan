@@ -21,6 +21,8 @@ pub struct Settings {
     #[serde(default)]
     pub scan: ScanConfig,
     #[serde(default)]
+    pub llm: LlmConfig,
+    #[serde(default)]
     pub cache: CacheConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -85,6 +87,40 @@ impl Default for ScanConfig {
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             model_path: PathBuf::from("models/zephyrscan-v1.onnx"),
+        }
+    }
+}
+
+/// LLM (L3) deep-semantic analysis settings.
+///
+/// L3 is opt-in and slow (seconds). It exists for zero-day threats and
+/// social-engineering content that pattern matching cannot catch.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// Enable L3 analysis. Off by default.
+    pub enabled: bool,
+    /// OpenAI-compatible chat-completions endpoint.
+    pub endpoint: String,
+    /// API key. Read from `ZEPHYR_LLM__API_KEY` in preference to the file.
+    pub api_key: String,
+    /// Model name passed to the endpoint.
+    pub model: String,
+    /// Request timeout in seconds.
+    pub timeout_secs: u64,
+    /// Maximum characters of extracted text sent to the model.
+    pub max_input_chars: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 30,
+            max_input_chars: 8000,
         }
     }
 }
@@ -197,6 +233,9 @@ impl Settings {
         }
         if raw.get_table("scan").is_err() {
             self.scan = ScanConfig::default();
+        }
+        if raw.get_table("llm").is_err() {
+            self.llm = LlmConfig::default();
         }
         if raw.get_table("cache").is_err() {
             self.cache = CacheConfig::default();

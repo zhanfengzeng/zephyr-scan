@@ -73,7 +73,13 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
         }
     }
 
-    let report = pipeline::run(&req, &state.settings.scan);
+    // L3 LLM analysis is opt-in and slow; only the deep path performs
+    // network I/O.
+    let report = if state.settings.llm.enabled {
+        pipeline::run_deep(&req, &state.settings.scan, &state.settings.llm).await
+    } else {
+        pipeline::run(&req, &state.settings.scan)
+    };
 
     tracing::info!(
         id = %report.id,

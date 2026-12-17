@@ -33,6 +33,18 @@ ai_threshold = 0.5
 block_threshold = 0.8
 suspect_threshold = 0.3
 
+[llm]
+# L3 deep-semantic analysis. Opt-in and slow (seconds) — for zero-day
+# threats and social-engineering content that pattern matching cannot catch.
+enabled = false
+# Any OpenAI-compatible chat-completions endpoint.
+endpoint = "https://api.openai.com/v1/chat/completions"
+# Prefer ZEPHYR_LLM__API_KEY over putting the key in this file.
+api_key = ""
+model = "gpt-4o-mini"
+timeout_secs = 30
+max_input_chars = 8000
+
 [cache]
 # Result caching. Disabled by default; enable once Redis is available.
 enabled = false

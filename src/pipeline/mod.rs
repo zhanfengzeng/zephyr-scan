@@ -9,6 +9,7 @@
 //! 5. [`verdict`] — fuse all findings into a single decision.
 
 pub mod analyzer;
+pub mod llm;
 pub mod parser;
 pub mod precheck;
 pub mod rules;
@@ -188,6 +189,58 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
         elapsed_ms: started.elapsed().as_millis() as u64,
         cached: false,
     }
+}
+
+/// Run the pipeline with L3 LLM analysis enabled.
+///
+/// Runs the fast path (L1 + L2) first, then — if `llm.enabled` — asks the
+/// configured LLM to classify the extracted text. The LLM's findings are
+/// fused with the rest.
+///
+/// This is the only entry point that performs network I/O. Callers on the
+/// hot path should use [`run`] instead.
+pub async fn run_deep(
+    req: &ScanRequest,
+    cfg: &crate::config::ScanConfig,
+    llm_cfg: &crate::config::LlmConfig,
+) -> ScanReport {
+    let started = Instant::now();
+    let mut report = run(req, cfg);
+
+    if !llm_cfg.enabled {
+        return report;
+    }
+
+    // Re-parse to get the extracted text. The fast path already parsed once,
+    // but Parsed is not retained on the report.
+    let Ok(parsed) = parser::parse(req) else {
+        return report;
+    };
+
+    let analyzer = match llm::LlmAnalyzer::new(llm_cfg) {
+        Ok(a) => a,
+        Err(err) => {
+            report.findings.push(Finding::new(
+                Engine::Ai,
+                "llm.init_error",
+                Severity::Warn,
+                format!("LLM analyzer unavailable: {err}"),
+            ));
+            let (verdict, score) = verdict::fuse(&report.findings, cfg);
+            report.verdict = verdict;
+            report.score = score;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
+        }
+    };
+
+    report.findings.extend(analyzer.analyze(&parsed).await);
+
+    let (verdict, score) = verdict::fuse(&report.findings, cfg);
+    report.verdict = verdict;
+    report.score = score;
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
 }
 
 /// Minimal unique-id generator. Avoids pulling in `uuid` for a correlation id
