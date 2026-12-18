@@ -43,17 +43,46 @@ async fn main() -> Result<()> {
             }
         };
 
-        // Persistence (L2) is configured but not yet implemented — the
-        // backend lands in a follow-up. Log the intent so operators know
-        // the layer is pending.
-        if let Some(persistence) = &settings.cache.persistence {
-            tracing::warn!(
-                backend = ?persistence.backend_type,
-                "persistence cache configured but not yet implemented; running without L2"
-            );
-        }
+        // Persistence (L2) — MongoDB or a relational database.
+        let persistence: Option<std::sync::Arc<dyn cache::CacheStore>> = if let Some(cfg) =
+            &settings.cache.persistence
+        {
+            match cfg.backend_type {
+                zephyr_scan::config::PersistenceType::Mongodb => {
+                    match cache::mongo::MongoStore::connect(cfg).await {
+                        Ok(store) => {
+                            tracing::info!(url = %cfg.url, "mongodb persistence connected");
+                            Some(std::sync::Arc::new(store))
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "mongodb unavailable; running without L2");
+                            None
+                        }
+                    }
+                }
+                zephyr_scan::config::PersistenceType::Postgres
+                | zephyr_scan::config::PersistenceType::Mysql => {
+                    match cache::relational::RelationalStore::connect(cfg).await {
+                        Ok(store) => {
+                            tracing::info!(
+                                backend = ?cfg.backend_type,
+                                url = %cfg.url,
+                                "relational persistence connected"
+                            );
+                            Some(std::sync::Arc::new(store))
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "relational store unavailable; running without L2");
+                            None
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
 
-        cache::CacheManager::new(redis, None)
+        cache::CacheManager::new(redis, persistence)
     } else {
         tracing::info!("result cache disabled");
         cache::CacheManager::disabled()

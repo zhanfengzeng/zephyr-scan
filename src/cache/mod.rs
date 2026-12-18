@@ -12,7 +12,9 @@
 //! the report and verified on read, so a hash collision cannot serve a
 //! verdict computed for different content.
 
+pub mod mongo;
 pub mod redis;
+pub mod relational;
 
 use std::sync::Arc;
 
