@@ -1,14 +1,11 @@
-# Architecture
+# 架构设计
 
-## Overview
+## 概述
 
-ZephyrScan is a content-security scanning engine for structured documents —
-XML, HL7 v2 and JSON. It is **not** a general-purpose antivirus: it does not
-analyse PE/ELF binaries. Its job is to decide whether a document payload is
-safe to pass to a downstream system.
+ZephyrScan 是一个面向结构化文档的内容安全扫描引擎 —— 支持 XML、HL7 v2 和 JSON。它**不是**通用杀毒软件：不分析 PE/ELF 二进制文件。它的职责是判定一份文档载荷是否可以安全地传递给下游系统。
 
 ```
-  ICAP Client / HTTP Client
+  ICAP 客户端 / HTTP 客户端
           │
           ▼
   ┌─────────────────────────────────┐
@@ -23,11 +20,11 @@ safe to pass to a downstream system.
   │        ▼                        │
   │  ┌─────────────────────────┐    │
   │  │     Scan Pipeline       │    │
-  │  │  1. Pre-check           │    │
-  │  │  2. Parse               │    │
-  │  │  3. AI Analyze          │    │
-  │  │  4. Rule Match          │    │
-  │  │  5. Verdict             │    │
+  │  │  1. 预检                │    │
+  │  │  2. 解析                │    │
+  │  │  3. AI 分析             │    │
+  │  │  4. 规则匹配            │    │
+  │  │  5. 判定                │    │
   │  └────────────┬────────────┘    │
   │               │                 │
   │               ▼                 │
@@ -42,156 +39,127 @@ safe to pass to a downstream system.
   └─────────────────────────────────┘
 ```
 
-## Module map
+## 模块地图
 
-| Module | Path | Responsibility |
+| 模块 | 路径 | 职责 |
 |---|---|---|
-| ICAP server | `src/server/icap.rs` | RFC 3507 listener, RESPMOD/REQMOD/OPTIONS |
-| HTTP API | `src/server/http.rs` | Scan endpoint, health, status |
-| Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
-| Pre-check | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards |
-| Parser | `src/pipeline/parser.rs` | XML / HL7 / JSON structural extraction |
-| AI analyzer | `src/pipeline/analyzer.rs` | ONNX inference (Phase 3) |
-| Rule engine | `src/pipeline/rules.rs` | L1 signature matching |
-| Verdict | `src/pipeline/verdict.rs` | Finding fusion, thresholds |
-| Cache | `src/cache/` | Redis result cache, FNV-1a keying |
-| Config | `src/config/mod.rs` | Layered TOML + env loading |
-| Logging | `src/util/logger.rs` | Structured JSON / pretty output |
+| ICAP 服务 | `src/server/icap.rs` | RFC 3507 监听器，RESPMOD/REQMOD/OPTIONS |
+| HTTP API | `src/server/http.rs` | 扫描端点、健康检查、状态查询 |
+| 管线 | `src/pipeline/mod.rs` | 阶段编排，`ScanRequest`/`ScanReport` |
+| 预检 | `src/pipeline/precheck.rs` | 大小限制、类型嗅探、炸弹防护 |
+| 解析器 | `src/pipeline/parser.rs` | XML / HL7 / JSON 结构提取 |
+| AI 分析器 | `src/pipeline/analyzer.rs` | ONNX 推理（Phase 3） |
+| 规则引擎 | `src/pipeline/rules.rs` | L1 特征匹配 |
+| 判定 | `src/pipeline/verdict.rs` | 发现融合、阈值判定 |
+| 缓存 | `src/cache/` | Redis 结果缓存，FNV-1a 键生成 |
+| 配置 | `src/config/mod.rs` | 分层 TOML + 环境变量加载 |
+| 日志 | `src/util/logger.rs` | 结构化 JSON / 美化输出 |
 
-## Scan pipeline
+## 扫描管线
 
-Stages run in a fixed order. Each may append `Finding`s; none may short-circuit
-except pre-check, which is terminal on rejection.
+各阶段按固定顺序执行。每个阶段都可能追加 `Finding`；除预检外，任何阶段都不得短路 —— 预检在拒绝时是终态的。
 
-### 1. Pre-check
+### 1. 预检
 
-Cheap guards that run before any parsing:
+在任何解析之前运行的廉价防护：
 
-- **Size limit** — payloads above `scan.max_body_bytes` are rejected outright.
-- **Type consistency** — a payload declared as XML/HL7/JSON that sniffs as a
-  binary archive is rejected.
-- **DTD entity guard** — a byte-level heuristic that catches
-  `<!DOCTYPE ... <!ENTITY` before the parser sees the document.
+- **大小限制** —— 超过 `scan.max_body_bytes` 的载荷直接拒绝。
+- **类型一致性** —— 声明为 XML/HL7/JSON 但嗅探为二进制归档的载荷被拒绝。
+- **DTD 实体防护** —— 字节级启发式检测，在解析器看到文档之前捕获 `<!DOCTYPE ... <!ENTITY`。
 
-### 2. Parse
+### 2. 解析
 
-Produces a `Parsed` view: format, field names, node count, max depth, and any
-findings raised during parsing.
+产出一个 `Parsed` 视图：格式、字段名、节点数、最大深度，以及解析期间产生的任何发现。
 
-The parser is **non-validating**. It never resolves external entities and never
-fetches remote schemas. Constructs that would require either are reported as
-findings instead:
+解析器是**非验证型**的。它从不解析外部实体，也从不获取远程 schema。需要这两者的构造会被报告为发现：
 
-| Construct | Rule id | Severity |
+| 构造 | 规则 id | 严重度 |
 |---|---|---|
 | `<!DOCTYPE ... SYSTEM/PUBLIC` | `xml.doctype` | critical |
-| `<!DOCTYPE ...>` (internal only) | `xml.doctype` | warn |
+| `<!DOCTYPE ...>`（仅内部） | `xml.doctype` | warn |
 | `<xsl:stylesheet>` | `xml.xslt.stylesheet` | critical |
 | `<xi:include>` | `xml.xinclude` | warn |
 | `<script>` / `<object>` / `<embed>` | `xml.active_content` | critical |
 
-Two hard ceilings bound pathological input independently of byte size:
-`MAX_NODES = 200_000` and `MAX_DEPTH = 128`.
+两个硬性上限独立于字节大小约束病态输入：`MAX_NODES = 200_000` 和 `MAX_DEPTH = 128`。
 
-A parse failure is **not** fatal — it is recorded as a `parser.failed` finding
-and the pipeline continues to rule matching, which operates on raw bytes.
+解析失败**不是**致命的 —— 它被记录为 `parser.failed` 发现，管线继续进入规则匹配阶段，该阶段操作原始字节。
 
-### 3. AI analysis (L2)
+### 3. AI 分析（L2）
 
-Runs an ONNX classifier over the parsed payload. The model contract is fixed:
+对解析后的载荷运行 ONNX 分类器。模型契约是固定的：
 
 | | |
 |---|---|
-| Input | `input_ids`, `int64`, shape `[batch, 512]` |
-| Output | `malicious_prob`, `float32`, shape `[batch, 1]`, range `0..1` |
+| 输入 | `input_ids`，`int64`，形状 `[batch, 512]` |
+| 输出 | `malicious_prob`，`float32`，形状 `[batch, 1]`，范围 `0..1` |
 
-Tokenization is currently **byte-level** — each byte becomes its numeric value,
-padded with zeros and truncated to 512. This exists so the pipeline can be
-exercised before a real vocabulary is trained; Phase 3.2 replaces it with the
-tokenizer that ships alongside the trained model.
+分词目前是**字节级**的 —— 每个字节变成其数值，用零填充并截断到 512。这样设计是为了在真实词表训练完成之前就能跑通管线；Phase 3.2 会替换为随训练模型一起发布的分词器。
 
-A payload whose probability clears `scan.ai_threshold` produces a `critical`
-finding. Inference failures produce a `warn` finding rather than passing
-silently — the layer never fails open.
+概率超过 `scan.ai_threshold` 的载荷会产生一个 `critical` 发现。推理失败产生 `warn` 发现而非静默放行 —— 该层从不 fail-open。
 
-The model is loaded once at startup and shared immutably. If loading fails, the
-scanner logs a warning and runs degraded; it does not refuse to start.
+模型在启动时加载一次并不可变共享。如果加载失败，扫描器记录警告并以降级模式运行；它不会拒绝启动。
 
-### 4. Rule matching (L1)
+### 4. 规则匹配（L1）
 
-Matched against raw bytes, so rules still fire on payloads the parser could not
-handle.
+针对原始字节匹配，因此规则仍能在解析器无法处理的载荷上触发。
 
-Two backends:
+两个后端：
 
-| Backend | When | Source |
+| 后端 | 何时使用 | 来源 |
 |---|---|---|
-| **yara-x** | `rules_dir` loads successfully | `rules/*.yar` |
-| **built-in** | fallback, or no corpus loaded | `src/pipeline/rules.rs` |
+| **yara-x** | `rules_dir` 加载成功 | `rules/*.yar` |
+| **内置** | 回退，或未加载规则库 | `src/pipeline/rules.rs` |
 
-The yara-x engine compiles every `*.yar` file in `scan.rules_dir` at startup.
-A corpus that fails to compile logs a warning and falls back to the built-in
-set — the scanner keeps running rather than refusing to start. The active
-backend is reported by `GET /api/v1/status` as `rules_backend`.
+yara-x 引擎在启动时编译 `scan.rules_dir` 中的每个 `*.yar` 文件。编译失败的规则库会记录警告并回退到内置规则集 —— 扫描器继续运行而非拒绝启动。当前生效的后端由 `GET /api/v1/status` 以 `rules_backend` 字段报告。
 
-Severity comes from each rule's `meta.severity`; `meta.description` becomes the
-finding message.
+严重度来自每条规则的 `meta.severity`；`meta.description` 成为发现消息。
 
-### 5. Verdict fusion
+### 5. 判定融合
 
-Findings are weighted by severity and normalized into a `0.0..=1.0` score:
+发现按严重度加权并归一化为 `0.0..=1.0` 分数：
 
-| Severity | Weight |
+| 严重度 | 权重 |
 |---|---|
 | `info` | 0.1 |
 | `warn` | 0.4 |
 | `critical` | 1.0 |
 
-A single `critical` finding is decisive — the verdict is `malicious` regardless
-of score. Otherwise the score is compared against `scan.block_threshold` and
-`scan.suspect_threshold`.
+单个 `critical` 发现是决定性的 —— 无论分数如何，判定为 `malicious`。否则分数与 `scan.block_threshold` 和 `scan.suspect_threshold` 比较。
 
-## Fail-closed
+## 故障关闭（Fail-closed）
 
-The engine **never fails open**:
+引擎**从不 fail-open**：
 
-- A stage error produces `Verdict::Error`, which blocks.
-- `ScanReport::is_blocking()` returns `true` for anything that is not
-  explicitly `Clean`.
-- A cache failure degrades to a fresh scan, never to a cached wrong answer.
-- A missing AI model produces a `warn` finding and a degraded run, not a
-  silent pass.
+- 阶段错误产生 `Verdict::Error`，即拦截。
+- `ScanReport::is_blocking()` 对任何非明确 `Clean` 的结果返回 `true`。
+- 缓存失败降级为重新扫描，绝不降级为缓存的错误答案。
+- 缺失 AI 模型产生 `warn` 发现和降级运行，而非静默放行。
 
-The one deliberate exception: an unavailable Redis is treated as a performance
-problem, not a correctness problem. The scan still runs.
+唯一刻意的例外：Redis 不可用被视为性能问题，而非正确性问题。扫描仍然运行。
 
-## Logging and redaction
+## 日志与脱敏
 
-Logs are structured JSON in production. **Payload bytes never reach the log.**
-Log identifiers, sizes, verdicts and rule ids — never content. This matters
-because payloads routinely carry patient data.
+生产环境日志为结构化 JSON。**载荷字节永不进入日志。** 记录标识符、大小、判定和规则 id —— 绝不记录内容。这一点很重要，因为载荷经常携带患者数据。
 
-## Caching
+## 缓存
 
-Cache keys are `{prefix}:scan:{fnv1a(body)}`. FNV-1a is used because it is
-stable across processes and restarts. Collisions are possible in principle; the
-consequence is a stale verdict for a different payload, so the TTL is kept
-short (default 1 hour).
+缓存键为 `{prefix}:scan:{fnv1a(body)}`。使用 FNV-1a 是因为它跨进程和重启稳定。理论上可能发生碰撞；后果是对另一份载荷返回过期判定，因此 TTL 保持较短（默认 1 小时）。
 
-## Performance targets
+## 性能目标
 
-| Metric | Target |
+| 指标 | 目标 |
 |---|---|
-| 10 MB file scan | ≤ 1 s (L1+L2) |
-| Concurrent connections | ≥ 100 |
-| Memory (excl. model) | ≤ 512 MB |
-| Model size | ≤ 100 MB (ONNX) |
+| 10 MB 文件扫描 | ≤ 1 s（L1+L2） |
+| 并发连接数 | ≥ 100 |
+| 内存（不含模型） | ≤ 512 MB |
+| 模型大小 | ≤ 100 MB（ONNX） |
 
-## Roadmap
+## 路线图
 
-| Phase | Scope |
+| 阶段 | 范围 |
 |---|---|
-| 1 | Skeleton, ICAP/HTTP, rule engine, basic scanning |
-| 2 | yara-x backend, full XML/HL7 parsing, verdict tuning |
-| 3 | Dataset, ONNX model, inference integration |
-| 4 | Redis cache, audit logging, config, docs, benchmarks |
+| 1 | 骨架、ICAP/HTTP、规则引擎、基础扫描 |
+| 2 | yara-x 后端、完整 XML/HL7 解析、判定调优 |
+| 3 | 数据集、ONNX 模型、推理集成 |
+| 4 | Redis 缓存、审计日志、配置、文档、基准测试 |

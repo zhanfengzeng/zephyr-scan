@@ -1,4 +1,4 @@
-//! Redis cache store (L1).
+//! Redis 缓存存储（L1）。
 
 use async_trait::async_trait;
 use redis::aio::ConnectionManager;
@@ -8,29 +8,29 @@ use crate::cache::{CacheStore, CachedEntry};
 use crate::config::RedisConfig;
 use crate::{Error, Result};
 
-/// A Redis-backed cache store.
+/// Redis 支持的缓存存储。
 pub struct RedisStore {
     conn: ConnectionManager,
     ttl_secs: u64,
 }
 
 impl RedisStore {
-    /// Connect to Redis and verify the connection is usable.
+    /// 连接 Redis 并验证连接可用。
     pub async fn connect(cfg: &RedisConfig) -> Result<Self> {
         let client = redis::Client::open(cfg.url.as_str())
-            .map_err(|e| Error::Cache(format!("invalid redis url: {e}")))?;
+            .map_err(|e| Error::Cache(format!("无效的 redis url：{e}")))?;
 
         let mut conn = client
             .get_connection_manager()
             .await
-            .map_err(|e| Error::Cache(format!("redis connect failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("redis 连接失败：{e}")))?;
 
-        // Round-trip a PING so a misconfigured URL fails at startup rather
-        // than on the first scan.
+        // 往返一次 PING，让配置错误的 URL 在启动时失败，
+        // 而不是在第一次扫描时。
         let _: String = redis::cmd("PING")
             .query_async(&mut conn)
             .await
-            .map_err(|e| Error::Cache(format!("redis ping failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("redis ping 失败：{e}")))?;
 
         Ok(Self {
             conn,
@@ -46,12 +46,12 @@ impl CacheStore for RedisStore {
         let raw: Option<String> = conn
             .get(key)
             .await
-            .map_err(|e| Error::Cache(format!("redis get failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("redis get 失败：{e}")))?;
 
         match raw {
             Some(json) => {
                 let entry: CachedEntry = serde_json::from_str(&json)
-                    .map_err(|e| Error::Cache(format!("cached entry is corrupt: {e}")))?;
+                    .map_err(|e| Error::Cache(format!("缓存条目损坏：{e}")))?;
                 Ok(Some(entry))
             }
             None => Ok(None),
@@ -60,12 +60,12 @@ impl CacheStore for RedisStore {
 
     async fn set(&self, key: &str, entry: &CachedEntry) -> Result<()> {
         let json = serde_json::to_string(entry)
-            .map_err(|e| Error::Cache(format!("serialize entry failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("序列化条目失败：{e}")))?;
 
         let mut conn = self.conn.clone();
         conn.set_ex::<_, _, ()>(key, json, self.ttl_secs)
             .await
-            .map_err(|e| Error::Cache(format!("redis set failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("redis set 失败：{e}")))?;
 
         Ok(())
     }

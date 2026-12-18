@@ -1,17 +1,17 @@
-//! MongoDB persistence store (L2).
+//! MongoDB 持久化存储（L2）。
 //!
-//! Documents are stored in a single collection with the shape:
+//! 文档存储在单个集合中，结构如下：
 //!
 //! ```javascript
 //! {
-//!     _id: "sha256...",           // cache key
-//!     payload_hash: "sha256...",  // verified on read
+//!     _id: "sha256...",           // 缓存键
+//!     payload_hash: "sha256...",  // 读取时校验
 //!     report: { ... },            // ScanReport
 //!     created_at: ISODate("...")
 //! }
 //! ```
 //!
-//! Indexes are created on `created_at` for time-range queries and cleanup.
+//! 在 `created_at` 上创建索引，用于时间范围查询和清理。
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -24,17 +24,17 @@ use crate::cache::{CacheStore, CachedEntry};
 use crate::config::PersistenceConfig;
 use crate::{Error, Result};
 
-/// A MongoDB-backed persistence store.
+/// MongoDB 支持的持久化存储。
 pub struct MongoStore {
     collection: Collection<Document>,
 }
 
 impl MongoStore {
-    /// Connect and ensure indexes exist.
+    /// 连接并确保索引存在。
     pub async fn connect(cfg: &PersistenceConfig) -> Result<Self> {
         let client = Client::with_uri_str(&cfg.url)
             .await
-            .map_err(|e| Error::Cache(format!("mongodb connect failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb 连接失败：{e}")))?;
 
         let database = client
             .default_database()
@@ -46,7 +46,7 @@ impl MongoStore {
         Ok(store)
     }
 
-    /// Create the indexes used for time-range queries.
+    /// 创建时间范围查询使用的索引。
     async fn ensure_indexes(&self) -> Result<()> {
         let index = IndexModel::builder()
             .keys(doc! { "created_at": 1 })
@@ -56,14 +56,14 @@ impl MongoStore {
         self.collection
             .create_index(index)
             .await
-            .map_err(|e| Error::Cache(format!("mongodb index creation failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb 索引创建失败：{e}")))?;
 
         Ok(())
     }
 
-    /// Query entries created within a time range.
+    /// 查询时间范围内创建的条目。
     ///
-    /// Used for audit and cleanup. Returns entries ordered oldest first.
+    /// 用于审计和清理。返回按最旧优先排序的条目。
     pub async fn query_by_time(
         &self,
         from: DateTime<Utc>,
@@ -81,13 +81,13 @@ impl MongoStore {
             .find(filter)
             .sort(doc! { "created_at": 1 })
             .await
-            .map_err(|e| Error::Cache(format!("mongodb query failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb 查询失败：{e}")))?;
 
         let mut entries = Vec::new();
         while let Some(doc) = cursor
             .try_next()
             .await
-            .map_err(|e| Error::Cache(format!("mongodb cursor failed: {e}")))?
+            .map_err(|e| Error::Cache(format!("mongodb 游标失败：{e}")))?
         {
             entries.push(document_to_entry(doc)?);
         }
@@ -95,7 +95,7 @@ impl MongoStore {
         Ok(entries)
     }
 
-    /// Delete entries older than a cutoff. Returns the number removed.
+    /// 删除早于截止时间的条目。返回删除的数量。
     pub async fn purge_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64> {
         let filter = doc! {
             "created_at": {
@@ -107,32 +107,32 @@ impl MongoStore {
             .collection
             .delete_many(filter)
             .await
-            .map_err(|e| Error::Cache(format!("mongodb purge failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb 清理失败：{e}")))?;
 
         Ok(result.deleted_count)
     }
 }
 
-/// Convert a stored document into a [`CachedEntry`].
+/// 将存储的文档转换为 [`CachedEntry`]。
 fn document_to_entry(doc: Document) -> Result<CachedEntry> {
     let payload_hash = doc
         .get_str("payload_hash")
-        .map_err(|e| Error::Cache(format!("document missing payload_hash: {e}")))?
+        .map_err(|e| Error::Cache(format!("文档缺少 payload_hash：{e}")))?
         .to_owned();
 
     let report_bson = doc
         .get("report")
-        .ok_or_else(|| Error::Cache("document missing report".into()))?;
+        .ok_or_else(|| Error::Cache("文档缺少 report".into()))?;
 
     let report: crate::pipeline::ScanReport = mongodb::bson::from_bson(report_bson.clone())
-        .map_err(|e| Error::Cache(format!("stored report is corrupt: {e}")))?;
+        .map_err(|e| Error::Cache(format!("存储的报告损坏：{e}")))?;
 
     let created_at = doc
         .get_datetime("created_at")
-        .map_err(|e| Error::Cache(format!("document missing created_at: {e}")))?
+        .map_err(|e| Error::Cache(format!("文档缺少 created_at：{e}")))?
         .timestamp_millis();
     let created_at = DateTime::from_timestamp_millis(created_at)
-        .ok_or_else(|| Error::Cache("created_at out of range".into()))?;
+        .ok_or_else(|| Error::Cache("created_at 超出范围".into()))?;
 
     Ok(CachedEntry {
         payload_hash,
@@ -148,7 +148,7 @@ impl CacheStore for MongoStore {
             .collection
             .find_one(doc! { "_id": key })
             .await
-            .map_err(|e| Error::Cache(format!("mongodb get failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb get 失败：{e}")))?;
 
         match doc {
             Some(doc) => Ok(Some(document_to_entry(doc)?)),
@@ -158,7 +158,7 @@ impl CacheStore for MongoStore {
 
     async fn set(&self, key: &str, entry: &CachedEntry) -> Result<()> {
         let report_bson = mongodb::bson::to_bson(&entry.report)
-            .map_err(|e| Error::Cache(format!("serialize report failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("序列化报告失败：{e}")))?;
 
         let doc = doc! {
             "_id": key,
@@ -171,7 +171,7 @@ impl CacheStore for MongoStore {
             .replace_one(doc! { "_id": key }, doc)
             .upsert(true)
             .await
-            .map_err(|e| Error::Cache(format!("mongodb set failed: {e}")))?;
+            .map_err(|e| Error::Cache(format!("mongodb set 失败：{e}")))?;
 
         Ok(())
     }

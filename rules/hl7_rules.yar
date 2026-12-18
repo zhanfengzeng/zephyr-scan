@@ -1,16 +1,15 @@
 /*
-   ZephyrScan HL7 v2 rules.
+   ZephyrScan HL7 v2 规则。
 
-   HL7 v2 messages are pipe-delimited segments. The threats here are
-   injection into downstream systems (EMR, interface engines) rather than
-   markup attacks.
+   HL7 v2 消息是以竖线分隔的段。此处的威胁是对下游系统（EMR、接口引擎）
+   的注入，而非标记语言攻击。
 */
 
 rule hl7_command_injection
 {
     meta:
         severity = "warn"
-        description = "Shell-style command substitution sequence in a field value"
+        description = "字段值中的 shell 风格命令替换序列"
 
     strings:
         $subst = "$("
@@ -27,7 +26,7 @@ rule hl7_sql_injection
 {
     meta:
         severity = "critical"
-        description = "SQL injection sequence in a field value"
+        description = "字段值中的 SQL 注入序列"
 
     strings:
         $union = "union select" nocase
@@ -44,7 +43,7 @@ rule hl7_script_injection
 {
     meta:
         severity = "critical"
-        description = "Script markup smuggled through an HL7 field"
+        description = "通过 HL7 字段夹带的脚本标记"
 
     strings:
         $script = "<script" nocase
@@ -59,7 +58,7 @@ rule hl7_segment_flood
 {
     meta:
         severity = "warn"
-        description = "Abnormally high segment count, indicative of a resource-exhaustion attempt"
+        description = "异常高的段数量，表明存在资源耗尽攻击"
 
     strings:
         $seg = /\r[A-Z][A-Z0-9]{2}\|/

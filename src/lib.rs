@@ -1,17 +1,17 @@
-//! ZephyrScan — AI-powered content security scanning engine.
+//! ZephyrScan —— AI 驱动的内容安全扫描引擎。
 //!
-//! The crate is split into four top-level concerns:
+//! crate 分为四个顶层模块：
 //!
-//! * [`server`] — ICAP and HTTP front ends that accept scan requests.
-//! * [`pipeline`] — the staged scan pipeline (pre-check → parse → analyze → rules → verdict).
-//! * [`cache`] — scan-result caching backed by Redis.
-//! * [`config`] / [`util`] — configuration loading and structured logging.
+//! * [`server`] —— ICAP 和 HTTP 前端，接收扫描请求。
+//! * [`pipeline`] —— 分阶段扫描管线（预检 → 解析 → 分析 → 规则 → 判定）。
+//! * [`cache`] —— 扫描结果缓存，支持多级存储。
+//! * [`config`] / [`util`] —— 配置加载与结构化日志。
 //!
-//! # Fail-closed
+//! # 故障关闭（Fail-closed）
 //!
-//! Every stage returns [`Result`]. If any stage errors, the pipeline yields
-//! [`Verdict::Error`](pipeline::Verdict::Error), which callers MUST treat as a
-//! block. See [`pipeline::ScanReport::is_blocking`].
+//! 每个阶段都返回 [`Result`]。任一阶段出错时，管线产出
+//! [`Verdict::Error`](pipeline::Verdict::Error)，调用方**必须**将其视为拦截。
+//! 参见 [`pipeline::ScanReport::is_blocking`]。
 
 pub mod cache;
 pub mod config;
@@ -19,25 +19,25 @@ pub mod pipeline;
 pub mod server;
 pub mod util;
 
-/// Crate-wide result alias.
+/// crate 级别的结果类型别名。
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Top-level error type.
+/// 顶层错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("configuration error: {0}")]
+    #[error("配置错误：{0}")]
     Config(#[from] ::config::ConfigError),
 
-    #[error("io error: {0}")]
+    #[error("IO 错误：{0}")]
     Io(#[from] std::io::Error),
 
-    #[error("parse error: {0}")]
+    #[error("解析错误：{0}")]
     Parse(String),
 
-    #[error("pre-check rejected input: {0}")]
+    #[error("预检拒绝输入：{0}")]
     Rejected(String),
 
-    #[error("cache error: {0}")]
+    #[error("缓存错误：{0}")]
     Cache(String),
 
     #[error(transparent)]

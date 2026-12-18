@@ -62,7 +62,7 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"]
 thiserror = "2"
 anyhow = "1"
 
-# --- deferred to later phases (see docs/architecture.md) ---
+# --- 推迟到后续阶段（见 docs/architecture.md） ---
 # Phase 2/3: rule engine
 # yara-x = "0.13"
 # Phase 3: AI inference

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Minimal mock of an OpenAI-compatible chat-completions endpoint.
+"""OpenAI 兼容 chat-completions 端点的最小模拟。
 
-Used to verify the L3 LLM integration without a real API key.
+用于在没有真实 API 密钥的情况下验证 L3 LLM 集成。
 
-Usage:
+用法：
     python scripts/mock_llm.py [--port 9999] [--verdict malicious]
 """
 
@@ -39,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
                         "content": json.dumps(
                             {
                                 "verdict": self.verdict,
-                                "reason": "mock classifier flagged the content",
+                                "reason": "模拟分类器标记了该内容",
                             }
                         ),
                     },
@@ -55,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def log_message(self, *args) -> None:  # silence request logging
+    def log_message(self, *args) -> None:  # 静默请求日志
         pass
 
 
@@ -67,7 +67,7 @@ def main() -> None:
 
     Handler.verdict = args.verdict
     server = HTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"mock LLM listening on http://127.0.0.1:{args.port} (verdict={args.verdict})")
+    print(f"模拟 LLM 监听于 http://127.0.0.1:{args.port}（verdict={args.verdict}）")
     server.serve_forever()
 
 

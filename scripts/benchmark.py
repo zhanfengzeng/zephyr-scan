@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""ZephyrScan benchmark suite.
+"""ZephyrScan 基准测试套件。
 
-Measures the metrics the project brief commits to:
+测量项目简介中承诺的指标：
 
-    | Metric              | Target            |
+    | 指标                | 目标              |
     |---------------------|-------------------|
-    | 10 MB file scan     | <= 1 s (L1+L2)    |
-    | Concurrent conns    | >= 100            |
-    | Memory (excl model) | <= 512 MB         |
-    | Known-threat detect | >= 99%            |
-    | False positive rate | <= 0.1%           |
+    | 10 MB 文件扫描      | <= 1 s（L1+L2）   |
+    | 并发连接数          | >= 100            |
+    | 内存（不含模型）    | <= 512 MB         |
+    | 已知威胁检出率      | >= 99%            |
+    | 误报率              | <= 0.1%           |
 
-Usage:
+用法：
     python scripts/benchmark.py [--url http://localhost:8080] [--out docs/benchmark.md]
 
-The server must already be running. Start it with:
+服务端必须已在运行。启动方式：
     ./target/release/zephyr-scan --config conf/zephyrscan.toml.example
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLES = REPO_ROOT / "tests" / "test_samples"
 
-# Payload sizes to benchmark, in bytes.
+# 要基准测试的载荷大小，单位字节。
 SIZES = [
     ("1 KB", 1024),
     ("100 KB", 100 * 1024),
@@ -42,27 +42,27 @@ SIZES = [
     ("10 MB", 10 * 1024 * 1024),
 ]
 
-# Iterations per size. Fewer for large payloads to keep the run bounded.
+# 每种大小的迭代次数。大载荷次数较少，以控制运行时间。
 ITERATIONS = {"1 KB": 200, "100 KB": 100, "1 MB": 30, "10 MB": 10}
 
 CONCURRENCY_LEVELS = [1, 10, 50, 100]
 
 
 # ---------------------------------------------------------------------------
-# Payload generation
+# 载荷生成
 # ---------------------------------------------------------------------------
 
 def make_xml(size: int) -> bytes:
-    """Build a benign XML document of approximately `size` bytes.
+    """构建约 `size` 字节的良性 XML 文档。
 
-    Uses a small number of large elements rather than many small ones, so the
-    payload stays under the parser's 200,000-node ceiling at every size.
+    使用少量大元素而非大量小元素，使载荷在每种大小下都保持在解析器
+    200,000 节点上限之内。
     """
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<clinicalDocument>\n'
     footer = b"\n</clinicalDocument>"
 
     body = bytearray(header)
-    # Each observation carries ~4 KB of text, so 10 MB needs ~2,500 elements.
+    # 每个 observation 携带约 4 KB 文本，因此 10 MB 需要约 2,500 个元素。
     text = b"x" * 4000
     chunk = b"  <observation><code>12345</code><value>" + text + b"</value></observation>\n"
 
@@ -73,11 +73,11 @@ def make_xml(size: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# HTTP helpers
+# HTTP 辅助
 # ---------------------------------------------------------------------------
 
 def scan(url: str, payload: bytes, content_type: str = "application/xml") -> tuple[float, dict]:
-    """POST a payload and return (elapsed_ms, response_json)."""
+    """POST 一份载荷，返回 (elapsed_ms, response_json)。"""
     request = urllib.request.Request(
         f"{url}/api/v1/scan",
         data=payload,
@@ -102,11 +102,11 @@ def health(url: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Benchmarks
+# 基准测试
 # ---------------------------------------------------------------------------
 
 def bench_latency(url: str) -> list[dict]:
-    """Measure scan latency across payload sizes."""
+    """测量不同载荷大小下的扫描延迟。"""
     results = []
 
     for label, size in SIZES:
@@ -114,7 +114,7 @@ def bench_latency(url: str) -> list[dict]:
         iterations = ITERATIONS[label]
         timings = []
 
-        # Warm-up
+        # 预热
         scan(url, payload)
 
         for _ in range(iterations):
@@ -139,12 +139,12 @@ def bench_latency(url: str) -> list[dict]:
 
 
 def bench_throughput(url: str) -> list[dict]:
-    """Measure requests/second at increasing concurrency."""
+    """测量递增并发下的每秒请求数。"""
     payload = make_xml(1024)
     results = []
 
     for concurrency in CONCURRENCY_LEVELS:
-        # Warm-up
+        # 预热
         scan(url, payload)
 
         def one(_: int) -> float:
@@ -166,13 +166,13 @@ def bench_throughput(url: str) -> list[dict]:
                 "p95": sorted(timings)[int(len(timings) * 0.95)],
             }
         )
-        print(f"  concurrency={concurrency:>3}: {results[-1]['rps']:.0f} req/s")
+        print(f"  并发={concurrency:>3}: {results[-1]['rps']:.0f} req/s")
 
     return results
 
 
 def bench_detection(url: str) -> dict:
-    """Measure detection rate on malicious samples and false positives on clean ones."""
+    """测量恶意样本的检出率和干净样本的误报率。"""
     malicious_dir = SAMPLES / "malicious"
     clean_dir = SAMPLES / "clean"
 
@@ -206,8 +206,8 @@ def bench_detection(url: str) -> dict:
     detection_rate = (detected / malicious_total * 100) if malicious_total else 0.0
     fp_rate = (false_positives / clean_total * 100) if clean_total else 0.0
 
-    print(f"  detection: {detected}/{malicious_total} ({detection_rate:.1f}%)")
-    print(f"  false positives: {false_positives}/{clean_total} ({fp_rate:.1f}%)")
+    print(f"  检出：{detected}/{malicious_total}（{detection_rate:.1f}%）")
+    print(f"  误报：{false_positives}/{clean_total}（{fp_rate:.1f}%）")
 
     return {
         "malicious_total": malicious_total,
@@ -222,14 +222,14 @@ def bench_detection(url: str) -> dict:
 
 
 def bench_memory(url: str) -> dict:
-    """Measure server RSS after a burst of scans."""
+    """测量突发扫描后的服务端 RSS。"""
     payload = make_xml(100 * 1024)
 
-    # Burst to reach steady state
+    # 突发以达到稳态
     for _ in range(50):
         scan(url, payload)
 
-    # Find the server process
+    # 查找服务进程
     try:
         output = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq zephyr-scan.exe", "/FO", "CSV", "/NH"],
@@ -240,18 +240,18 @@ def bench_memory(url: str) -> dict:
         for line in output.stdout.strip().splitlines():
             parts = [p.strip('"') for p in line.split('","')]
             if len(parts) >= 5:
-                # Memory column looks like "12,345 K"
+                # 内存列形如 "12,345 K"
                 mem_kb = int(parts[4].replace(",", "").replace(" K", "").strip())
-                print(f"  RSS: {mem_kb / 1024:.1f} MB")
+                print(f"  RSS：{mem_kb / 1024:.1f} MB")
                 return {"rss_mb": mem_kb / 1024}
     except (subprocess.SubprocessError, ValueError, OSError) as err:
-        print(f"  (memory measurement unavailable: {err})")
+        print(f"  （内存测量不可用：{err}）")
 
     return {"rss_mb": None}
 
 
 # ---------------------------------------------------------------------------
-# Report
+# 报告
 # ---------------------------------------------------------------------------
 
 def write_report(
@@ -262,21 +262,21 @@ def write_report(
     memory: dict,
 ) -> None:
     lines = [
-        "# ZephyrScan Benchmark Report",
+        "# ZephyrScan 基准测试报告",
         "",
-        f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        "## Environment",
+        "## 环境",
         "",
         "| | |",
         "|---|---|",
-        "| Build | release |",
-        "| Rule backend | yara-x |",
-        "| AI layer | disabled (L1 only) |",
+        "| 构建 | release |",
+        "| 规则后端 | yara-x |",
+        "| AI 层 | 已禁用（仅 L1） |",
         "",
-        "## Scan latency",
+        "## 扫描延迟",
         "",
-        "| Payload | Bytes | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |",
+        "| 载荷 | 字节数 | 迭代次数 | p50 (ms) | p95 (ms) | p99 (ms) |",
         "|---|---|---|---|---|---|",
     ]
 
@@ -288,9 +288,9 @@ def write_report(
 
     lines += [
         "",
-        "## Throughput",
+        "## 吞吐量",
         "",
-        "| Concurrency | Requests | Wall (s) | req/s | p50 (ms) | p95 (ms) |",
+        "| 并发数 | 请求数 | 耗时 (s) | req/s | p50 (ms) | p95 (ms) |",
         "|---|---|---|---|---|---|",
     ]
 
@@ -302,42 +302,42 @@ def write_report(
 
     lines += [
         "",
-        "## Detection",
+        "## 检测能力",
         "",
-        "| Metric | Result | Target |",
+        "| 指标 | 结果 | 目标 |",
         "|---|---|---|",
-        f"| Known-threat detection | {detection['detection_rate']:.1f}% ({detection['detected']}/{detection['malicious_total']}) | >= 99% |",
-        f"| False positive rate | {detection['fp_rate']:.1f}% ({detection['false_positives']}/{detection['clean_total']}) | <= 0.1% |",
+        f"| 已知威胁检出率 | {detection['detection_rate']:.1f}% ({detection['detected']}/{detection['malicious_total']}) | >= 99% |",
+        f"| 误报率 | {detection['fp_rate']:.1f}% ({detection['false_positives']}/{detection['clean_total']}) | <= 0.1% |",
         "",
     ]
 
     if detection["missed"]:
-        lines += ["Missed samples: " + ", ".join(detection["missed"]), ""]
+        lines += ["漏检样本：" + ", ".join(detection["missed"]), ""]
     if detection["flagged"]:
-        lines += ["False positives: " + ", ".join(detection["flagged"]), ""]
+        lines += ["误报样本：" + ", ".join(detection["flagged"]), ""]
 
-    lines += ["## Memory", ""]
+    lines += ["## 内存", ""]
     if memory["rss_mb"] is not None:
         lines += [
-            f"Server RSS after a 50-scan burst: **{memory['rss_mb']:.1f} MB** (target <= 512 MB)",
+            f"50 次扫描突发后的服务端 RSS：**{memory['rss_mb']:.1f} MB**（目标 <= 512 MB）",
             "",
         ]
     else:
-        lines += ["Memory measurement unavailable on this platform.", ""]
+        lines += ["此平台不支持内存测量。", ""]
 
     lines += [
-        "## Notes",
+        "## 说明",
         "",
-        "- Latency is measured end to end over HTTP, including JSON serialization.",
-        "- The AI layer is disabled; L2 inference adds per-scan cost once a model is loaded.",
-        "- Detection is measured against the sample corpus in `tests/test_samples/`.",
-        "  This is a small corpus — the rates are indicative, not statistically significant.",
+        "- 延迟通过 HTTP 端到端测量，包含 JSON 序列化。",
+        "- AI 层已禁用；加载模型后 L2 推理会增加每次扫描的开销。",
+        "- 检测能力基于 `tests/test_samples/` 中的样本语料测量。",
+        "  这是一个小语料库 —— 比率仅供参考，不具备统计显著性。",
         "",
     ]
 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines), encoding="utf-8")
-    print(f"\nreport written to {out}")
+    print(f"\n报告已写入 {out}")
 
 
 # ---------------------------------------------------------------------------
@@ -349,21 +349,21 @@ def main() -> None:
     args = parser.parse_args()
 
     if not health(args.url):
-        print(f"error: {args.url}/health is not reachable — is zephyr-scan running?", file=sys.stderr)
+        print(f"错误：{args.url}/health 不可达 —— zephyr-scan 是否在运行？", file=sys.stderr)
         return 1
 
-    print(f"benchmarking {args.url}\n")
+    print(f"正在基准测试 {args.url}\n")
 
-    print("latency:")
+    print("延迟：")
     latency = bench_latency(args.url)
 
-    print("\nthroughput:")
+    print("\n吞吐量：")
     throughput = bench_throughput(args.url)
 
-    print("\ndetection:")
+    print("\n检测能力：")
     detection = bench_detection(args.url)
 
-    print("\nmemory:")
+    print("\n内存：")
     memory = bench_memory(args.url)
 
     write_report(args.out, latency, throughput, detection, memory)

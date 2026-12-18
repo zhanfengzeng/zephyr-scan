@@ -1,84 +1,78 @@
 ---
 name: zephyr-security-review
-description: Review changes to ZephyrScan for security regressions. Use when reviewing a diff, auditing a new pipeline stage, checking that fail-closed behaviour is preserved, or verifying that logging does not leak payload content.
+description: 审查 ZephyrScan 变更中的安全回归。适用于审查 diff、审计新的管线阶段、检查 fail-closed 行为是否保持，或验证日志是否泄露载荷内容。
 version: 1.0.0
 ---
 
-# Security Review Checklist for ZephyrScan
+# ZephyrScan 安全审查清单
 
-ZephyrScan is itself a security control. A regression here silently disables
-protection for everything behind it. Review with that in mind.
+ZephyrScan 本身就是一个安全控制。此处的回归会静默地禁用其后方所有内容的防护。请以此为前提进行审查。
 
-## 1. Fail-closed preserved
+## 1. Fail-closed 是否保持
 
-The single most important property. Check every error path.
+最重要的属性。检查每条错误路径。
 
-- [ ] Does a new stage return `Result` rather than swallowing errors?
-- [ ] On error, does the pipeline produce `Verdict::Error` (which blocks)?
-- [ ] Does `ScanReport::is_blocking()` still return `true` for anything not
-      explicitly `Clean`?
-- [ ] Does a cache failure degrade to a fresh scan, not to a cached answer?
-- [ ] Does a missing/failed AI model produce a `warn` finding, not a silent pass?
+- [ ] 新阶段是否返回 `Result` 而非吞掉错误？
+- [ ] 出错时，管线是否产生 `Verdict::Error`（即拦截）？
+- [ ] `ScanReport::is_blocking()` 是否仍对任何非明确 `Clean` 的结果返回 `true`？
+- [ ] 缓存失败是否降级为重新扫描，而非降级为缓存答案？
+- [ ] 缺失/失败的 AI 模型是否产生 `warn` 发现，而非静默放行？
 
-**Red flag:** any `unwrap_or_default()`, `unwrap_or(false)`, or `Ok(default)`
-on a path that decides whether to block.
+**危险信号：** 在决定是否拦截的路径上出现任何 `unwrap_or_default()`、`unwrap_or(false)` 或 `Ok(default)`。
 
-## 2. No payload content in logs
+## 2. 日志中无载荷内容
 
-Payloads carry patient data. Check every `tracing::` call and every
-`Finding::message`.
+载荷携带患者数据。检查每个 `tracing::` 调用和每个 `Finding::message`。
 
-- [ ] No `body`, `payload`, `content`, or `text` fields in log events
-- [ ] No `Debug` formatting of `ScanRequest` or `Bytes` into logs
-- [ ] Error messages that get logged do not embed payload bytes
-- [ ] `Finding::message` describes the *construct*, not the *content*
+- [ ] 日志事件中无 `body`、`payload`、`content` 或 `text` 字段
+- [ ] 无 `ScanRequest` 或 `Bytes` 的 `Debug` 格式化进入日志
+- [ ] 被记录的错误消息不嵌入载荷字节
+- [ ] `Finding::message` 描述的是*构造*，而非*内容*
 
-**Red flag:** `tracing::info!(body = ?req.body, ...)` or
-`format!("failed to parse: {text}")`.
+**危险信号：** `tracing::info!(body = ?req.body, ...)` 或 `format!("failed to parse: {text}")`。
 
-## 3. Resource ceilings intact
+## 3. 资源上限是否完好
 
-- [ ] `scan.max_body_bytes` still enforced before parsing
-- [ ] `MAX_NODES` and `MAX_DEPTH` still enforced in the parser
-- [ ] New loops over payload bytes are bounded
-- [ ] No unbounded allocation derived from attacker-controlled lengths
+- [ ] `scan.max_body_bytes` 仍在解析前强制执行
+- [ ] `MAX_NODES` 和 `MAX_DEPTH` 仍在解析器中强制执行
+- [ ] 对载荷字节的新循环是有界的
+- [ ] 无由攻击者控制的长度派生的无界分配
 
-**Red flag:** `vec![0u8; attacker_supplied_length]` without a cap.
+**危险信号：** `vec![0u8; attacker_supplied_length]` 且无上限。
 
-## 4. Parser stays non-validating
+## 4. 解析器保持非验证型
 
-- [ ] No external entity resolution
-- [ ] No remote schema fetching
-- [ ] No network calls from the parser
-- [ ] Constructs requiring either become `Finding`s instead
+- [ ] 无外部实体解析
+- [ ] 无远程 schema 获取
+- [ ] 解析器无网络调用
+- [ ] 需要这两者的构造变为 `Finding`
 
-## 5. Verdict logic
+## 5. 判定逻辑
 
-- [ ] A single `critical` still forces `malicious`
-- [ ] `suspect_threshold <= block_threshold` still validated on config load
-- [ ] Score normalization still clamps to `0.0..=1.0`
-- [ ] New severities are handled in `fuse()` — the match must be exhaustive
+- [ ] 单个 `critical` 仍强制 `malicious`
+- [ ] `suspect_threshold <= block_threshold` 仍在配置加载时校验
+- [ ] 分数归一化仍钳制到 `0.0..=1.0`
+- [ ] 新严重度在 `fuse()` 中被处理 —— match 必须是穷尽的
 
-## 6. Rule changes
+## 6. 规则变更
 
-- [ ] New `critical` rules have no benign interpretation in valid documents
-- [ ] Each new rule has both a positive and a negative test
-- [ ] Rule ids are stable — renaming breaks API consumers
+- [ ] 新的 `critical` 规则在有效文档中没有良性解释
+- [ ] 每条新规则都有正样本和负样本测试
+- [ ] 规则 id 稳定 —— 重命名会破坏 API 消费者
 
-## 7. Dependencies
+## 7. 依赖
 
-- [ ] No new dependency without justification
-- [ ] `cargo clippy --all-targets --all-features` is clean
-- [ ] No `unsafe` without a comment explaining the invariant
+- [ ] 无未经论证的新依赖
+- [ ] `cargo clippy --all-targets --all-features` 干净
+- [ ] 无 `unsafe` 且没有解释不变量的注释
 
-## 8. Tests
+## 8. 测试
 
-- [ ] New behaviour has a test
-- [ ] Security-relevant changes have a test that would fail if the property
-      regressed
-- [ ] `cargo test` passes
+- [ ] 新行为有测试
+- [ ] 安全相关变更有在属性回归时会失败的测试
+- [ ] `cargo test` 通过
 
-## Quick verification
+## 快速验证
 
 ```bash
 export PATH="/c/Users/admin/.cargo/bin:$PATH"
@@ -87,12 +81,12 @@ cargo clippy --all-targets --all-features
 cargo test
 ```
 
-Then smoke-test the fail-closed path:
+然后冒烟测试 fail-closed 路径：
 
 ```bash
 ./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml.example &
 curl -sS -X POST http://localhost:8080/api/v1/scan \
   -H 'Content-Type: application/xml' \
   --data-binary @tests/test_samples/malicious/xxe_passwd.xml
-# expect: "verdict":"error"  (pre-check rejected, fail-closed)
+# 预期："verdict":"error"（预检拒绝，fail-closed）
 ```

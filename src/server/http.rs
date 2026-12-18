@@ -1,10 +1,10 @@
-//! HTTP scan API and management endpoints.
+//! HTTP 扫描 API 和管理端点。
 //!
-//! | Method | Path            | Purpose                                  |
+//! | 方法 | 路径            | 用途                                  |
 //! |--------|-----------------|------------------------------------------|
-//! | GET    | `/health`       | Liveness probe                           |
-//! | GET    | `/api/v1/status`| Engine status and loaded rule count      |
-//! | POST   | `/api/v1/scan`  | Scan a raw payload                       |
+//! | GET    | `/health`       | 存活探针                           |
+//! | GET    | `/api/v1/status`| 引擎状态和已加载规则数      |
+//! | POST   | `/api/v1/scan`  | 扫描原始载荷                       |
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -18,7 +18,7 @@ use crate::cache;
 use crate::pipeline::{self, ScanReport, ScanRequest, Source};
 use crate::server::AppState;
 
-/// Build the HTTP router.
+/// 构建 HTTP 路由器。
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;
 
@@ -47,11 +47,11 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-/// Scan a raw request body.
+/// 扫描原始请求体。
 ///
-/// The payload is the body verbatim; `Content-Type` drives format detection.
-/// A blocking verdict is still returned as `200` with the verdict in the JSON
-/// — the caller decides what to do with it. Transport-level errors use 4xx/5xx.
+/// 载荷就是请求体原文；`Content-Type` 驱动格式检测。
+/// 拦截判定仍以 `200` 返回，判定在 JSON 中 —— 调用方决定如何处理。
+/// 传输层错误使用 4xx/5xx。
 async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -60,19 +60,18 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
 
     let req = ScanRequest::new(Source::Http, content_type, body);
 
-    // Cache lookup. Any cache error is non-fatal — fall through to a scan.
+    // 缓存查找。任何缓存错误都不致命 —— 回退到扫描。
     let key = cache::key_for(&state.settings.cache.key_prefix, &req.body);
     let payload_hash = cache::hash_payload(&req.body);
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
-            tracing::debug!(id = %req.id, "cache hit");
+            tracing::debug!(id = %req.id, "缓存命中");
             report.cached = true;
             return Json(report).into_response();
         }
     }
 
-    // L3 LLM analysis is opt-in and slow; only the deep path performs
-    // network I/O.
+    // L3 LLM 分析可选且慢；只有深度路径执行网络 I/O。
     let report = if state.settings.llm.enabled {
         pipeline::run_deep(&req, &state.settings.scan, &state.settings.llm).await
     } else {
@@ -86,7 +85,7 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
         findings = report.findings.len(),
         bytes = req.len(),
         elapsed_ms = report.elapsed_ms,
-        "scan complete"
+        "扫描完成"
     );
 
     if state.cache.is_enabled() {
@@ -97,8 +96,8 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     Json(report).into_response()
 }
 
-/// Convert a [`ScanReport`] into an HTTP status for callers that prefer
-/// status-code signalling over inspecting the body.
+/// 将 [`ScanReport`] 转换为 HTTP 状态码，供偏好状态码信号
+/// 而非检查响应体的调用方使用。
 pub fn status_for(report: &ScanReport) -> StatusCode {
     if report.is_blocking() {
         StatusCode::FORBIDDEN

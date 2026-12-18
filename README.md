@@ -1,47 +1,41 @@
 # ZephyrScan
 
-> AI-powered content security scanning engine
+> AI 驱动的内容安全扫描引擎
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Build](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml)
 
-ZephyrScan is an open-source content security scanning engine powered by AI.
-It provides high detection rates and low false positives for XML, HL7, and
-document content — designed as a better alternative to ClamAV.
+ZephyrScan 是一个由 AI 驱动的开源内容安全扫描引擎。它为 XML、HL7 和文档内容提供高检出率和低误报率 —— 设计目标是成为 ClamAV 的更优替代方案。
 
-**Not a general-purpose antivirus.** ZephyrScan does not analyse PE/ELF
-binaries. It decides whether a *document* payload is safe to pass to a
-downstream system.
+**不是通用杀毒软件。** ZephyrScan 不分析 PE/ELF 二进制文件。它判定一份*文档*载荷是否可以安全地传递给下游系统。
 
-## Features
+## 特性
 
-- 🤖 AI-powered detection (ONNX Runtime) — *Phase 3*
-- 📋 Rule engine (YARA-compatible)
-- 🔌 ICAP + HTTP protocol support
-- ⚡ Fast scanning (10MB in < 1 second)
-- 📦 Docker support
-- 🔧 Configurable pipeline
-- 🛡️ Fail-closed by default
+- 🤖 AI 驱动检测（ONNX Runtime）—— *Phase 3*
+- 📋 规则引擎（兼容 YARA）
+- 🔌 ICAP + HTTP 协议支持
+- ⚡ 快速扫描（10MB 文件 < 1 秒）
+- 📦 Docker 支持
+- 🔧 可配置管线
+- 🛡️ 默认 fail-closed
 
-## Status
+## 状态
 
-**Phase 1 — project skeleton.** The pipeline, ICAP/HTTP servers, rule engine
-and verdict fusion are implemented and tested. The AI analyzer is a stub; the
-seam is in place so Phase 3 only needs to drop in a model.
+**Phase 1 —— 项目骨架。** 管线、ICAP/HTTP 服务、规则引擎和判定融合已实现并通过测试。AI 分析器目前是桩实现；接缝已就位，Phase 3 只需放入模型即可。
 
-| Component | Status |
+| 组件 | 状态 |
 |---|---|
-| ICAP server (RESPMOD/REQMOD/OPTIONS) | ✅ |
-| HTTP scan + management API | ✅ |
-| Pre-check (size, type, bomb guards) | ✅ |
-| XML / HL7 / JSON parser | ✅ |
-| Rule engine (L1) | ✅ yara-x + built-in fallback |
-| Verdict fusion | ✅ |
-| Redis result cache | ✅ |
-| AI analyzer (L2) | 🚧 stub, Phase 3 |
-| ONNX model | 🚧 Phase 3 |
+| ICAP 服务（RESPMOD/REQMOD/OPTIONS） | ✅ |
+| HTTP 扫描 + 管理 API | ✅ |
+| 预检（大小、类型、炸弹防护） | ✅ |
+| XML / HL7 / JSON 解析器 | ✅ |
+| 规则引擎（L1） | ✅ yara-x + 内置回退 |
+| 判定融合 | ✅ |
+| Redis 结果缓存 | ✅ |
+| AI 分析器（L2） | 🚧 桩实现，Phase 3 |
+| ONNX 模型 | 🚧 Phase 3 |
 
-## Quick Start
+## 快速开始
 
 ### Docker
 
@@ -49,14 +43,14 @@ seam is in place so Phase 3 only needs to drop in a model.
 docker compose up -d
 ```
 
-### From source
+### 从源码构建
 
 ```bash
 cargo build --release
 ./target/release/zephyr-scan --config conf/zephyrscan.toml.example
 ```
 
-### Scan something
+### 扫描一份文档
 
 ```bash
 curl -sS -X POST http://localhost:8080/api/v1/scan \
@@ -81,10 +75,10 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
 }
 ```
 
-## Architecture
+## 架构
 
 ```
-  ICAP Client / HTTP Client
+  ICAP 客户端 / HTTP 客户端
           │
           ▼
   ┌─────────────────────────────────┐
@@ -95,11 +89,11 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   │        ▼                        │
   │  ┌─────────────────────────┐    │
   │  │     Scan Pipeline       │    │
-  │  │  1. Pre-check           │    │
-  │  │  2. Parse               │    │
-  │  │  3. AI Analyze          │    │
-  │  │  4. Rule Match          │    │
-  │  │  5. Verdict             │    │
+  │  │  1. 预检                │    │
+  │  │  2. 解析                │    │
+  │  │  3. AI 分析             │    │
+  │  │  4. 规则匹配            │    │
+  │  │  5. 判定                │    │
   │  └────────────┬────────────┘    │
   │               ▼                 │
   │  ┌─────────────────────────┐    │
@@ -112,37 +106,37 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   └─────────────────────────────────┘
 ```
 
-Detection is layered:
+检测是分层的：
 
-| Layer | Technique | Speed | Catches |
+| 层 | 技术 | 速度 | 捕获目标 |
 |---|---|---|---|
-| **L1** | Signatures / YARA | ms | Known threats, patterns |
-| **L2** | ONNX inference | ms | Variants, anomalies |
-| **L3** | LLM analysis (optional) | s | Zero-day, social engineering |
+| **L1** | 特征 / YARA | 毫秒级 | 已知威胁、模式 |
+| **L2** | ONNX 推理 | 毫秒级 | 变种、异常 |
+| **L3** | LLM 分析（可选） | 秒级 | 零日、社会工程 |
 
-L1 + L2 are on by default. L3 is opt-in.
+L1 + L2 默认开启。L3 为可选启用。
 
-## Documentation
+## 文档
 
-- [Architecture](docs/architecture.md)
-- [API Reference](docs/api.md)
-- [Deployment Guide](docs/deployment.md)
-- [Project Brief](zephyr-scan-project-brief.md)
+- [架构设计](docs/architecture.md)
+- [API 参考](docs/api.md)
+- [部署指南](docs/deployment.md)
+- [项目简介](zephyr-scan-project-brief.md)
 
-## Development
+## 开发
 
 ```bash
-cargo test          # unit + integration tests
-cargo fmt           # format
-cargo clippy        # lint
+cargo test          # 单元 + 集成测试
+cargo fmt           # 格式化
+cargo clippy        # 静态检查
 ```
 
-Benchmark a running instance:
+对运行中的实例做基准测试：
 
 ```bash
 ./scripts/benchmark.sh http://localhost:8080 100
 ```
 
-## License
+## 许可证
 
-Apache 2.0 — see [LICENSE](LICENSE).
+Apache 2.0 —— 见 [LICENSE](LICENSE)。

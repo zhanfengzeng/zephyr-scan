@@ -1,16 +1,13 @@
-//! Stage 4 — rule matching (L1).
+//! 阶段 4 —— 规则匹配（L1）。
 //!
-//! Two backends:
+//! 两个后端：
 //!
-//! * **yara-x** — the real engine. Loads every `*.yar` file from the rules
-//!   directory and matches against raw bytes. This is the default once
-//!   [`init_global`] has been called.
-//! * **built-in** — a small static signature set used as a fallback when no
-//!   rule corpus is loaded, so the pipeline still has an L1 layer in tests
-//!   and in minimal deployments.
+//! * **yara-x** —— 真正的引擎。从规则目录加载每个 `*.yar` 文件，
+//!   基于原始字节匹配。调用 [`init_global`] 后这是默认后端。
+//! * **内置** —— 一小组静态签名，在未加载规则语料库时作为回退，
+//!   让管线在测试和最小部署中仍有 L1 层。
 //!
-//! Matching is always against raw bytes, so rules fire even on payloads the
-//! parser could not handle.
+//! 匹配始终基于原始字节，所以即使解析器无法处理的载荷也会触发规则。
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -18,28 +15,27 @@ use std::sync::OnceLock;
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
 
-/// A compiled set of YARA rules.
+/// 一组编译好的 YARA 规则。
 pub struct RuleEngine {
     rules: yara_x::Rules,
-    /// Number of rules compiled, for the status endpoint.
+    /// 编译的规则数，供状态端点使用。
     rule_count: usize,
-    /// Files that contributed, for diagnostics.
+    /// 贡献的文件，供诊断使用。
     sources: Vec<PathBuf>,
 }
 
 impl RuleEngine {
-    /// Load and compile every `*.yar` file in `dir`.
+    /// 加载并编译 `dir` 中的每个 `*.yar` 文件。
     ///
-    /// # Errors
-    /// Returns an error if the directory cannot be read, contains no rules,
-    /// or any rule fails to compile. A rule corpus that does not compile is a
-    /// deployment error — the caller decides whether to fail startup or fall
-    /// back to the built-in set.
+    /// # 错误
+    /// 当目录无法读取、不包含规则、或任一规则编译失败时返回错误。
+    /// 规则语料库无法编译是部署错误 —— 调用方决定是启动失败还是
+    /// 回退到内置规则集。
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .map_err(|e| {
                 Error::Other(anyhow::anyhow!(
-                    "cannot read rules dir {}: {e}",
+                    "无法读取规则目录 {}：{e}",
                     dir.display()
                 ))
             })?
@@ -51,12 +47,12 @@ impl RuleEngine {
             })
             .collect();
 
-        // Deterministic order so compile errors are reproducible.
+        // 确定性排序，让编译错误可复现。
         entries.sort();
 
         if entries.is_empty() {
             return Err(Error::Other(anyhow::anyhow!(
-                "no .yar files found in {}",
+                "在 {} 中未找到 .yar 文件",
                 dir.display()
             )));
         }
@@ -66,12 +62,12 @@ impl RuleEngine {
 
         for path in &entries {
             let source = std::fs::read_to_string(path).map_err(|e| {
-                Error::Other(anyhow::anyhow!("cannot read {}: {e}", path.display()))
+                Error::Other(anyhow::anyhow!("无法读取 {}：{e}", path.display()))
             })?;
 
             compiler.add_source(source.as_str()).map_err(|e| {
                 Error::Other(anyhow::anyhow!(
-                    "rule compile failed in {}: {e}",
+                    "规则编译失败，文件 {}：{e}",
                     path.display()
                 ))
             })?;
@@ -89,20 +85,20 @@ impl RuleEngine {
         })
     }
 
-    /// Scan raw bytes and return one [`Finding`] per matching rule.
+    /// 扫描原始字节，每条匹配的规则返回一个 [`Finding`]。
     pub fn scan(&self, body: &[u8]) -> Vec<Finding> {
         let mut scanner = yara_x::Scanner::new(&self.rules);
 
         let results = match scanner.scan(body) {
             Ok(results) => results,
             Err(err) => {
-                // A scan error must not fail open — surface it as a finding
-                // so the verdict stage can decide.
+                // 扫描错误不能故障开放 —— 上报为 finding，
+                // 让判定阶段决定。
                 return vec![Finding::new(
                     Engine::Rule,
                     "rules.scan_error",
                     Severity::Warn,
-                    format!("rule scan failed: {err}"),
+                    format!("规则扫描失败：{err}"),
                 )];
             }
         };
@@ -112,24 +108,24 @@ impl RuleEngine {
             .map(|rule| {
                 let id = rule.identifier().to_owned();
                 let severity = severity_of(&rule);
-                let message = description_of(&rule).unwrap_or_else(|| format!("matched rule {id}"));
+                let message = description_of(&rule).unwrap_or_else(|| format!("匹配规则 {id}"));
                 Finding::new(Engine::Rule, id, severity, message)
             })
             .collect()
     }
 
-    /// Number of compiled rules.
+    /// 编译的规则数。
     pub fn rule_count(&self) -> usize {
         self.rule_count
     }
 
-    /// Files that contributed to this engine.
+    /// 贡献此引擎的文件。
     pub fn sources(&self) -> &[PathBuf] {
         &self.sources
     }
 }
 
-/// Read `meta.severity`, defaulting to `warn` when absent or unrecognised.
+/// 读取 `meta.severity`，缺失或无法识别时默认为 `warn`。
 fn severity_of(rule: &yara_x::Rule) -> Severity {
     let Some(value) = rule.metadata().find_map(|(identifier, value)| match value {
         yara_x::MetaValue::String(s) if identifier == "severity" => Some(s),
@@ -146,7 +142,7 @@ fn severity_of(rule: &yara_x::Rule) -> Severity {
     }
 }
 
-/// Read `meta.description` for the finding message.
+/// 读取 `meta.description` 作为 finding 消息。
 fn description_of(rule: &yara_x::Rule) -> Option<String> {
     rule.metadata().find_map(|(identifier, value)| match value {
         yara_x::MetaValue::String(s) if identifier == "description" => Some(s.to_owned()),
@@ -155,29 +151,28 @@ fn description_of(rule: &yara_x::Rule) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Global engine
+// 全局引擎
 // ---------------------------------------------------------------------------
 
 static ENGINE: OnceLock<RuleEngine> = OnceLock::new();
 
-/// Install the process-wide rule engine.
+/// 安装进程级规则引擎。
 ///
-/// Returns an error if an engine is already installed.
+/// 如果引擎已安装则返回错误。
 pub fn init_global(engine: RuleEngine) -> Result<()> {
     ENGINE
         .set(engine)
-        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine already initialized")))
+        .map_err(|_| Error::Other(anyhow::anyhow!("规则引擎已初始化")))
 }
 
-/// The process-wide engine, if one has been installed.
+/// 进程级引擎（如已安装）。
 pub fn global() -> Option<&'static RuleEngine> {
     ENGINE.get()
 }
 
-/// Match every rule against `body`.
+/// 将所有规则与 `body` 匹配。
 ///
-/// Uses the yara-x engine when one is installed, otherwise falls back to the
-/// built-in signature set.
+/// 已安装 yara-x 引擎时使用它，否则回退到内置签名集。
 pub fn match_all(body: &[u8]) -> Vec<Finding> {
     match ENGINE.get() {
         Some(engine) => engine.scan(body),
@@ -185,7 +180,7 @@ pub fn match_all(body: &[u8]) -> Vec<Finding> {
     }
 }
 
-/// Number of loaded rules. Surfaced by the management API.
+/// 已加载的规则数。由管理 API 暴露。
 pub fn rule_count() -> usize {
     match ENGINE.get() {
         Some(engine) => engine.rule_count(),
@@ -193,7 +188,7 @@ pub fn rule_count() -> usize {
     }
 }
 
-/// Which backend is active, for the status endpoint.
+/// 当前活跃的后端，供状态端点使用。
 pub fn backend() -> &'static str {
     if ENGINE.get().is_some() {
         "yara-x"
@@ -203,68 +198,68 @@ pub fn backend() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in fallback
+// 内置回退
 // ---------------------------------------------------------------------------
 
-/// A single byte-signature rule.
+/// 单条字节签名规则。
 struct Rule {
     id: &'static str,
-    /// Lowercased needle; matching is case-insensitive.
+    /// 小写模式串；匹配不区分大小写。
     needle: &'static [u8],
     severity: Severity,
     message: &'static str,
 }
 
-/// Built-in rules. Kept intentionally small — the real rule corpus lives in
-/// `rules/*.yar` and is loaded by the yara-x backend.
+/// 内置规则。刻意保持精简 —— 真正的规则语料库在 `rules/*.yar` 中，
+/// 由 yara-x 后端加载。
 static BUILTIN_RULES: &[Rule] = &[
     Rule {
         id: "xml.xxe.external_entity",
         needle: b"<!entity",
         severity: Severity::Critical,
-        message: "XML entity declaration (possible XXE / entity expansion)",
+        message: "XML 实体声明（可能是 XXE / 实体扩展）",
     },
     Rule {
         id: "xml.xinclude.remote",
         needle: b"xi:include",
         severity: Severity::Warn,
-        message: "XInclude directive may pull in external content",
+        message: "XInclude 指令可能拉取外部内容",
     },
     Rule {
         id: "xml.xslt.script",
         needle: b"xsl:stylesheet",
         severity: Severity::Critical,
-        message: "embedded XSLT stylesheet",
+        message: "内嵌 XSLT 样式表",
     },
     Rule {
         id: "active.javascript_uri",
         needle: b"javascript:",
         severity: Severity::Critical,
-        message: "javascript: URI scheme in payload",
+        message: "载荷中的 javascript: URI 协议",
     },
     Rule {
         id: "active.script_tag",
         needle: b"<script",
         severity: Severity::Critical,
-        message: "script element in payload",
+        message: "载荷中的 script 元素",
     },
     Rule {
         id: "active.iframe_tag",
         needle: b"<iframe",
         severity: Severity::Warn,
-        message: "iframe element in payload",
+        message: "载荷中的 iframe 元素",
     },
     Rule {
         id: "hl7.command_injection",
         needle: b"$(",
         severity: Severity::Warn,
-        message: "shell-style command substitution sequence",
+        message: "shell 风格的命令替换序列",
     },
 ];
 
-/// Match every built-in rule against `body`.
+/// 将所有内置规则与 `body` 匹配。
 fn builtin_match(body: &[u8]) -> Vec<Finding> {
-    // Lowercase once rather than per rule.
+    // 一次性转小写，而非每条规则都转。
     let haystack: Vec<u8> = body.iter().map(|b| b.to_ascii_lowercase()).collect();
 
     BUILTIN_RULES
@@ -308,7 +303,7 @@ mod tests {
 
     #[test]
     fn builtin_backend_without_engine() {
-        // No engine is installed in unit tests, so the fallback is active.
+        // 单元测试中未安装引擎，所以回退后端处于活跃状态。
         assert_eq!(backend(), "builtin");
     }
 
@@ -331,7 +326,7 @@ mod tests {
         let hits = engine.scan(b"<doc><script>alert(1)</script></doc>");
         assert!(
             hits.iter().any(|f| f.severity == Severity::Critical),
-            "expected a critical finding, got {hits:?}"
+            "期望一个 critical 发现，实际得到 {hits:?}"
         );
     }
 
@@ -339,6 +334,6 @@ mod tests {
     fn yara_engine_ignores_clean_payload() {
         let engine = RuleEngine::from_dir(Path::new("rules")).unwrap();
         let hits = engine.scan(b"<patient><name>Alice</name></patient>");
-        assert!(hits.is_empty(), "unexpected findings: {hits:?}");
+        assert!(hits.is_empty(), "意外的发现：{hits:?}");
     }
 }

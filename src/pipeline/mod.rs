@@ -1,12 +1,12 @@
-//! The scan pipeline: staged analysis of a single payload.
+//! 扫描管线：对单个载荷进行分阶段分析。
 //!
-//! Stages run in a fixed order and each may contribute [`Finding`]s:
+//! 各阶段按固定顺序执行，每个阶段都可能产出 [`Finding`]：
 //!
-//! 1. [`precheck`] — size limits, type sniffing, decompression-bomb guards.
-//! 2. [`parser`] — structured extraction for XML / HL7 / JSON.
-//! 3. [`analyzer`] — AI inference (L2). Stubbed until Phase 3.
-//! 4. [`rules`] — signature / YARA-style matching (L1).
-//! 5. [`verdict`] — fuse all findings into a single decision.
+//! 1. [`precheck`] —— 大小限制、类型嗅探、解压炸弹防护。
+//! 2. [`parser`] —— XML / HL7 / JSON 结构化提取。
+//! 3. [`analyzer`] —— AI 推理（L2）。
+//! 4. [`rules`] —— 签名 / YARA 风格匹配（L1）。
+//! 5. [`verdict`] —— 融合所有发现，产出最终判定。
 
 pub mod analyzer;
 pub mod llm;
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 pub use verdict::{Severity, Verdict};
 
-/// Which front end a request arrived on.
+/// 请求来自哪个前端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -30,15 +30,15 @@ pub enum Source {
     Http,
 }
 
-/// A single unit of work handed to the pipeline.
+/// 交给管线处理的单个工作单元。
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
-    /// Correlation id, propagated into logs and cache keys.
+    /// 关联 ID，贯穿日志和缓存键。
     pub id: String,
     pub source: Source,
-    /// Content-Type as declared by the caller, if any.
+    /// 调用方声明的 Content-Type（如有）。
     pub content_type: Option<String>,
-    /// Raw payload.
+    /// 原始载荷。
     pub body: Bytes,
 }
 
@@ -61,7 +61,7 @@ impl ScanRequest {
     }
 }
 
-/// Which subsystem produced a [`Finding`].
+/// [`Finding`] 由哪个子系统产出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
@@ -71,15 +71,15 @@ pub enum Engine {
     Ai,
 }
 
-/// One concrete observation about the payload.
+/// 关于载荷的一条具体发现。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub engine: Engine,
-    /// Stable identifier, e.g. `xml.xxe.doctype` or `ai.classifier.v1`.
+    /// 稳定标识符，例如 `xml.xxe.doctype` 或 `ai.classifier.v1`。
     pub rule_id: String,
     pub severity: Severity,
-    /// Human-readable reason. Must never contain payload bytes — see
-    /// the redaction rules in `docs/architecture.md`.
+    /// 人类可读的原因说明。**绝不能**包含载荷字节 —— 参见
+    /// `docs/architecture.md` 中的脱敏规则。
     pub message: String,
 }
 
@@ -99,26 +99,26 @@ impl Finding {
     }
 }
 
-/// The outcome of a full pipeline run.
+/// 一次完整管线运行的结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub id: String,
     pub verdict: Verdict,
-    /// Aggregate confidence in `0.0..=1.0`.
+    /// 综合置信度，范围 `0.0..=1.0`。
     pub score: f32,
     pub findings: Vec<Finding>,
     pub elapsed_ms: u64,
-    /// True when the result was served from cache rather than recomputed.
+    /// 结果来自缓存而非重新计算时为 true。
     pub cached: bool,
 }
 
 impl ScanReport {
-    /// Fail-closed helper: anything that is not explicitly clean blocks.
+    /// 故障关闭辅助方法：任何非明确 clean 的结果都拦截。
     pub fn is_blocking(&self) -> bool {
         !matches!(self.verdict, Verdict::Clean)
     }
 
-    /// Build the report used when a stage errored. Always blocking.
+    /// 构建阶段出错时使用的报告。始终拦截。
     pub fn failed(id: impl Into<String>, reason: &str, elapsed_ms: u64) -> Self {
         Self {
             id: id.into(),
@@ -136,14 +136,14 @@ impl ScanReport {
     }
 }
 
-/// Runs every stage in order and fuses the result.
+/// 按顺序执行所有阶段并融合结果。
 ///
-/// This is the only entry point the servers should call.
+/// 这是服务层唯一应该调用的入口。
 pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     let started = Instant::now();
     let mut findings = Vec::new();
 
-    // Stage 1 — pre-check. A rejection here is terminal.
+    // 阶段 1 —— 预检。此处拒绝即为终态。
     if cfg.precheck_enabled {
         if let Err(rejection) = precheck::check(req, cfg) {
             return ScanReport::failed(
@@ -154,12 +154,12 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
         }
     }
 
-    // Stage 2 — parse. Parse failures are recorded, not fatal: an unparseable
-    // payload is itself suspicious but later stages may still match on bytes.
+    // 阶段 2 —— 解析。解析失败会被记录但不致命：无法解析的载荷本身就可疑，
+    // 但后续阶段仍可能基于字节匹配。
     match parser::parse(req) {
         Ok(parsed) => {
-            // Stage 3 — AI analysis (L2). No-op until a model is loaded.
-            // Runs before `parsed.findings` is moved out.
+            // 阶段 3 —— AI 分析（L2）。未加载模型时为空操作。
+            // 在 `parsed.findings` 被移出之前执行。
             if cfg.ai_enabled {
                 findings.extend(analyzer::analyze(&parsed));
             }
@@ -170,17 +170,17 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
                 Engine::Parser,
                 "parser.failed",
                 Severity::Warn,
-                format!("payload could not be parsed: {err}"),
+                format!("载荷无法解析：{err}"),
             ));
         }
     }
 
-    // Stage 4 — rule matching (L1). Runs on raw bytes regardless of parse outcome.
+    // 阶段 4 —— 规则匹配（L1）。无论解析结果如何，都基于原始字节执行。
     if cfg.rules_enabled {
         findings.extend(rules::match_all(&req.body));
     }
 
-    // Stage 5 — verdict fusion.
+    // 阶段 5 —— 判定融合。
     let (verdict, score) = verdict::fuse(&findings, cfg);
 
     ScanReport {
@@ -193,14 +193,12 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     }
 }
 
-/// Run the pipeline with L3 LLM analysis enabled.
+/// 启用 L3 LLM 分析的管线运行。
 ///
-/// Runs the fast path (L1 + L2) first, then — if `llm.enabled` — asks the
-/// configured LLM to classify the extracted text. The LLM's findings are
-/// fused with the rest.
+/// 先执行快路径（L1 + L2），然后 —— 若 `llm.enabled` —— 让配置的 LLM
+/// 对提取的文本进行分类。LLM 的发现会与其他结果融合。
 ///
-/// This is the only entry point that performs network I/O. Callers on the
-/// hot path should use [`run`] instead.
+/// 这是唯一执行网络 I/O 的入口。热路径上的调用方应使用 [`run`]。
 pub async fn run_deep(
     req: &ScanRequest,
     cfg: &crate::config::ScanConfig,
@@ -213,8 +211,8 @@ pub async fn run_deep(
         return report;
     }
 
-    // Re-parse to get the extracted text. The fast path already parsed once,
-    // but Parsed is not retained on the report.
+    // 重新解析以获取提取的文本。快路径已经解析过一次，但 Parsed 不会
+    // 保留在报告中。
     let Ok(parsed) = parser::parse(req) else {
         return report;
     };
@@ -226,7 +224,7 @@ pub async fn run_deep(
                 Engine::Ai,
                 "llm.init_error",
                 Severity::Warn,
-                format!("LLM analyzer unavailable: {err}"),
+                format!("LLM 分析器不可用：{err}"),
             ));
             let (verdict, score) = verdict::fuse(&report.findings, cfg);
             report.verdict = verdict;
@@ -245,8 +243,7 @@ pub async fn run_deep(
     report
 }
 
-/// Minimal unique-id generator. Avoids pulling in `uuid` for a correlation id
-/// that only needs to be unique within a process.
+/// 极简唯一 ID 生成器。避免为仅需进程内唯一的关联 ID 引入 `uuid`。
 fn uuid_v4() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -1,59 +1,58 @@
-# ZephyrScan configuration example.
+# ZephyrScan 配置示例。
 #
-# Copy to `conf/zephyrscan.toml` and adjust. Every value shown here is the
-# built-in default, so an empty file is also valid.
+# 复制为 `conf/zephyrscan.toml` 并按需调整。此处显示的每个值都是内置默认值，
+# 因此空文件也是有效的。
 #
-# Environment variables override this file. Prefix `ZEPHYR_`, use `__` for
-# nesting: `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`.
+# 环境变量会覆盖此文件。前缀 `ZEPHYR_`，用 `__` 表示嵌套：
+# `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`。
 
 [server]
-# HTTP scan + management API.
+# HTTP 扫描 + 管理 API。
 http_addr = "0.0.0.0:8080"
-# ICAP listener for proxy integration.
+# 用于代理集成的 ICAP 监听器。
 icap_addr = "0.0.0.0:1344"
-# Maximum concurrent in-flight scans.
+# 最大并发在途扫描数。
 max_concurrency = 256
 
 [scan]
-# Hard cap on payload size. Larger payloads are rejected before parsing.
+# 载荷大小硬上限。更大的载荷在解析前即被拒绝。
 max_body_bytes = 33554432        # 32 MiB
 
-# Pre-check stage. Each guard is individually switchable; the size limit is
-# always on and controlled by max_body_bytes.
+# 预检阶段。每个防护可独立开关；大小限制始终开启，由 max_body_bytes 控制。
 precheck_enabled = true
 precheck_type_sniff = true
 precheck_bomb_guard = true
 
-# L1 — signature / rule matching.
+# L1 —— 特征 / 规则匹配。
 rules_enabled = true
-# Directory of *.yar files, compiled by the yara-x backend at startup.
+# *.yar 文件目录，由 yara-x 后端在启动时编译。
 rules_dir = "rules"
 
-# L2 — AI inference. Requires a model at `model_path`.
+# L2 —— AI 推理。需要 `model_path` 处存在模型。
 ai_enabled = false
 model_path = "models/zephyrscan-v1.onnx"
-# Malicious probability at or above which the AI layer flags a payload.
+# AI 层标记载荷的恶意概率阈值（达到或超过即标记）。
 ai_threshold = 0.5
 
-# Verdict thresholds. `suspect_threshold` must not exceed `block_threshold`.
+# 判定阈值。`suspect_threshold` 不得超过 `block_threshold`。
 block_threshold = 0.8
 suspect_threshold = 0.3
 
 [llm]
-# L3 deep-semantic analysis. Opt-in and slow (seconds) — for zero-day
-# threats and social-engineering content that pattern matching cannot catch.
+# L3 深度语义分析。可选启用且较慢（秒级）—— 用于模式匹配无法捕获的
+# 零日威胁和社会工程内容。
 enabled = false
-# Any OpenAI-compatible chat-completions endpoint.
+# 任何兼容 OpenAI 的 chat-completions 端点。
 endpoint = "https://api.openai.com/v1/chat/completions"
-# Prefer ZEPHYR_LLM__API_KEY over putting the key in this file.
+# 优先使用 ZEPHYR_LLM__API_KEY，而非将密钥写入此文件。
 api_key = ""
 model = "gpt-4o-mini"
 timeout_secs = 30
 max_input_chars = 8000
 
 [cache]
-# Multi-level cache: Redis (L1) -> persistence store (L2) -> scan engine (L3).
-# A hit in L2 backfills L1. Write failures are logged and swallowed.
+# 多级缓存：Redis（L1）-> 持久化存储（L2）-> 扫描引擎（L3）。
+# L2 命中会回填 L1。写入失败会记录日志并忽略。
 enabled = false
 key_prefix = "zephyr"
 
@@ -61,8 +60,8 @@ key_prefix = "zephyr"
 url = "redis://127.0.0.1:6379"
 ttl_secs = 3600
 
-# Persistence store (L2). Uncomment to enable. Exactly one backend type:
-# "postgres", "mysql", or "mongodb".
+# 持久化存储（L2）。取消注释以启用。后端类型三选一：
+# "postgres"、"mysql" 或 "mongodb"。
 # [cache.persistence]
 # type = "postgres"
 # url = "postgres://user:pass@localhost/zephyr"
@@ -70,7 +69,7 @@ ttl_secs = 3600
 # ttl_secs = 0
 
 [logging]
-# "json" for production, "pretty" for local development.
+# 生产环境用 "json"，本地开发用 "pretty"。
 format = "json"
-# tracing env-filter directive.
+# tracing env-filter 指令。
 level = "info"

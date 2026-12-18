@@ -1,19 +1,19 @@
 /*
-   ZephyrScan XML rules.
+   ZephyrScan XML 规则。
 
-   Loaded by the yara-x backend from Phase 2 onward. Until then the built-in
-   signatures in src/pipeline/rules.rs cover the same ground.
+   从 Phase 2 起由 yara-x 后端加载。在此之前，src/pipeline/rules.rs 中的
+   内置特征覆盖相同范围。
 
-   Severity convention:
-     critical — always blocks
-     warn     — contributes to the suspicion score
+   严重度约定：
+     critical —— 始终拦截
+     warn     —— 计入可疑分数
 */
 
 rule xml_external_entity
 {
     meta:
         severity = "critical"
-        description = "XML entity declaration, the vehicle for XXE and entity-expansion attacks"
+        description = "XML 实体声明，XXE 和实体扩展攻击的载体"
         reference = "CWE-611"
 
     strings:
@@ -28,7 +28,7 @@ rule xml_xinclude_remote
 {
     meta:
         severity = "warn"
-        description = "XInclude directive that may reference external content"
+        description = "可能引用外部内容的 XInclude 指令"
 
     strings:
         $xi = "xi:include" nocase
@@ -42,7 +42,7 @@ rule xml_embedded_xslt
 {
     meta:
         severity = "critical"
-        description = "Embedded XSLT stylesheet, which can execute transformations and read local files"
+        description = "嵌入式 XSLT 样式表，可执行转换并读取本地文件"
 
     strings:
         $stylesheet = "xsl:stylesheet" nocase
@@ -56,7 +56,7 @@ rule xml_active_content
 {
     meta:
         severity = "critical"
-        description = "Active content element inside a document payload"
+        description = "文档载荷中的活动内容元素"
 
     strings:
         $script = "<script" nocase
@@ -72,7 +72,7 @@ rule xml_billion_laughs
 {
     meta:
         severity = "critical"
-        description = "Nested entity expansion pattern (billion laughs)"
+        description = "嵌套实体扩展模式（billion laughs）"
 
     strings:
         $entity = "<!ENTITY" nocase

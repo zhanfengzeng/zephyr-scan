@@ -1,4 +1,4 @@
-//! Integration tests for the rule engine and verdict fusion.
+//! 规则引擎和判定融合的集成测试。
 
 use bytes::Bytes;
 use zephyr_scan::config::ScanConfig;
@@ -94,7 +94,7 @@ fn repeated_warns_escalate_to_malicious() {
 
 #[test]
 fn thresholds_are_configurable() {
-    // With a very low block threshold, a single warn should block.
+    // 使用非常低的拦截阈值时，单个 warn 应该拦截。
     let cfg = ScanConfig {
         block_threshold: 0.1,
         suspect_threshold: 0.05,

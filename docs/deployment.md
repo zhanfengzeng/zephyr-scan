@@ -1,96 +1,87 @@
-# Deployment Guide
+# 部署指南
 
-## Docker (recommended)
+## Docker（推荐）
 
 ```bash
 docker compose up -d
 ```
 
-This starts ZephyrScan on ports `8080` (HTTP) and `1344` (ICAP), plus a Redis
-instance for result caching.
+这会在端口 `8080`（HTTP）和 `1344`（ICAP）上启动 ZephyrScan，并附带一个用于结果缓存的 Redis 实例。
 
-Verify:
+验证：
 
 ```bash
 curl -sS http://localhost:8080/health
 curl -sS http://localhost:8080/api/v1/status | jq
 ```
 
-## From source
+## 从源码构建
 
-### Requirements
+### 环境要求
 
-- Rust 1.80+ (MSVC toolchain on Windows, default toolchain elsewhere)
-- Redis 6+ (optional — only needed when `cache.enabled = true`)
+- Rust 1.80+（Windows 上使用 MSVC 工具链，其他平台使用默认工具链）
+- Redis 6+（可选 —— 仅在 `cache.enabled = true` 时需要）
 
-### Build
+### 构建
 
 ```bash
 cargo build --release
 ```
 
-The binary lands at `target/release/zephyr-scan`.
+二进制文件位于 `target/release/zephyr-scan`。
 
-### Run
+### 运行
 
 ```bash
 cp conf/zephyrscan.toml.example conf/zephyrscan.toml
 ./target/release/zephyr-scan --config conf/zephyrscan.toml
 ```
 
-## Configuration
+## 配置
 
-Configuration is layered — built-in defaults, then a TOML file, then
-environment variables. See `docs/api.md` for the full precedence rules and
-`conf/zephyrscan.toml.example` for every key.
+配置是分层的 —— 内置默认值、TOML 文件、环境变量。完整的优先级规则见 `docs/api.md`，每个配置项见 `conf/zephyrscan.toml.example`。
 
-### Production checklist
+### 生产检查清单
 
-| Setting | Recommended | Why |
+| 配置项 | 推荐值 | 原因 |
 |---|---|---|
-| `logging.format` | `json` | Machine-parseable for log ingestion |
-| `logging.level` | `info` | `debug` is verbose and may leak timing detail |
-| `cache.enabled` | `true` | Avoids rescanning identical payloads |
-| `scan.max_body_bytes` | as low as your traffic allows | Bounds worst-case memory |
-| `server.max_concurrency` | sized to CPU | Prevents queue collapse under load |
+| `logging.format` | `json` | 机器可解析，便于日志采集 |
+| `logging.level` | `info` | `debug` 过于冗长，可能泄露时序细节 |
+| `cache.enabled` | `true` | 避免重复扫描相同载荷 |
+| `scan.max_body_bytes` | 在流量允许范围内尽量低 | 限制最坏情况内存占用 |
+| `server.max_concurrency` | 按 CPU 核数设置 | 防止负载下队列崩溃 |
 
-## Running behind a proxy
+## 在代理后方运行
 
-ZephyrScan is designed to sit behind Squid or a similar ICAP-capable proxy.
-See the Squid snippet in `docs/api.md`.
+ZephyrScan 设计为部署在 Squid 或类似支持 ICAP 的代理之后。Squid 配置片段见 `docs/api.md`。
 
-If you expose the HTTP API directly, put it behind TLS and authentication —
-the API itself does not implement either.
+如果直接暴露 HTTP API，请将其置于 TLS 和认证之后 —— API 本身不实现这两者。
 
-## Resource limits
+## 资源限制
 
-The scanner is bounded by:
+扫描器受以下限制约束：
 
-- `scan.max_body_bytes` — hard cap on payload size (default 32 MiB)
-- `MAX_NODES = 200_000` — parser node ceiling
-- `MAX_DEPTH = 128` — parser nesting ceiling
-- `server.max_concurrency` — in-flight scan ceiling
+- `scan.max_body_bytes` —— 载荷大小硬上限（默认 32 MiB）
+- `MAX_NODES = 200_000` —— 解析器节点数上限
+- `MAX_DEPTH = 128` —— 解析器嵌套深度上限
+- `server.max_concurrency` —— 在途扫描数上限
 
-These are the defences against zip bombs, XML bombs and deeply-nested
-documents. Lower them if your traffic is more constrained.
+这些是防御 zip 炸弹、XML 炸弹和深度嵌套文档的手段。如果流量更受限，可以调低这些值。
 
-## Monitoring
+## 监控
 
-| Endpoint | Use |
+| 端点 | 用途 |
 |---|---|
-| `GET /health` | Liveness probe |
-| `GET /api/v1/status` | Readiness + config introspection |
+| `GET /health` | 存活探针 |
+| `GET /api/v1/status` | 就绪检查 + 配置内省 |
 
-Logs are structured JSON. Every scan emits one `scan complete` (or
-`icap scan complete`) event carrying `id`, `verdict`, `score`, `findings`,
-`bytes` and `elapsed_ms`. Payload content is never logged.
+日志为结构化 JSON。每次扫描发出一条 `scan complete`（或 `icap scan complete`）事件，携带 `id`、`verdict`、`score`、`findings`、`bytes` 和 `elapsed_ms`。载荷内容永不记录。
 
-## Upgrading
+## 升级
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-Configuration is read at startup only — restart the process to pick up
-changes.
+配置仅在启动时读取 —— 修改后需重启进程才能生效。

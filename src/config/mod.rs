@@ -1,11 +1,11 @@
-//! Configuration loading.
+//! 配置加载。
 //!
-//! Layered, lowest precedence first:
+//! 分层，优先级从低到高：
 //!
-//! 1. Built-in defaults ([`Settings::default`]).
-//! 2. A TOML file (`conf/zephyrscan.toml` by default).
-//! 3. Environment variables prefixed `ZEPHYR_`, using `__` as the nesting
-//!    separator — e.g. `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`.
+//! 1. 内置默认值（[`Settings::default`]）。
+//! 2. TOML 文件（默认 `conf/zephyrscan.toml`）。
+//! 3. 以 `ZEPHYR_` 为前缀的环境变量，用 `__` 作为嵌套分隔符 ——
+//!    例如 `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`。
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
-/// Fully resolved runtime configuration.
+/// 完全解析后的运行时配置。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Settings {
     #[serde(default)]
@@ -28,15 +28,15 @@ pub struct Settings {
     pub logging: LoggingConfig,
 }
 
-/// Network listener settings.
+/// 网络监听器设置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Address the HTTP management/scan API binds to.
+    /// HTTP 管理/扫描 API 绑定的地址。
     pub http_addr: String,
-    /// Address the ICAP listener binds to.
+    /// ICAP 监听器绑定的地址。
     pub icap_addr: String,
-    /// Maximum concurrent in-flight scans.
+    /// 最大并发扫描数。
     pub max_concurrency: usize,
 }
 
@@ -50,36 +50,35 @@ impl Default for ServerConfig {
     }
 }
 
-/// Scan-pipeline behaviour.
+/// 扫描管线行为。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ScanConfig {
-    /// Hard cap on payload size. Anything larger is rejected outright.
+    /// 载荷大小硬上限。超过则直接拒绝。
     pub max_body_bytes: usize,
-    /// Run the pre-check stage. Off means payloads go straight to parsing.
+    /// 运行预检阶段。关闭则载荷直接进入解析。
     pub precheck_enabled: bool,
-    /// Pre-check: reject payloads whose sniffed type contradicts the declared
-    /// Content-Type.
+    /// 预检：拒绝嗅探类型与声明的 Content-Type 矛盾的载荷。
     pub precheck_type_sniff: bool,
-    /// Pre-check: reject XML documents declaring DTD entities.
+    /// 预检：拒绝声明 DTD 实体的 XML 文档。
     pub precheck_bomb_guard: bool,
-    /// Run the L1 rule engine.
+    /// 运行 L1 规则引擎。
     pub rules_enabled: bool,
-    /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
+    /// 包含 `*.yar` 规则文件的目录，由 yara-x 后端加载。
     pub rules_dir: PathBuf,
-    /// Run the L2 AI analyzer. Requires a loaded model.
+    /// 运行 L2 AI 分析器。需要已加载的模型。
     pub ai_enabled: bool,
-    /// Malicious probability at or above which the AI layer flags a payload.
+    /// 达到或超过此恶意概率时 AI 层标记载荷。
     pub ai_threshold: f32,
-    /// Score at or above which a payload is [`Verdict::Malicious`].
+    /// 达到或超过此分数时载荷为 [`Verdict::Malicious`]。
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
     pub block_threshold: f32,
-    /// Score at or above which a payload is [`Verdict::Suspicious`].
+    /// 达到或超过此分数时载荷为 [`Verdict::Suspicious`]。
     ///
     /// [`Verdict::Suspicious`]: crate::pipeline::Verdict::Suspicious
     pub suspect_threshold: f32,
-    /// Path to the ONNX model, used when `ai_enabled`.
+    /// ONNX 模型路径，`ai_enabled` 时使用。
     pub model_path: PathBuf,
 }
 
@@ -101,24 +100,23 @@ impl Default for ScanConfig {
     }
 }
 
-/// LLM (L3) deep-semantic analysis settings.
+/// LLM（L3）深度语义分析设置。
 ///
-/// L3 is opt-in and slow (seconds). It exists for zero-day threats and
-/// social-engineering content that pattern matching cannot catch.
+/// L3 可选且慢（秒级）。用于规则匹配无法捕获的零日威胁和社工内容。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    /// Enable L3 analysis. Off by default.
+    /// 启用 L3 分析。默认关闭。
     pub enabled: bool,
-    /// OpenAI-compatible chat-completions endpoint.
+    /// OpenAI 兼容的 chat-completions 端点。
     pub endpoint: String,
-    /// API key. Read from `ZEPHYR_LLM__API_KEY` in preference to the file.
+    /// API 密钥。优先从 `ZEPHYR_LLM__API_KEY` 读取。
     pub api_key: String,
-    /// Model name passed to the endpoint.
+    /// 传递给端点的模型名。
     pub model: String,
-    /// Request timeout in seconds.
+    /// 请求超时（秒）。
     pub timeout_secs: u64,
-    /// Maximum characters of extracted text sent to the model.
+    /// 发送给模型的提取文本最大字符数。
     pub max_input_chars: usize,
 }
 
@@ -135,20 +133,20 @@ impl Default for LlmConfig {
     }
 }
 
-/// Cache settings.
+/// 缓存设置。
 ///
-/// Two layers: Redis (L1) and a persistence store (L2). Reads walk L1 → L2
-/// and backfill on an L2 hit. Writes fan out to both.
+/// 两层：Redis（L1）和持久化存储（L2）。读取走 L1 → L2，
+/// L2 命中时回填 L1。写入扇出到两层。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// Master switch. Off means no caching at all.
+    /// 总开关。关闭则完全不缓存。
     pub enabled: bool,
-    /// Key prefix, so several deployments can share one Redis.
+    /// 键前缀，让多个部署可以共享一个 Redis。
     pub key_prefix: String,
-    /// L1 — Redis.
+    /// L1 —— Redis。
     pub redis: RedisConfig,
-    /// L2 — persistence store. `None` disables the layer.
+    /// L2 —— 持久化存储。`None` 禁用该层。
     pub persistence: Option<PersistenceConfig>,
 }
 
@@ -163,13 +161,13 @@ impl Default for CacheConfig {
     }
 }
 
-/// Redis (L1) settings.
+/// Redis（L1）设置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RedisConfig {
-    /// Redis connection string, e.g. `redis://127.0.0.1:6379`.
+    /// Redis 连接字符串，例如 `redis://127.0.0.1:6379`。
     pub url: String,
-    /// How long a cached entry stays valid, in seconds.
+    /// 缓存条目有效期（秒）。
     pub ttl_secs: u64,
 }
 
@@ -182,20 +180,20 @@ impl Default for RedisConfig {
     }
 }
 
-/// Persistence store (L2) settings.
+/// 持久化存储（L2）设置。
 ///
-/// Exactly one backend type is active — MongoDB or a relational database.
+/// 只激活一种后端类型 —— MongoDB 或关系型数据库。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PersistenceConfig {
-    /// Backend type: `postgres`, `mysql`, or `mongodb`.
+    /// 后端类型：`postgres`、`mysql` 或 `mongodb`。
     #[serde(rename = "type")]
     pub backend_type: PersistenceType,
-    /// Connection string.
+    /// 连接字符串。
     pub url: String,
-    /// Table (relational) or collection (MongoDB) name.
+    /// 表名（关系型）或集合名（MongoDB）。
     pub table: String,
-    /// How long an entry stays valid, in seconds. 0 means never expire.
+    /// 条目有效期（秒）。0 表示永不过期。
     pub ttl_secs: u64,
 }
 
@@ -210,7 +208,7 @@ impl Default for PersistenceConfig {
     }
 }
 
-/// Which persistence backend to use.
+/// 使用哪种持久化后端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PersistenceType {
@@ -219,13 +217,13 @@ pub enum PersistenceType {
     Mongodb,
 }
 
-/// Logging settings.
+/// 日志设置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LoggingConfig {
-    /// `json` for structured output, `pretty` for local development.
+    /// `json` 用于结构化输出，`pretty` 用于本地开发。
     pub format: LogFormat,
-    /// `tracing` env-filter directive, e.g. `info,zephyr_scan=debug`.
+    /// `tracing` env-filter 指令，例如 `info,zephyr_scan=debug`。
     pub level: String,
 }
 
@@ -246,7 +244,7 @@ pub enum LogFormat {
 }
 
 impl Settings {
-    /// Load settings from an optional TOML file, then apply env overrides.
+    /// 从可选的 TOML 文件加载设置，然后应用环境变量覆盖。
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut builder = ::config::Config::builder();
 
@@ -262,41 +260,40 @@ impl Settings {
 
         let raw = builder.build()?;
 
-        // Deserialize over the defaults so a partial file still yields a
-        // complete Settings. A malformed file is a hard error — silently
-        // falling back to defaults would be dangerous in a security tool.
-        // `try_deserialize` consumes the Config, so clone it for the
-        // missing-table check that follows.
+        // 在默认值之上反序列化，让部分文件仍能产出完整的 Settings。
+        // 格式错误的文件是硬错误 —— 在安全工具中静默回退到默认值
+        // 是危险的。`try_deserialize` 会消费 Config，所以克隆它
+        // 用于后续的缺失表检查。
         let mut settings: Settings = raw.clone().try_deserialize()?;
         settings.apply_defaults_for_missing(&raw);
         settings.validate()?;
         Ok(settings)
     }
 
-    /// Reject configurations that would produce nonsensical behaviour.
+    /// 拒绝会产生无意义行为的配置。
     fn validate(&self) -> Result<()> {
         if self.scan.suspect_threshold > self.scan.block_threshold {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.suspect_threshold ({}) must not exceed scan.block_threshold ({})",
+                "scan.suspect_threshold（{}）不能超过 scan.block_threshold（{}）",
                 self.scan.suspect_threshold,
                 self.scan.block_threshold
             )));
         }
         if self.scan.max_body_bytes == 0 {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.max_body_bytes must be greater than 0"
+                "scan.max_body_bytes 必须大于 0"
             )));
         }
         if self.server.max_concurrency == 0 {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "server.max_concurrency must be greater than 0"
+                "server.max_concurrency 必须大于 0"
             )));
         }
         Ok(())
     }
 
-    /// The `config` crate replaces whole tables rather than merging them, so
-    /// any table absent from the file is restored from the defaults here.
+    /// `config` crate 会替换整个表而非合并，所以文件中缺失的表
+    /// 在这里从默认值恢复。
     fn apply_defaults_for_missing(&mut self, raw: &::config::Config) {
         if raw.get_table("server").is_err() {
             self.server = ServerConfig::default();

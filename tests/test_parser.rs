@@ -1,7 +1,7 @@
-//! Integration tests for the parser.
+//! 解析器的集成测试。
 //!
-//! These exercise the public pipeline entry point rather than the parser
-//! internals, so they keep working when the parser implementation changes.
+//! 这些测试调用公开管线入口而非解析器内部实现，
+//! 因此在解析器实现变更后仍能继续工作。
 
 use bytes::Bytes;
 use zephyr_scan::config::ScanConfig;
@@ -94,7 +94,7 @@ fn malformed_xml_does_not_panic() {
         &req("application/xml", "<a><b></a>"),
         &ScanConfig::default(),
     );
-    // A parse failure is recorded, not fatal — the pipeline still completes.
+    // 解析失败会被记录，但不是致命的 —— 管线仍然完成。
     assert!(report.findings.iter().any(|f| f.rule_id == "parser.failed"));
 }
 

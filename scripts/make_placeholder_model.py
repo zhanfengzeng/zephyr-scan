@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Create a placeholder ONNX model matching the ZephyrScan inference contract.
+"""创建一个符合 ZephyrScan 推理契约的占位 ONNX 模型。
 
-This is NOT a trained classifier. It exists so the inference pipeline can be
-exercised end to end before a real model is trained (Phase 3.2).
+这**不是**训练好的分类器。它的存在是为了在真实模型训练完成之前（Phase 3.2）
+端到端跑通推理管线。
 
-Contract (see models/README.md):
-    input:  input_ids      int64    [batch, 512]
-    output: malicious_prob float32  [batch, 1]   range 0..1
+契约（见 models/README.md）：
+    输入：  input_ids      int64    [batch, 512]
+    输出：  malicious_prob float32  [batch, 1]   范围 0..1
 
-The placeholder computes sigmoid(mean(input_ids) / 1000), so different inputs
-produce different outputs — enough to verify that inference actually runs.
+占位模型计算 sigmoid(mean(input_ids) / 1000)，因此不同输入产生不同输出 ——
+足以验证推理确实在运行。
 
-Usage:
+用法：
     python scripts/make_placeholder_model.py [--out models/zephyrscan-v1.onnx]
 """
 
@@ -38,19 +38,19 @@ def build_model() -> onnx.ModelProto:
         "malicious_prob", TensorProto.FLOAT, ["batch", 1]
     )
 
-    # Constants
+    # 常量
     scale = helper.make_tensor("scale", TensorProto.FLOAT, [1], [1000.0])
     shape = helper.make_tensor("shape", TensorProto.INT64, [2], [-1, 1])
 
     nodes = [
-        # Cast int64 -> float32
+        # int64 -> float32
         helper.make_node("Cast", ["input_ids"], ["ids_float"], to=TensorProto.FLOAT),
-        # Mean over the token axis -> [batch]
-        # (opset 13: axes is an attribute, not an input)
+        # 沿 token 轴求均值 -> [batch]
+        # （opset 13：axes 是属性，不是输入）
         helper.make_node("ReduceMean", ["ids_float"], ["mean"], axes=[1], keepdims=0),
-        # Scale down so the sigmoid is not saturated
+        # 缩小比例，避免 sigmoid 饱和
         helper.make_node("Div", ["mean", "scale"], ["scaled"]),
-        # Reshape [batch] -> [batch, 1]
+        # 重塑 [batch] -> [batch, 1]
         helper.make_node("Reshape", ["scaled", "shape"], ["reshaped"]),
         # Sigmoid -> 0..1
         helper.make_node("Sigmoid", ["reshaped"], ["malicious_prob"]),
@@ -84,9 +84,9 @@ def main() -> None:
     onnx.save(model, args.out)
 
     size_kb = args.out.stat().st_size / 1024
-    print(f"wrote {args.out} ({size_kb:.1f} KB)")
+    print(f"已写入 {args.out}（{size_kb:.1f} KB）")
 
-    # Sanity check: run the model through reference evaluation.
+    # 健全性检查：通过参考求值器运行模型。
     try:
         from onnx.reference import ReferenceEvaluator
 
@@ -94,9 +94,9 @@ def main() -> None:
         for value in (0, 500, 1000):
             ids = np.full((1, MAX_TOKENS), value, dtype=np.int64)
             out = sess.run(None, {"input_ids": ids})[0]
-            print(f"  input={value:>5} -> malicious_prob={float(out[0][0]):.6f}")
+            print(f"  输入={value:>5} -> malicious_prob={float(out[0][0]):.6f}")
     except ImportError:
-        print("  (onnx.reference unavailable; skipping sanity check)")
+        print("  （onnx.reference 不可用；跳过健全性检查）")
 
 
 if __name__ == "__main__":

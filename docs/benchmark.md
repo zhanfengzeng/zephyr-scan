@@ -1,47 +1,46 @@
-# ZephyrScan Benchmark Report
+# ZephyrScan 基准测试报告
 
-Generated: 2026-12-17 22:13:31
+生成时间：2026-12-17 22:13:31
 
-## Environment
+## 环境
 
 | | |
 |---|---|
-| Build | release |
-| Rule backend | yara-x |
-| AI layer | disabled (L1 only) |
+| 构建 | release |
+| 规则后端 | yara-x |
+| AI 层 | 已禁用（仅 L1） |
 
-## Scan latency
+## 扫描延迟
 
-| Payload | Bytes | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |
+| 载荷 | 字节数 | 迭代次数 | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---|---|---|---|
 | 1 KB | 78 | 200 | 13.8 | 18.9 | 27.3 |
 | 100 KB | 101,653 | 100 | 15.1 | 31.2 | 42.8 |
 | 1 MB | 1,048,332 | 30 | 29.8 | 45.9 | 50.2 |
 | 10 MB | 10,482,618 | 10 | 77.3 | 94.4 | 94.4 |
 
-## Throughput
+## 吞吐量
 
-| Concurrency | Requests | Wall (s) | req/s | p50 (ms) | p95 (ms) |
+| 并发数 | 请求数 | 耗时 (s) | req/s | p50 (ms) | p95 (ms) |
 |---|---|---|---|---|---|
 | 1 | 10 | 0.12 | 80 | 15.1 | 15.6 |
 | 10 | 100 | 0.04 | 2674 | 3.1 | 4.9 |
 | 50 | 500 | 0.18 | 2820 | 13.1 | 21.3 |
 | 100 | 1000 | 0.42 | 2356 | 21.9 | 38.6 |
 
-## Detection
+## 检测能力
 
-| Metric | Result | Target |
+| 指标 | 结果 | 目标 |
 |---|---|---|
-| Known-threat detection | 100.0% (3/3) | >= 99% |
-| False positive rate | 0.0% (0/2) | <= 0.1% |
+| 已知威胁检出率 | 100.0% (3/3) | >= 99% |
+| 误报率 | 0.0% (0/2) | <= 0.1% |
 
-## Memory
+## 内存
 
-Server RSS after a 50-scan burst: **22.3 MB** (target <= 512 MB)
+50 次扫描突发后的服务端 RSS：**22.3 MB**（目标 <= 512 MB）
 
-## Notes
+## 说明
 
-- Latency is measured end to end over HTTP, including JSON serialization.
-- The AI layer is disabled; L2 inference adds per-scan cost once a model is loaded.
-- Detection is measured against the sample corpus in `tests/test_samples/`.
-  This is a small corpus — the rates are indicative, not statistically significant.
+- 延迟通过 HTTP 端到端测量，包含 JSON 序列化。
+- AI 层已禁用；加载模型后 L2 推理会增加每次扫描的开销。
+- 检测能力基于 `tests/test_samples/` 中的样本语料测量。这是一个小语料库 —— 比率仅供参考，不具备统计显著性。

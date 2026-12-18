@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Benchmark ZephyrScan against a corpus of sample files.
+# 针对样本文件语料库对 ZephyrScan 做基准测试。
 #
-# Usage:
+# 用法：
 #   ./scripts/benchmark.sh [base_url] [iterations]
 #
-# Defaults: http://localhost:8080, 100 iterations per sample.
+# 默认值：http://localhost:8080，每个样本 100 次迭代。
 #
-# Reports p50/p95/p99 latency per sample and the verdict distribution.
+# 报告每个样本的 p50/p95/p99 延迟和判定分布。
 
 set -euo pipefail
 
@@ -15,27 +15,27 @@ ITERATIONS="${2:-100}"
 SAMPLES_DIR="${SAMPLES_DIR:-tests/test_samples}"
 
 if ! command -v curl >/dev/null 2>&1; then
-    echo "error: curl is required" >&2
+    echo "错误：需要 curl" >&2
     exit 1
 fi
 
 if ! curl -fsS "${BASE_URL}/health" >/dev/null 2>&1; then
-    echo "error: ${BASE_URL}/health is not reachable — is zephyr-scan running?" >&2
+    echo "错误：${BASE_URL}/health 不可达 —— zephyr-scan 是否在运行？" >&2
     exit 1
 fi
 
-echo "benchmarking ${BASE_URL} with ${ITERATIONS} iterations per sample"
+echo "正在基准测试 ${BASE_URL}，每个样本 ${ITERATIONS} 次迭代"
 echo
 
 shopt -s nullglob
 samples=("${SAMPLES_DIR}"/clean/* "${SAMPLES_DIR}"/malicious/*)
 
 if [ ${#samples[@]} -eq 0 ]; then
-    echo "error: no samples found under ${SAMPLES_DIR}" >&2
+    echo "错误：在 ${SAMPLES_DIR} 下未找到样本" >&2
     exit 1
 fi
 
-printf "%-40s %8s %8s %8s %10s\n" "sample" "p50(ms)" "p95(ms)" "p99(ms)" "verdict"
+printf "%-40s %8s %8s %8s %10s\n" "样本" "p50(ms)" "p95(ms)" "p99(ms)" "判定"
 printf "%-40s %8s %8s %8s %10s\n" "----------------------------------------" "--------" "--------" "--------" "----------"
 
 for sample in "${samples[@]}"; do
@@ -45,7 +45,7 @@ for sample in "${samples[@]}"; do
     verdict="unknown"
 
     for _ in $(seq 1 "${ITERATIONS}"); do
-        # %{time_total} is seconds; convert to milliseconds.
+        # %{time_total} 是秒；转换为毫秒。
         t="$(curl -sS -o /tmp/zephyr_resp.json -w '%{time_total}' \
             -X POST "${BASE_URL}/api/v1/scan" \
             -H 'Content-Type: application/octet-stream' \
@@ -65,4 +65,4 @@ for sample in "${samples[@]}"; do
 done
 
 echo
-echo "done"
+echo "完成"

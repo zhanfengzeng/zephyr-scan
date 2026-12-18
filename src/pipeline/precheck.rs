@@ -1,37 +1,36 @@
-//! Stage 1 — pre-check.
+//! 阶段 1 —— 预检。
 //!
-//! Cheap, allocation-light guards that run before any parsing. Their job is to
-//! reject input that would be dangerous or wasteful to analyze at all.
+//! 在解析之前执行的轻量、低开销防护。职责是拒绝那些分析起来危险或
+//! 浪费资源的输入。
 
 use crate::config::ScanConfig;
 use crate::pipeline::ScanRequest;
 use crate::Error;
 
-/// Guard the payload against size and shape abuse.
+/// 防护载荷免受大小和形态滥用。
 ///
-/// Returns `Err(Error::Rejected(_))` when the payload must not be scanned.
+/// 当载荷不应被扫描时返回 `Err(Error::Rejected(_))`。
 ///
-/// Each guard is individually switchable via [`ScanConfig`]. The size limit is
-/// always enforced — it is the primary defence against resource exhaustion and
-/// is controlled by `max_body_bytes` rather than a boolean.
+/// 每道防护都可通过 [`ScanConfig`] 独立开关。大小限制始终生效 ——
+/// 它是防资源耗尽的第一道防线，由 `max_body_bytes` 控制而非布尔值。
 pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
-    // 1. Size limit — always on. The primary defence against resource
-    //    exhaustion; raise max_body_bytes to relax it.
+    // 1. 大小限制 —— 始终生效。防资源耗尽的第一道防线；
+    //    调大 max_body_bytes 可放宽。
     if req.len() > cfg.max_body_bytes {
         return Err(Error::Rejected(format!(
-            "payload of {} bytes exceeds limit of {} bytes",
+            "载荷 {} 字节，超过限制 {} 字节",
             req.len(),
             cfg.max_body_bytes
         )));
     }
 
-    // 2. Empty payloads are trivially clean; let the caller short-circuit.
+    // 2. 空载荷天然干净；让调用方短路。
     if req.is_empty() {
         return Ok(());
     }
 
-    // 3. Declared vs. actual type. A mismatch is not fatal on its own, but a
-    //    declared XML/HL7 payload that sniffs as an archive is a red flag.
+    // 3. 声明类型 vs 实际类型。类型不匹配本身不致命，但声明为
+    //    XML/HL7 却嗅探为压缩包的载荷是危险信号。
     if cfg.precheck_type_sniff {
         if let Some(declared) = &req.content_type {
             if let Some(actual) = infer::get(&req.body) {
@@ -41,7 +40,7 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
                     || declared.contains("hl7");
                 if declared_is_text && !actual.mime_type().starts_with("text/") {
                     return Err(Error::Rejected(format!(
-                        "declared content-type {declared} but payload sniffs as {}",
+                        "声明的 content-type 是 {declared}，但载荷嗅探为 {}",
                         actual.mime_type()
                     )));
                 }
@@ -49,12 +48,11 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
         }
     }
 
-    // 4. XML bomb guard: reject documents carrying a DTD with entity
-    //    declarations. This is a byte-level heuristic that runs before the
-    //    parser ever sees the document.
+    // 4. XML 炸弹防护：拒绝携带 DTD 实体声明的文档。这是字节级启发式，
+    //    在解析器看到文档之前执行。
     if cfg.precheck_bomb_guard && looks_like_xml(&req.body) && has_dtd_entity(&req.body) {
         return Err(Error::Rejected(
-            "XML document declares DTD entities (possible entity-expansion attack)".into(),
+            "XML 文档声明了 DTD 实体（可能是实体扩展攻击）".into(),
         ));
     }
 
@@ -66,7 +64,7 @@ fn looks_like_xml(body: &[u8]) -> bool {
     head.windows(5).any(|w| w == b"<?xml".as_slice()) || head.starts_with(b"<")
 }
 
-/// Detect `<!ENTITY` inside a `<!DOCTYPE ...>` block.
+/// 检测 `<!DOCTYPE ...>` 块内的 `<!ENTITY`。
 fn has_dtd_entity(body: &[u8]) -> bool {
     let lower: Vec<u8> = body
         .iter()
@@ -127,7 +125,7 @@ mod tests {
         assert!(check(&req(None, ""), &cfg).is_ok());
     }
 
-    // --- switchable guards -------------------------------------------------
+    // --- 可开关的防护 -------------------------------------------------
 
     #[test]
     fn bomb_guard_can_be_disabled() {
@@ -146,15 +144,15 @@ mod tests {
             precheck_type_sniff: false,
             ..Default::default()
         };
-        // A ZIP header declared as XML would normally be rejected.
+        // 声明为 XML 的 ZIP 头通常会被拒绝。
         let zip_like = "PK\x03\x04not really xml";
         assert!(check(&req(Some("application/xml"), zip_like), &cfg).is_ok());
     }
 
     #[test]
     fn size_limit_is_always_enforced() {
-        // The size limit has no boolean switch — it is controlled by
-        // max_body_bytes and stays active even with every guard off.
+        // 大小限制没有布尔开关 —— 它由 max_body_bytes 控制，
+        // 即使所有防护都关闭也保持生效。
         let cfg = ScanConfig {
             precheck_enabled: false,
             precheck_type_sniff: false,

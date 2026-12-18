@@ -1,10 +1,9 @@
-# --- build stage ---------------------------------------------------------
+# --- 构建阶段 ---------------------------------------------------------
 FROM rust:1.83-slim AS builder
 
 WORKDIR /build
 
-# Cache dependencies separately from source so a code-only change does not
-# rebuild the whole dependency tree.
+# 将依赖与源码分开缓存，这样仅修改代码时不会重建整个依赖树。
 COPY Cargo.toml Cargo.lock* ./
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
     && cargo build --release \
@@ -13,14 +12,14 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
 COPY src ./src
 RUN touch src/main.rs src/lib.rs && cargo build --release
 
-# --- runtime stage -------------------------------------------------------
+# --- 运行阶段 -------------------------------------------------------
 FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user: the scanner never needs privileges.
+# 非 root 用户：扫描器永远不需要特权。
 RUN useradd --system --no-create-home --shell /usr/sbin/nologin zephyr
 
 WORKDIR /app
@@ -31,7 +30,7 @@ COPY rules /app/rules
 
 USER zephyr
 
-# 8080 = HTTP API, 1344 = ICAP
+# 8080 = HTTP API，1344 = ICAP
 EXPOSE 8080 1344
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

@@ -1,19 +1,17 @@
-//! Structured logging setup.
+//! 结构化日志设置。
 //!
-//! Two formats are supported: JSON for production ingestion, and a compact
-//! pretty format for local development.
+//! 支持两种格式：JSON 用于生产环境采集，紧凑的 pretty 格式用于本地开发。
 //!
-//! # Redaction
+//! # 脱敏
 //!
-//! Payload bytes must never reach the log. Log identifiers, sizes, verdicts
-//! and rule ids — never content. See `docs/architecture.md`.
+//! 载荷字节绝不能进入日志。记录标识符、大小、判定和规则 ID ——
+//! 绝不记录内容。参见 `docs/architecture.md`。
 
 use crate::config::{LogFormat, LoggingConfig};
 
-/// Install the global `tracing` subscriber.
+/// 安装全局 `tracing` 订阅器。
 ///
-/// Safe to call once; subsequent calls are ignored so tests can run in the
-/// same process.
+/// 可安全调用一次；后续调用被忽略，让测试可以在同一进程中运行。
 pub fn init(cfg: &LoggingConfig) {
     let filter = tracing_subscriber::EnvFilter::try_new(&cfg.level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -31,7 +29,7 @@ pub fn init(cfg: &LoggingConfig) {
             .try_init(),
     };
 
-    // Already initialized by an earlier call — not an error.
+    // 已被之前的调用初始化 —— 不是错误。
     let _ = result;
 }
 
