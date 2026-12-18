@@ -5,21 +5,21 @@ pub mod icap;
 
 use std::sync::Arc;
 
-use crate::cache::Cache;
+use crate::cache::CacheManager;
 use crate::config::Settings;
 
 /// State shared by every request handler.
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
-    pub cache: Arc<dyn Cache>,
+    pub cache: Arc<CacheManager>,
 }
 
 impl AppState {
-    pub fn new(settings: Settings, cache: Arc<dyn Cache>) -> Self {
+    pub fn new(settings: Settings, cache: CacheManager) -> Self {
         Self {
             settings: Arc::new(settings),
-            cache,
+            cache: Arc::new(cache),
         }
     }
 }

@@ -62,14 +62,12 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
 
     // Cache lookup. Any cache error is non-fatal — fall through to a scan.
     let key = cache::key_for(&state.settings.cache.key_prefix, &req.body);
-    if state.settings.cache.enabled {
-        match state.cache.get(&key).await {
-            Ok(Some(report)) => {
-                tracing::debug!(id = %req.id, "cache hit");
-                return Json(report).into_response();
-            }
-            Ok(None) => {}
-            Err(err) => tracing::warn!(error = %err, "cache lookup failed; scanning anyway"),
+    let payload_hash = cache::hash_payload(&req.body);
+    if state.cache.is_enabled() {
+        if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
+            tracing::debug!(id = %req.id, "cache hit");
+            report.cached = true;
+            return Json(report).into_response();
         }
     }
 
@@ -91,10 +89,9 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
         "scan complete"
     );
 
-    if state.settings.cache.enabled {
-        if let Err(err) = state.cache.set(&key, &report).await {
-            tracing::warn!(error = %err, "cache store failed");
-        }
+    if state.cache.is_enabled() {
+        let entry = cache::CachedEntry::new(payload_hash, report.clone());
+        state.cache.set(&key, &entry).await;
     }
 
     Json(report).into_response()
@@ -113,15 +110,14 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::NullCache;
+    use crate::cache::CacheManager;
     use crate::config::Settings;
     use axum::body::Body;
     use axum::http::Request;
-    use std::sync::Arc;
     use tower::ServiceExt;
 
     fn app() -> Router {
-        let state = AppState::new(Settings::default(), Arc::new(NullCache));
+        let state = AppState::new(Settings::default(), CacheManager::disabled());
         router(state)
     }
 

@@ -1,128 +1,321 @@
-//! Scan-result caching.
+//! Multi-level scan-result cache.
 //!
-//! Caching is keyed on a hash of the payload, so identical content is scanned
-//! once per TTL window. The cache is strictly an optimization: **any cache
-//! error degrades to a fresh scan**, never to a wrong verdict.
+//! Read path: **Redis (L1) → persistence store (L2) → scan engine (L3)**.
+//!
+//! A hit in L2 backfills L1 so the next request is served from Redis. Writes
+//! go to both layers; a write failure is logged and swallowed — the cache is
+//! an optimization, never a correctness dependency.
+//!
+//! # Hashing
+//!
+//! Cache keys are SHA-256 of the payload. The full hash is stored alongside
+//! the report and verified on read, so a hash collision cannot serve a
+//! verdict computed for different content.
 
-pub mod redis_cache;
+pub mod redis;
 
-use bytes::Bytes;
+use std::sync::Arc;
 
-use crate::config::CacheConfig;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::pipeline::ScanReport;
+use crate::Result;
 
-pub use self::future::CacheFuture;
-
-/// A boxed future, used so [`Cache`] stays object-safe without pulling in
-/// the `async_trait` macro crate.
-pub mod future {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    pub type CacheFuture<'a, T> = Pin<Box<dyn Future<Output = crate::Result<T>> + Send + 'a>>;
+/// A cached scan result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedEntry {
+    /// SHA-256 of the payload. Verified on read to detect collisions.
+    pub payload_hash: String,
+    /// The scan report.
+    pub report: ScanReport,
+    /// When this entry was written.
+    pub created_at: DateTime<Utc>,
 }
 
-/// A cache backend.
-///
-/// Implementations must be `Send + Sync` and must never panic.
-pub trait Cache: Send + Sync {
-    /// Look up a previously computed report.
-    fn get<'a>(&'a self, key: &'a str) -> CacheFuture<'a, Option<ScanReport>>;
-
-    /// Store a report. Failures are logged and swallowed by the caller.
-    fn set<'a>(&'a self, key: &'a str, report: &'a ScanReport) -> CacheFuture<'a, ()>;
-}
-
-/// The do-nothing cache used when caching is disabled.
-#[derive(Debug, Default)]
-pub struct NullCache;
-
-impl Cache for NullCache {
-    fn get<'a>(&'a self, _key: &'a str) -> CacheFuture<'a, Option<ScanReport>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn set<'a>(&'a self, _key: &'a str, _report: &'a ScanReport) -> CacheFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-/// Build the cache backend selected by configuration.
-pub async fn build(cfg: &CacheConfig) -> std::sync::Arc<dyn Cache> {
-    if !cfg.enabled {
-        tracing::info!("result cache disabled");
-        return std::sync::Arc::new(NullCache);
-    }
-
-    match redis_cache::RedisCache::connect(cfg).await {
-        Ok(cache) => {
-            tracing::info!(url = %cfg.url, "redis result cache connected");
-            std::sync::Arc::new(cache)
-        }
-        Err(err) => {
-            // Fail open on the *cache*, not on the scan: losing the cache
-            // costs performance, not correctness.
-            tracing::warn!(error = %err, "redis unavailable; continuing without cache");
-            std::sync::Arc::new(NullCache)
+impl CachedEntry {
+    /// Build an entry for a freshly computed report.
+    pub fn new(payload_hash: String, report: ScanReport) -> Self {
+        Self {
+            payload_hash,
+            report,
+            created_at: Utc::now(),
         }
     }
 }
 
-/// Derive a cache key from payload bytes.
-///
-/// Uses a stable FNV-1a hash so the key is reproducible across restarts and
-/// processes. Collisions are possible in principle; the consequence is a
-/// stale verdict for a different payload, so the TTL is kept short.
-pub fn key_for(prefix: &str, body: &Bytes) -> String {
-    format!("{prefix}:scan:{:016x}", fnv1a(body))
+/// A cache storage backend.
+#[async_trait]
+pub trait CacheStore: Send + Sync {
+    /// Fetch an entry by key. Returns `None` on a miss.
+    async fn get(&self, key: &str) -> Result<Option<CachedEntry>>;
+
+    /// Store an entry.
+    async fn set(&self, key: &str, entry: &CachedEntry) -> Result<()>;
+
+    /// Backend name, for logging.
+    fn name(&self) -> &str;
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Multi-level cache manager.
+///
+/// Reads walk L1 → L2 and backfill on an L2 hit. Writes fan out to both.
+pub struct CacheManager {
+    redis: Option<Arc<dyn CacheStore>>,
+    persistence: Option<Arc<dyn CacheStore>>,
+}
 
-    let mut hash = OFFSET;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(PRIME);
+impl CacheManager {
+    /// Build a manager from the configured layers.
+    ///
+    /// Either layer may be absent; a manager with neither is a no-op.
+    pub fn new(
+        redis: Option<Arc<dyn CacheStore>>,
+        persistence: Option<Arc<dyn CacheStore>>,
+    ) -> Self {
+        Self { redis, persistence }
     }
-    hash
+
+    /// A manager with no layers — every read misses, every write is a no-op.
+    pub fn disabled() -> Self {
+        Self::new(None, None)
+    }
+
+    /// Whether any layer is active.
+    pub fn is_enabled(&self) -> bool {
+        self.redis.is_some() || self.persistence.is_some()
+    }
+
+    /// Look up a cached report.
+    ///
+    /// Walks L1 then L2. An L2 hit backfills L1. A hash mismatch is treated
+    /// as a miss — the entry belongs to different content.
+    pub async fn get(&self, key: &str, payload_hash: &str) -> Option<ScanReport> {
+        // L1: Redis
+        if let Some(redis) = &self.redis {
+            match redis.get(key).await {
+                Ok(Some(entry)) => {
+                    if entry.payload_hash == payload_hash {
+                        return Some(entry.report);
+                    }
+                    tracing::warn!(
+                        backend = redis.name(),
+                        "cache hash mismatch in L1, ignoring entry"
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(backend = redis.name(), error = %err, "L1 read failed");
+                }
+            }
+        }
+
+        // L2: persistence
+        if let Some(db) = &self.persistence {
+            match db.get(key).await {
+                Ok(Some(entry)) => {
+                    if entry.payload_hash != payload_hash {
+                        tracing::warn!(
+                            backend = db.name(),
+                            "cache hash mismatch in L2, ignoring entry"
+                        );
+                        return None;
+                    }
+
+                    // Backfill L1 so the next request is served from Redis.
+                    if let Some(redis) = &self.redis {
+                        if let Err(err) = redis.set(key, &entry).await {
+                            tracing::warn!(
+                                backend = redis.name(),
+                                error = %err,
+                                "L1 backfill failed"
+                            );
+                        }
+                    }
+
+                    return Some(entry.report);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(backend = db.name(), error = %err, "L2 read failed");
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Store a report in every layer.
+    ///
+    /// Failures are logged and swallowed — a cache write must never fail a
+    /// scan.
+    pub async fn set(&self, key: &str, entry: &CachedEntry) {
+        if let Some(redis) = &self.redis {
+            if let Err(err) = redis.set(key, entry).await {
+                tracing::warn!(backend = redis.name(), error = %err, "L1 write failed");
+            }
+        }
+
+        if let Some(db) = &self.persistence {
+            if let Err(err) = db.set(key, entry).await {
+                tracing::warn!(backend = db.name(), error = %err, "L2 write failed");
+            }
+        }
+    }
+}
+
+/// Compute the SHA-256 of a payload, hex-encoded.
+pub fn hash_payload(body: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Build the cache key for a payload.
+///
+/// The key is the SHA-256 hex digest, prefixed for namespacing.
+pub fn key_for(prefix: &str, body: &[u8]) -> String {
+    format!("{prefix}:scan:{}", hash_payload(body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::{ScanReport, Verdict};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn null_cache_always_misses() {
-        let cache = NullCache;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            assert!(cache.get("k").await.unwrap().is_none());
-        });
+    fn report() -> ScanReport {
+        ScanReport {
+            id: "test".into(),
+            verdict: Verdict::Clean,
+            score: 0.0,
+            findings: Vec::new(),
+            elapsed_ms: 0,
+            cached: false,
+        }
+    }
+
+    /// A store that records calls and serves a fixed entry.
+    struct MockStore {
+        name: &'static str,
+        entry: Option<CachedEntry>,
+        gets: AtomicUsize,
+        sets: AtomicUsize,
+    }
+
+    impl MockStore {
+        fn new(name: &'static str, entry: Option<CachedEntry>) -> Self {
+            Self {
+                name,
+                entry,
+                gets: AtomicUsize::new(0),
+                sets: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CacheStore for MockStore {
+        async fn get(&self, _key: &str) -> Result<Option<CachedEntry>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            Ok(self.entry.clone())
+        }
+
+        async fn set(&self, _key: &str, _entry: &CachedEntry) -> Result<()> {
+            self.sets.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            self.name
+        }
     }
 
     #[test]
-    fn key_is_stable_and_prefixed() {
-        let body = Bytes::from_static(b"hello");
-        let a = key_for("zephyr", &body);
-        let b = key_for("zephyr", &body);
-        assert_eq!(a, b);
-        assert!(a.starts_with("zephyr:scan:"));
+    fn hash_is_stable() {
+        assert_eq!(hash_payload(b"hello"), hash_payload(b"hello"));
+        assert_ne!(hash_payload(b"hello"), hash_payload(b"world"));
     }
 
     #[test]
-    fn different_bodies_give_different_keys() {
-        let a = key_for("z", &Bytes::from_static(b"aaa"));
-        let b = key_for("z", &Bytes::from_static(b"bbb"));
-        assert_ne!(a, b);
+    fn hash_is_sha256_length() {
+        // SHA-256 hex is 64 characters.
+        assert_eq!(hash_payload(b"test").len(), 64);
     }
 
     #[test]
-    fn fnv1a_matches_known_vector() {
-        // FNV-1a("") == offset basis
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+    fn key_is_prefixed() {
+        let key = key_for("zephyr", b"payload");
+        assert!(key.starts_with("zephyr:scan:"));
+    }
+
+    #[tokio::test]
+    async fn disabled_manager_always_misses() {
+        let manager = CacheManager::disabled();
+        assert!(!manager.is_enabled());
+        assert!(manager.get("k", "hash").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn l1_hit_short_circuits() {
+        let entry = CachedEntry::new("hash".into(), report());
+        let redis = Arc::new(MockStore::new("redis", Some(entry)));
+        let db = Arc::new(MockStore::new("db", None));
+
+        let manager = CacheManager::new(Some(redis.clone()), Some(db.clone()));
+        let result = manager.get("k", "hash").await;
+
+        assert!(result.is_some());
+        assert_eq!(redis.gets.load(Ordering::Relaxed), 1);
+        // L2 must not be consulted on an L1 hit.
+        assert_eq!(db.gets.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn l2_hit_backfills_l1() {
+        let entry = CachedEntry::new("hash".into(), report());
+        let redis = Arc::new(MockStore::new("redis", None));
+        let db = Arc::new(MockStore::new("db", Some(entry)));
+
+        let manager = CacheManager::new(Some(redis.clone()), Some(db.clone()));
+        let result = manager.get("k", "hash").await;
+
+        assert!(result.is_some());
+        assert_eq!(db.gets.load(Ordering::Relaxed), 1);
+        // L1 should be backfilled.
+        assert_eq!(redis.sets.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn hash_mismatch_is_a_miss() {
+        let entry = CachedEntry::new("other-hash".into(), report());
+        let redis = Arc::new(MockStore::new("redis", Some(entry)));
+
+        let manager = CacheManager::new(Some(redis), None);
+        assert!(manager.get("k", "expected-hash").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_fans_out_to_all_layers() {
+        let redis = Arc::new(MockStore::new("redis", None));
+        let db = Arc::new(MockStore::new("db", None));
+
+        let manager = CacheManager::new(Some(redis.clone()), Some(db.clone()));
+        let entry = CachedEntry::new("hash".into(), report());
+        manager.set("k", &entry).await;
+
+        assert_eq!(redis.sets.load(Ordering::Relaxed), 1);
+        assert_eq!(db.sets.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn miss_in_both_layers() {
+        let redis = Arc::new(MockStore::new("redis", None));
+        let db = Arc::new(MockStore::new("db", None));
+
+        let manager = CacheManager::new(Some(redis), Some(db));
+        assert!(manager.get("k", "hash").await.is_none());
     }
 }

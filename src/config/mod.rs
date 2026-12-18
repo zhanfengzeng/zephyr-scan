@@ -135,28 +135,88 @@ impl Default for LlmConfig {
     }
 }
 
-/// Redis result-cache settings.
+/// Cache settings.
+///
+/// Two layers: Redis (L1) and a persistence store (L2). Reads walk L1 → L2
+/// and backfill on an L2 hit. Writes fan out to both.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CacheConfig {
+    /// Master switch. Off means no caching at all.
     pub enabled: bool,
-    /// Redis connection string, e.g. `redis://127.0.0.1:6379`.
-    pub url: String,
-    /// How long a cached verdict stays valid, in seconds.
-    pub ttl_secs: u64,
     /// Key prefix, so several deployments can share one Redis.
     pub key_prefix: String,
+    /// L1 — Redis.
+    pub redis: RedisConfig,
+    /// L2 — persistence store. `None` disables the layer.
+    pub persistence: Option<PersistenceConfig>,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            url: "redis://127.0.0.1:6379".into(),
-            ttl_secs: 3600,
             key_prefix: "zephyr".into(),
+            redis: RedisConfig::default(),
+            persistence: None,
         }
     }
+}
+
+/// Redis (L1) settings.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RedisConfig {
+    /// Redis connection string, e.g. `redis://127.0.0.1:6379`.
+    pub url: String,
+    /// How long a cached entry stays valid, in seconds.
+    pub ttl_secs: u64,
+}
+
+impl Default for RedisConfig {
+    fn default() -> Self {
+        Self {
+            url: "redis://127.0.0.1:6379".into(),
+            ttl_secs: 3600,
+        }
+    }
+}
+
+/// Persistence store (L2) settings.
+///
+/// Exactly one backend type is active — MongoDB or a relational database.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PersistenceConfig {
+    /// Backend type: `postgres`, `mysql`, or `mongodb`.
+    #[serde(rename = "type")]
+    pub backend_type: PersistenceType,
+    /// Connection string.
+    pub url: String,
+    /// Table (relational) or collection (MongoDB) name.
+    pub table: String,
+    /// How long an entry stays valid, in seconds. 0 means never expire.
+    pub ttl_secs: u64,
+}
+
+impl Default for PersistenceConfig {
+    fn default() -> Self {
+        Self {
+            backend_type: PersistenceType::Postgres,
+            url: String::new(),
+            table: "scan_cache".into(),
+            ttl_secs: 0,
+        }
+    }
+}
+
+/// Which persistence backend to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersistenceType {
+    Postgres,
+    Mysql,
+    Mongodb,
 }
 
 /// Logging settings.

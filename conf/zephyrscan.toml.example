@@ -52,11 +52,22 @@ timeout_secs = 30
 max_input_chars = 8000
 
 [cache]
-# Result caching. Disabled by default; enable once Redis is available.
+# Multi-level cache: Redis (L1) -> persistence store (L2) -> scan engine (L3).
+# A hit in L2 backfills L1. Write failures are logged and swallowed.
 enabled = false
+key_prefix = "zephyr"
+
+[cache.redis]
 url = "redis://127.0.0.1:6379"
 ttl_secs = 3600
-key_prefix = "zephyr"
+
+# Persistence store (L2). Uncomment to enable. Exactly one backend type:
+# "postgres", "mysql", or "mongodb".
+# [cache.persistence]
+# type = "postgres"
+# url = "postgres://user:pass@localhost/zephyr"
+# table = "scan_cache"
+# ttl_secs = 0
 
 [logging]
 # "json" for production, "pretty" for local development.

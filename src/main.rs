@@ -30,7 +30,34 @@ async fn main() -> Result<()> {
         "starting zephyr-scan"
     );
 
-    let cache = cache::build(&settings.cache).await;
+    // Build the multi-level cache. Redis is L1; persistence is L2.
+    let cache = if settings.cache.enabled {
+        let redis = match cache::redis::RedisStore::connect(&settings.cache.redis).await {
+            Ok(store) => {
+                tracing::info!(url = %settings.cache.redis.url, "redis cache connected");
+                Some(std::sync::Arc::new(store) as std::sync::Arc<dyn cache::CacheStore>)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "redis unavailable; continuing without L1 cache");
+                None
+            }
+        };
+
+        // Persistence (L2) is configured but not yet implemented — the
+        // backend lands in a follow-up. Log the intent so operators know
+        // the layer is pending.
+        if let Some(persistence) = &settings.cache.persistence {
+            tracing::warn!(
+                backend = ?persistence.backend_type,
+                "persistence cache configured but not yet implemented; running without L2"
+            );
+        }
+
+        cache::CacheManager::new(redis, None)
+    } else {
+        tracing::info!("result cache disabled");
+        cache::CacheManager::disabled()
+    };
 
     // Load the YARA rule corpus. A corpus that fails to compile is a
     // deployment error — fail startup rather than silently running with a
