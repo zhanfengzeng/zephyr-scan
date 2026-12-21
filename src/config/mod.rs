@@ -278,6 +278,32 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     /// Maximum characters of extracted text sent to the model.
     pub max_input_chars: usize,
+    /// Prompt mode: builtin | custom | hybrid.
+    pub prompt_mode: PromptMode,
+    /// Prompt template name: document | binary | code.
+    pub prompt_template: String,
+    /// Path to custom prompt file (when prompt_mode = custom or hybrid).
+    pub prompt_file: String,
+    /// Additional prompt content to append to the base prompt.
+    pub prompt_additions: String,
+}
+
+/// Prompt mode for LLM analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptMode {
+    /// Use built-in prompt template.
+    Builtin,
+    /// Use custom prompt from file.
+    Custom,
+    /// Combine built-in prompt with custom additions.
+    Hybrid,
+}
+
+impl Default for PromptMode {
+    fn default() -> Self {
+        Self::Builtin
+    }
 }
 
 impl Default for LlmConfig {
@@ -289,6 +315,10 @@ impl Default for LlmConfig {
             model: "gpt-4o-mini".into(),
             timeout_secs: 30,
             max_input_chars: 8000,
+            prompt_mode: PromptMode::Builtin,
+            prompt_template: "document".into(),
+            prompt_file: String::new(),
+            prompt_additions: String::new(),
         }
     }
 }

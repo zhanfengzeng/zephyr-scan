@@ -34,7 +34,7 @@ ZephyrScan is an AI-powered, open-source content security scanning engine. It co
 | Heuristic analysis (L1.5) | ✅ | Structural + content anomaly detection |
 | Binary analysis | ✅ | PE/ELF heuristics, archive unpacking, VBA/PDF |
 | AI analyzer (L2) | ✅ | ONNX Runtime, placeholder model available |
-| LLM deep analysis (L3) | ✅ | OpenAI-compatible endpoint |
+| LLM deep analysis (L3) | ✅ | OpenAI-compatible endpoint, customizable prompts |
 | Verdict fusion | ✅ | Multi-level thresholds, critical force-block |
 | Multi-level cache | ✅ | Redis + PostgreSQL/MySQL/MongoDB |
 | Scan reporting | ✅ | CLI + HTTP API |
@@ -145,6 +145,30 @@ Detection is layered:
 | **L3** | LLM analysis (optional) | seconds | Zero-days, social engineering |
 
 L1 + L1.5 are on by default. L2 requires a model. L3 is optional.
+
+## LLM Prompt Configuration
+
+ZephyrScan supports customizable LLM prompts for different analysis scenarios:
+
+```toml
+[llm]
+# Prompt mode: builtin | custom | hybrid
+prompt_mode = "builtin"
+
+# Prompt template: document | binary | code
+prompt_template = "document"
+
+# Custom prompt file (for custom mode)
+# prompt_file = "./prompts/custom_analysis.md"
+
+# Additional prompt content (for hybrid mode)
+# prompt_additions = "Focus on detecting SQL injection"
+```
+
+Built-in prompts are located in `prompts/`:
+- `document_analysis.md` — Structured document analysis
+- `binary_analysis.md` — Binary file analysis
+- `code_analysis.md` — Code security analysis
 
 ## Configuration
 

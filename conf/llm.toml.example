@@ -67,29 +67,77 @@ max_input_chars = 8000
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#  Prompt Configuration — Customizable Analysis Prompts
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Prompt mode
+#   Type:    String
+#   Values:
+#     "builtin"  — Use built-in prompt template (document/binary/code)
+#     "custom"   — Use custom prompt from file
+#     "hybrid"   — Combine built-in prompt with custom additions
+#   Default: "builtin"
+prompt_mode = "builtin"
+
+# Prompt template (when prompt_mode = "builtin" or "hybrid")
+#   Type:    String
+#   Values:
+#     "document" — Structured document analysis (XML/HL7/JSON)
+#     "binary"   — Binary file analysis (PE/ELF/Mach-O)
+#     "code"     — Code security analysis
+#   Default: "document"
+prompt_template = "document"
+
+# Custom prompt file (when prompt_mode = "custom" or "hybrid")
+#   Type:    String (path)
+#   Default: "" (empty, use built-in prompt)
+#   Note:    Path to a text file containing the system prompt
+#   Examples:
+#     Local file:    "./prompts/custom_prompt.md"
+#     System file:   "/etc/zephyr-scan/prompts/custom.md"
+prompt_file = ""
+
+# Additional prompt content (when prompt_mode = "hybrid")
+#   Type:    String
+#   Default: "" (empty)
+#   Note:    Appended to the built-in prompt template
+#   Example: "Focus on detecting SQL injection in healthcare data"
+prompt_additions = ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #  Configuration Examples
 # ═══════════════════════════════════════════════════════════════════════════
 
-# ─── Example 1: OpenAI ─────────────────────────────────────────────────────
+# ─── Example 1: OpenAI with built-in prompt ────────────────────────────────
 # [llm]
 # enabled = true
 # endpoint = "https://api.openai.com/v1/chat/completions"
 # model = "gpt-4o-mini"
-# timeout_secs = 30
-# max_input_chars = 8000
+# prompt_mode = "builtin"
+# prompt_template = "document"
 
-# ─── Example 2: Local Ollama ───────────────────────────────────────────────
+# ─── Example 2: Local Ollama with binary analysis prompt ───────────────────
 # [llm]
 # enabled = true
 # endpoint = "http://127.0.0.1:11434/v1/chat/completions"
 # model = "qwen2.5:7b"
-# timeout_secs = 60
-# max_input_chars = 4000
+# prompt_mode = "builtin"
+# prompt_template = "binary"
 
-# ─── Example 3: DeepSeek ───────────────────────────────────────────────────
+# ─── Example 3: Custom prompt file ─────────────────────────────────────────
 # [llm]
 # enabled = true
-# endpoint = "https://api.deepseek.com/v1/chat/completions"
-# model = "deepseek-chat"
-# timeout_secs = 30
-# max_input_chars = 8000
+# endpoint = "https://api.openai.com/v1/chat/completions"
+# model = "gpt-4o"
+# prompt_mode = "custom"
+# prompt_file = "./prompts/custom_analysis.md"
+
+# ─── Example 4: Hybrid mode with additions ─────────────────────────────────
+# [llm]
+# enabled = true
+# endpoint = "https://api.openai.com/v1/chat/completions"
+# model = "gpt-4o-mini"
+# prompt_mode = "hybrid"
+# prompt_template = "document"
+# prompt_additions = "Focus on detecting SQL injection in healthcare data"
