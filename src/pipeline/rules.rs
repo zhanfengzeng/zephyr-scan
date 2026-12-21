@@ -36,18 +36,47 @@ impl RuleEngine {
     /// is a deployment error — the caller decides whether to fail startup
     /// or fall back to the built-in set.
     pub fn from_dir(dir: &Path) -> Result<Self> {
+        Self::from_dirs(&[dir])
+    }
+
+    /// Load and compile every `*.yar` file from multiple directories.
+    ///
+    /// This is useful when rules are split across the built-in `rules/`
+    /// directory and an external signatures repository.
+    ///
+    /// # Errors
+    /// Returns an error when no `.yar` files are found in any directory,
+    /// or any rule fails to compile. Individual directory read failures
+    /// are logged and skipped — a missing external signatures directory
+    /// should not prevent the engine from starting.
+    pub fn from_dirs(dirs: &[&Path]) -> Result<Self> {
         let mut entries: Vec<PathBuf> = Vec::new();
 
-        // Recursively collect all .yar files, including subdirectories.
-        collect_yar_files(dir, &mut entries)?;
+        // Recursively collect all .yar files from each directory.
+        for dir in dirs {
+            if !dir.exists() {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "rules directory does not exist, skipping"
+                );
+                continue;
+            }
+            if let Err(err) = collect_yar_files(dir, &mut entries) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to read rules directory, skipping"
+                );
+                continue;
+            }
+        }
 
         // Deterministic sort so compilation errors are reproducible.
         entries.sort();
 
         if entries.is_empty() {
             return Err(Error::Other(anyhow::anyhow!(
-                "no .yar files found in {}",
-                dir.display()
+                "no .yar files found in any of the specified directories"
             )));
         }
 
@@ -211,6 +240,24 @@ pub fn init_global(engine: RuleEngine) -> Result<()> {
 /// must never weaken existing protection. Returns the new rule count.
 pub fn reload_global(dir: &Path) -> Result<usize> {
     let new_engine = RuleEngine::from_dir(dir)?;
+    let count = new_engine.rule_count();
+    let slot = engine_slot();
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
+    *guard = Some(new_engine);
+    Ok(count)
+}
+
+/// Recompile rules from multiple directories and replace the global engine.
+///
+/// This is the preferred entry point when rules are split across the
+/// built-in `rules/` directory and an external signatures repository.
+///
+/// On compilation failure the old engine is preserved unchanged — updates
+/// must never weaken existing protection. Returns the new rule count.
+pub fn reload_global_dirs(dirs: &[&Path]) -> Result<usize> {
+    let new_engine = RuleEngine::from_dirs(dirs)?;
     let count = new_engine.rule_count();
     let slot = engine_slot();
     let mut guard = slot

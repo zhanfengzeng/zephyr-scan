@@ -99,12 +99,19 @@ async fn main() -> Result<()> {
     // Load YARA rule corpus. A corpus that fails to compile is a deployment
     // error — fail loudly rather than silently running with weaker rules.
     if settings.scan.rules_enabled {
-        match zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir) {
+        let mut rule_dirs: Vec<&std::path::Path> = vec![settings.scan.rules_dir.as_path()];
+
+        // Add signatures repository directory if configured.
+        if let Some(sig_dir) = &settings.scan.signatures_dir {
+            rule_dirs.push(sig_dir.as_path());
+        }
+
+        match zephyr_scan::pipeline::rules::RuleEngine::from_dirs(&rule_dirs) {
             Ok(engine) => {
                 tracing::info!(
                     rules = engine.rule_count(),
                     files = engine.sources().len(),
-                    dir = %settings.scan.rules_dir.display(),
+                    dirs = ?rule_dirs,
                     "yara-x rule engine loaded"
                 );
                 zephyr_scan::pipeline::rules::init_global(engine)?;
@@ -112,7 +119,7 @@ async fn main() -> Result<()> {
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    dir = %settings.scan.rules_dir.display(),
+                    dirs = ?rule_dirs,
                     "yara-x rule engine unavailable; falling back to built-in rules"
                 );
             }

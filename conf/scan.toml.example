@@ -112,6 +112,20 @@ rules_enabled = true
 #     Custom directory:   "/opt/security/yara-rules"
 rules_dir = "rules"
 
+# Signatures repository directory (optional)
+#   Type:    String (path) or empty (disabled)
+#   Format:  Relative or absolute path
+#   Default: "" (disabled — only rules_dir is loaded)
+#   Note:    Points to an external signatures repository (e.g.
+#            zephyr-scan-signatures). Rules from this directory are loaded
+#            in addition to rules_dir. The signatures repository contains
+#            YARA rules, hash signatures, feature patterns, and threat intel
+#   Examples:
+#     Local clone:       "./zephyr-scan-signatures"
+#     System directory:  "/opt/zephyr-scan-signatures"
+#     CI/CD artifact:    "/var/lib/zephyr-scan/signatures"
+# signatures_dir = ""
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1.5 — Heuristic Analysis                                              │
 # └─────────────────────────────────────────────────────────────────────────┘
