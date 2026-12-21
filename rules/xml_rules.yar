@@ -9,6 +9,19 @@
      warn     —— 计入可疑分数
 */
 
+rule eicar_test_file
+{
+    meta:
+        severity = "critical"
+        description = "EICAR 标准反病毒测试文件"
+
+    strings:
+        $eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+
+    condition:
+        $eicar
+}
+
 rule xml_external_entity
 {
     meta:

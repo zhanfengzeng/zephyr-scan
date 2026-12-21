@@ -255,6 +255,12 @@ static BUILTIN_RULES: &[Rule] = &[
         severity: Severity::Warn,
         message: "shell 风格的命令替换序列",
     },
+    Rule {
+        id: "eicar.test_file",
+        needle: b"x5o!p%@ap[4\\pzx54(p^)7cc)7}$eicar-standard-antivirus-test-file!$h+h*",
+        severity: Severity::Critical,
+        message: "EICAR 标准反病毒测试文件",
+    },
 ];
 
 /// 将所有内置规则与 `body` 匹配。
@@ -305,6 +311,14 @@ mod tests {
     fn builtin_backend_without_engine() {
         // 单元测试中未安装引擎，所以回退后端处于活跃状态。
         assert_eq!(backend(), "builtin");
+    }
+
+    #[test]
+    fn detects_eicar() {
+        let hits = match_all(
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+        );
+        assert!(hits.iter().any(|f| f.rule_id == "eicar.test_file"));
     }
 
     #[test]
