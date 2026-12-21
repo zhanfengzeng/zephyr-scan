@@ -115,6 +115,28 @@ rules_enabled = true
 #     Custom directory:  "/opt/security/yara-rules"
 rules_dir = "./zephyr-scan-signatures/yara"
 
+# YARA rules hot-reload
+#   Type:    Boolean
+#   Values:
+#     true   — Monitor rules directory and reload automatically on changes
+#     false  — Only load rules at startup (manual reload via API)
+#   Default: true
+#   Note:    When enabled, the engine periodically checks for rule file
+#            changes and reloads automatically. No restart required
+rules_hot_reload = true
+
+# Hot-reload check interval
+#   Type:    Integer
+#   Unit:    Seconds
+#   Range:   10 ~ unlimited
+#   Default: 60
+#   Note:    How often to check for rule file changes
+#   Recommend:
+#     Fast updates:  30   (30 seconds)
+#     General:       60   (1 minute)
+#     Slow:          300  (5 minutes)
+rules_reload_interval_secs = 60
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1.5 — Heuristic Analysis                                              │
 # └─────────────────────────────────────────────────────────────────────────┘

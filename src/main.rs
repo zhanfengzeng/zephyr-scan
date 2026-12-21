@@ -117,6 +117,19 @@ async fn main() -> Result<()> {
                 );
             }
         }
+
+        // Start hot-reload task if enabled.
+        if settings.scan.rules_hot_reload {
+            let rules_dir = settings.scan.rules_dir.clone();
+            let interval = settings.scan.rules_reload_interval_secs;
+            tokio::spawn(async move {
+                rules_hot_reload_task(rules_dir, interval).await;
+            });
+            tracing::info!(
+                interval_secs = interval,
+                "YARA rules hot-reload enabled"
+            );
+        }
     }
 
     // Load AI model. A model that fails to load must not fail open —
@@ -169,6 +182,69 @@ async fn main() -> Result<()> {
     icap_task.abort();
     tracing::info!("zephyr-scan stopped");
     Ok(())
+}
+
+/// Hot-reload YARA rules periodically.
+///
+/// Monitors the rules directory for changes and reloads rules when needed.
+/// On compilation failure the old engine is preserved unchanged.
+async fn rules_hot_reload_task(rules_dir: PathBuf, interval_secs: u64) {
+    let mut last_modified = get_latest_modified(&rules_dir);
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+
+    loop {
+        interval.tick().await;
+
+        let current_modified = get_latest_modified(&rules_dir);
+        if current_modified > last_modified {
+            tracing::info!(
+                dir = %rules_dir.display(),
+                "YARA rules changed, reloading"
+            );
+            match zephyr_scan::pipeline::rules::reload_global(&rules_dir) {
+                Ok(count) => {
+                    tracing::info!(
+                        rules = count,
+                        "YARA rules hot-reloaded"
+                    );
+                    last_modified = current_modified;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "YARA rules hot-reload failed, keeping old engine"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Get the latest modification time of .yar files in a directory.
+fn get_latest_modified(dir: &PathBuf) -> std::time::SystemTime {
+    let mut latest = std::time::SystemTime::UNIX_EPOCH;
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let dir_latest = get_latest_modified(&path);
+                if dir_latest > latest {
+                    latest = dir_latest;
+                }
+            } else if path.extension().is_some_and(|ext| ext == "yar") {
+                if let Ok(metadata) = path.metadata() {
+                    if let Ok(modified) = metadata.modified() {
+                        if modified > latest {
+                            latest = modified;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    latest
 }
 
 /// Report mode — CLI scan statistics.

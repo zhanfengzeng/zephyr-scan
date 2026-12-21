@@ -135,11 +135,10 @@ pub struct ScanConfig {
     pub rules_enabled: bool,
     /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
     pub rules_dir: PathBuf,
-    /// Directory containing the signatures repository (YARA rules, hashes,
-    /// features). When set, rules are loaded from this directory in addition
-    /// to `rules_dir`. The signatures repository is typically a separate git
-    /// repository (e.g. `zephyr-scan-signatures`).
-    pub signatures_dir: Option<PathBuf>,
+    /// Enable automatic hot-reload of YARA rules when files change.
+    pub rules_hot_reload: bool,
+    /// Polling interval for hot-reload check (seconds).
+    pub rules_reload_interval_secs: u64,
     /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
     /// The AI layer flags a payload when its malicious probability
@@ -226,7 +225,8 @@ impl Default for ScanConfig {
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
-            signatures_dir: None,
+            rules_hot_reload: true,
+            rules_reload_interval_secs: 60,
             ai_enabled: false,
             ai_threshold: 0.5,
             block_threshold: 0.8,
