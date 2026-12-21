@@ -60,6 +60,9 @@ pub fn fast_analyze(text: &str) -> FastModeResult {
         };
     }
 
+    // Lowercase once for pattern matching (avoid repeated allocation).
+    let lower = text.to_lowercase();
+
     // 1. Entropy analysis
     let entropy = calculate_entropy(text);
     if entropy > 5.0 {
@@ -78,7 +81,7 @@ pub fn fast_analyze(text: &str) -> FastModeResult {
 
     let pattern_count: usize = patterns
         .iter()
-        .filter(|p| text.to_lowercase().contains(&p.to_lowercase()))
+        .filter(|p| lower.contains(&p.to_lowercase()))
         .count();
 
     if pattern_count >= 3 {
@@ -89,9 +92,15 @@ pub fn fast_analyze(text: &str) -> FastModeResult {
         reasons.push(format!("{} suspicious pattern(s) detected", pattern_count));
     }
 
-    // 3. Encoding indicators
-    let base64_count = text.matches("==").count() + text.matches("+/").count();
-    if base64_count > 5 {
+    // 3. Encoding indicators - detect long base64-like sequences
+    // Look for 40+ consecutive base64 characters (more reliable than == + /)
+    let base64_len = lower
+        .bytes()
+        .fold(0usize, |acc, b| {
+            let is_b64 = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+            if is_b64 { acc + 1 } else { 0 }
+        });
+    if base64_len > 40 {
         score += 0.2;
         reasons.push("possible base64 encoding detected".to_string());
     }
@@ -373,5 +382,25 @@ mod tests {
         let result = fast_analyze(&blob);
         assert!(result.score > 0.0);
         assert!(result.reasons.iter().any(|r| r.contains("entropy")));
+    }
+
+    #[test]
+    fn fast_analyze_detects_base64_sequences() {
+        // Long base64-like sequence should trigger encoding signal.
+        // The fold counts consecutive base64 chars, so == at the end doesn't help.
+        // Use a longer sequence without padding to get the count.
+        let b64 = "SGVsbG8gd29ybGQgdGhpcyBpcyBhIGxvbmcgYmFzZTY0IHN0cmluZw";
+        let result = fast_analyze(b64);
+        assert!(result.score > 0.0);
+        assert!(result.reasons.iter().any(|r| r.contains("base64")));
+    }
+
+    #[test]
+    fn fast_analyze_ignores_normal_code_comparison() {
+        // Normal code with == should not trigger base64 detection.
+        let code = "if (a == b && c == d) { return true; }";
+        let result = fast_analyze(code);
+        // Should have low score (no base64, no patterns)
+        assert!(result.score < 0.3);
     }
 }

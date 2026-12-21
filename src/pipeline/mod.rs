@@ -185,7 +185,36 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
         Ok(parsed) => {
             // Stage 3 — AI analysis (L2). No-op when no model is loaded.
             if cfg.ai_enabled {
-                findings.extend(analyzer::analyze(&parsed));
+                if cfg.ai_fast_mode {
+                    // Fast mode: statistical analysis without ONNX model.
+                    let result = analyzer::fast_analyze(&parsed.text);
+                    if result.score >= cfg.ai_threshold {
+                        findings.push(Finding::new(
+                            Engine::Ai,
+                            "ai.fast_classifier",
+                            Severity::Critical,
+                            if result.reasons.is_empty() {
+                                format!("fast mode flagged content (score={:.3})", result.score)
+                            } else {
+                                result.reasons.join("; ")
+                            },
+                        ));
+                    } else if result.score >= cfg.suspect_threshold {
+                        findings.push(Finding::new(
+                            Engine::Ai,
+                            "ai.fast_suspicious",
+                            Severity::Warn,
+                            if result.reasons.is_empty() {
+                                format!("fast mode flagged suspicious content (score={:.3})", result.score)
+                            } else {
+                                result.reasons.join("; ")
+                            },
+                        ));
+                    }
+                } else {
+                    // Full ONNX inference.
+                    findings.extend(analyzer::analyze(&parsed));
+                }
             }
             // Heuristic analysis needs parsed, so keep a reference.
             let parsed_findings = parsed.findings.clone();
