@@ -225,3 +225,8 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 | 2 | yara-x 后端、完整 XML/HL7 解析、判定调优 |
 | 3 | 数据集、ONNX 模型、推理集成 |
 | 4 | Redis 缓存、审计日志、配置、文档、基准测试 |
+| 4.5 | 启发式扫描、预检增强、配置模块化 |
+
+## 测试
+
+完整的测试文档见 [docs/testing.md](testing.md)。涵盖单元测试、集成测试、测试样本说明和测试编写规范。

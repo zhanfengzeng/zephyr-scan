@@ -1,0 +1,16 @@
+{
+  "resourceType": "Patient",
+  "id": "malicious",
+  "name": [
+    {
+      "family": "Robert'); DROP TABLE Patients;--",
+      "given": ["<script>alert('xss')</script>"]
+    }
+  ],
+  "telecom": [
+    {
+      "system": "url",
+      "value": "javascript:alert(1)"
+    }
+  ]
+}

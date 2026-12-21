@@ -132,3 +132,174 @@ fn parser_enforces_depth_limit() {
     }
     assert!(parser::parse(&req("application/xml", &doc)).is_err());
 }
+
+// ─── 测试样本验证 ─────────────────────────────────────────────────────
+
+#[test]
+fn clean_xml_sample_scans_clean() {
+    let body = include_str!("test_samples/clean/cda_summary.xml");
+    let report = pipeline::run(&req("application/xml", body), &ScanConfig::default());
+    assert_eq!(
+        report.verdict,
+        Verdict::Clean,
+        "clean XML 样本应扫描为 clean，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn clean_hl7_sample_scans_clean() {
+    let body = include_str!("test_samples/clean/adt_a01.hl7");
+    let report = pipeline::run(&req("application/hl7-v2", body), &ScanConfig::default());
+    assert_eq!(
+        report.verdict,
+        Verdict::Clean,
+        "clean HL7 样本应扫描为 clean，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn clean_json_sample_scans_clean() {
+    let body = include_str!("test_samples/clean/patient.json");
+    let report = pipeline::run(&req("application/json", body), &ScanConfig::default());
+    assert_eq!(
+        report.verdict,
+        Verdict::Clean,
+        "clean JSON 样本应扫描为 clean，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn malicious_xxe_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/xxe_passwd.xml");
+    let report = pipeline::run(&req("application/xml", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "XXE 样本应被拦截");
+}
+
+#[test]
+fn malicious_xslt_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/xslt_exfil.xml");
+    let report = pipeline::run(&req("application/xml", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "XSLT 样本应被拦截");
+}
+
+#[test]
+fn malicious_hl7_script_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/hl7_script.hl7");
+    let report = pipeline::run(&req("application/hl7-v2", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "HL7 脚本注入样本应被拦截");
+}
+
+#[test]
+fn malicious_eicar_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/eicar.txt");
+    let report = pipeline::run(&req("application/octet-stream", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "EICAR 样本应被拦截");
+}
+
+#[test]
+fn malicious_billion_laughs_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/billion_laughs.xml");
+    let report = pipeline::run(&req("application/xml", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "Billion Laughs 样本应被拦截");
+}
+
+#[test]
+fn malicious_json_injection_sample_is_blocked() {
+    let body = include_str!("test_samples/malicious/json_injection.json");
+    let report = pipeline::run(&req("application/json", body), &ScanConfig::default());
+    assert!(report.is_blocking(), "JSON 注入样本应被拦截");
+}
+
+// ─── 启发式分析 ───────────────────────────────────────────────────────
+
+#[test]
+fn heuristic_depth_exceeded_is_detected() {
+    // 构造嵌套深度超过 20 的 XML
+    let mut doc = String::from("<root>");
+    for _ in 0..25 {
+        doc.push_str("<a>");
+    }
+    for _ in 0..25 {
+        doc.push_str("</a>");
+    }
+    doc.push_str("</root>");
+
+    let report = pipeline::run(&req("application/xml", &doc), &ScanConfig::default());
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.depth_exceeded"),
+        "应检测到嵌套深度异常，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn heuristic_control_chars_are_detected() {
+    let doc = "<root><data>normal\x00hidden\x01data</data></root>";
+    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.control_chars"),
+        "应检测到控制字符，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn heuristic_disabled_produces_no_findings() {
+    let cfg = ScanConfig {
+        heuristic_enabled: false,
+        ..Default::default()
+    };
+    let doc = "<root><data>normal\x00hidden</data></root>";
+    let report = pipeline::run(&req("application/xml", doc), &cfg);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("heuristic.")),
+        "启发式关闭时不应产生启发式发现，findings: {:?}",
+        report.findings
+    );
+}
+
+// ─── 预检增强 ─────────────────────────────────────────────────────────
+
+#[test]
+fn precheck_allowed_types_rejects_disallowed() {
+    let cfg = ScanConfig {
+        precheck_allowed_types: vec!["xml".into()],
+        ..Default::default()
+    };
+    let report = pipeline::run(
+        &req("application/hl7-v2", "MSH|^~\\&|SEND|FAC"),
+        &cfg,
+    );
+    assert_eq!(
+        report.verdict,
+        Verdict::Error,
+        "不允许的格式应被预检拒绝"
+    );
+}
+
+#[test]
+fn precheck_master_switch_skips_all_guards() {
+    let cfg = ScanConfig {
+        precheck_enabled: false,
+        ..Default::default()
+    };
+    // 即使载荷包含 DTD 实体，总开关关闭时也不拦截
+    let bomb = r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><lolz>&lol;</lolz>"#;
+    let report = pipeline::run(&req("application/xml", bomb), &cfg);
+    assert!(
+        report.verdict != Verdict::Error,
+        "总开关关闭时预检不应拦截"
+    );
+}
