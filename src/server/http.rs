@@ -6,28 +6,43 @@
 //! | GET    | `/api/v1/status`        | 引擎状态和已加载规则数      |
 //! | POST   | `/api/v1/scan`          | 扫描原始载荷                       |
 //! | POST   | `/api/v1/rules/reload`  | 热重载 YARA 规则            |
+//! | GET    | `/api/v1/report/summary`| 扫描汇总统计（需启用）   |
+//! | GET    | `/api/v1/report/recent` | 最近扫描记录（需启用）   |
+//! | GET    | `/api/v1/report/trend`  | 趋势数据（需启用）        |
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::cache;
 use crate::pipeline::{self, ScanReport, ScanRequest, Source};
+use crate::report;
 use crate::server::AppState;
 
 /// 构建 HTTP 路由器。
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/scan", post(scan))
-        .route("/api/v1/rules/reload", post(rules_reload))
+        .route("/api/v1/rules/reload", post(rules_reload));
+
+    // 报表 API —— 仅在 report.api_enabled = true 时注册。
+    if state.settings.report.api_enabled {
+        router = router
+            .route("/api/v1/report/summary", get(report_summary))
+            .route("/api/v1/report/recent", get(report_recent))
+            .route("/api/v1/report/trend", get(report_trend));
+    }
+
+    router
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }
@@ -128,6 +143,140 @@ async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "status": "error", "message": err.to_string() })),
             )
+        }
+    }
+}
+
+// ─── 报表 API ─────────────────────────────────────────────────────────
+
+/// 报表查询参数。
+#[derive(Deserialize)]
+struct ReportQuery {
+    /// 起始时间（ISO 8601）。
+    #[serde(default)]
+    from: Option<String>,
+    /// 结束时间（ISO 8601）。
+    #[serde(default)]
+    to: Option<String>,
+    /// 返回记录数上限。
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// 默认时间范围：最近 24 小时。
+fn default_time_range(from: &Option<String>, to: &Option<String>) -> (String, String) {
+    let now = chrono::Utc::now();
+    let default_from = (now - chrono::Duration::hours(24)).to_rfc3339();
+    let default_to = now.to_rfc3339();
+    (
+        from.clone().unwrap_or(default_from),
+        to.clone().unwrap_or(default_to),
+    )
+}
+
+/// 打开报表数据库。
+async fn open_report_store(state: &AppState) -> Result<report::store::ReportStore, StatusCode> {
+    let persistence = state
+        .settings
+        .cache
+        .persistence
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    report::store::ReportStore::connect(&persistence.url)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// 扫描汇总统计。
+async fn report_summary(
+    State(state): State<AppState>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    let (from, to) = default_time_range(&query.from, &query.to);
+
+    let store = match open_report_store(&state).await {
+        Ok(s) => s,
+        Err(status) => {
+            return (
+                status,
+                Json(json!({ "error": "报表数据库不可用" })),
+            )
+                .into_response();
+        }
+    };
+
+    match store.summary(&from, &to).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "报表查询失败");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 最近扫描记录。
+async fn report_recent(
+    State(state): State<AppState>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20);
+
+    let store = match open_report_store(&state).await {
+        Ok(s) => s,
+        Err(status) => {
+            return (
+                status,
+                Json(json!({ "error": "报表数据库不可用" })),
+            )
+                .into_response();
+        }
+    };
+
+    match store.recent_scans(limit).await {
+        Ok(records) => Json(records).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "报表查询失败");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// 趋势数据（按小时）。
+async fn report_trend(
+    State(state): State<AppState>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    let (from, to) = default_time_range(&query.from, &query.to);
+
+    let store = match open_report_store(&state).await {
+        Ok(s) => s,
+        Err(status) => {
+            return (
+                status,
+                Json(json!({ "error": "报表数据库不可用" })),
+            )
+                .into_response();
+        }
+    };
+
+    match store.hourly_trend(&from, &to).await {
+        Ok(points) => Json(points).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "报表查询失败");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
         }
     }
 }

@@ -1,10 +1,11 @@
 //! ZephyrScan —— AI 驱动的内容安全扫描引擎。
 //!
-//! crate 分为四个顶层模块：
+//! crate 分为五个顶层模块：
 //!
 //! * [`server`] —— ICAP 和 HTTP 前端，接收扫描请求。
 //! * [`pipeline`] —— 分阶段扫描管线（预检 → 解析 → 分析 → 规则 → 判定）。
 //! * [`cache`] —— 扫描结果缓存，支持多级存储。
+//! * [`report`] —— 扫描报表，记录元数据并提供查询接口。
 //! * [`config`] / [`util`] —— 配置加载与结构化日志。
 //!
 //! # 故障关闭（Fail-closed）
@@ -16,6 +17,7 @@
 pub mod cache;
 pub mod config;
 pub mod pipeline;
+pub mod report;
 pub mod server;
 pub mod util;
 

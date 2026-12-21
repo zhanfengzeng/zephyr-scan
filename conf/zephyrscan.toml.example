@@ -30,7 +30,7 @@
 #   类型: 字符串数组
 #   格式: 相对路径（相对于本文件）或绝对路径
 #   说明: 引入的文件优先级低于本文件 —— 本文件中的同名键会覆盖引入文件
-include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml"]
+include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════

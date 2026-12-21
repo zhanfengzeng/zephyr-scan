@@ -26,6 +26,8 @@ pub struct Settings {
     pub cache: CacheConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub report: ReportConfig,
 }
 
 /// 网络监听器设置。
@@ -360,6 +362,28 @@ impl Default for LoggingConfig {
 pub enum LogFormat {
     Json,
     Pretty,
+}
+
+/// 报表配置。
+///
+/// 报表功能记录每次扫描的元数据（不含载荷内容），支持命令行和 HTTP API 查询。
+/// 需要持久化存储才能查询到历史数据 —— 复用 `cache.persistence` 连接。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReportConfig {
+    /// 是否暴露报表 HTTP API。默认关闭。
+    pub api_enabled: bool,
+    /// 数据保留天数。0 表示永久保留。
+    pub retention_days: u32,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self {
+            api_enabled: false,
+            retention_days: 90,
+        }
+    }
 }
 
 impl Settings {
