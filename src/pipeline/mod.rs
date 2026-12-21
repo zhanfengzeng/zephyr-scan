@@ -10,6 +10,7 @@
 //! 6. [`verdict`] — fuse all findings into a final verdict.
 
 pub mod analyzer;
+pub mod archive_heuristic;
 pub mod binary;
 pub mod binary_heuristic;
 pub mod heuristic;
@@ -272,12 +273,13 @@ fn run_binary(
         };
     }
 
-    // Archive unpacking.
+    // Archive unpacking (ZIP/TAR/GZIP/7z).
     if binary_type.is_archive() && cfg.binary_unpack_enabled {
         let unpack_result = match binary_type {
             binary::BinaryType::Zip => unpack::unpack_zip(&req.body, cfg),
             binary::BinaryType::Tar => unpack::unpack_tar(&req.body, cfg),
             binary::BinaryType::Gzip => unpack::unpack_gzip(&req.body, cfg),
+            binary::BinaryType::SevenZ => unpack::unpack_7z(&req.body, cfg),
             _ => unpack::UnpackResult {
                 entries: vec![],
                 findings: vec![],
@@ -325,6 +327,14 @@ fn run_binary(
     // PDF threat detection.
     if matches!(binary_type, binary::BinaryType::Pdf) {
         findings.extend(pdf::analyze(&req.body, cfg));
+    }
+
+    // Archive structural heuristics (7z/RAR).
+    if matches!(
+        binary_type,
+        binary::BinaryType::SevenZ | binary::BinaryType::Rar
+    ) {
+        findings.extend(archive_heuristic::analyze(&req.body, cfg));
     }
 
     // Rule matching (L1) — runs on raw bytes.

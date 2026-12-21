@@ -267,20 +267,14 @@ pub fn is_allowed(binary_type: &BinaryType, cfg: &ScanConfig) -> bool {
 
 /// Check if a binary type should be rejected outright.
 ///
-/// Certain archive formats (7z, RAR) are rejected by default because they
-/// cannot be safely unpacked in memory with pure Rust.
+/// RAR is rejected because pure-Rust support is incomplete. 7z is now
+/// supported via `sevenz-rust2`.
 pub fn should_reject(binary_type: &BinaryType, cfg: &ScanConfig) -> Option<Finding> {
     if !cfg.binary_enabled {
         return None;
     }
 
     match binary_type {
-        BinaryType::SevenZ => Some(Finding::new(
-            Engine::Precheck,
-            "binary.unsupported_archive",
-            Severity::Critical,
-            "7z archive format is not supported for unpacking (fail-closed)",
-        )),
         BinaryType::Rar => Some(Finding::new(
             Engine::Precheck,
             "binary.unsupported_archive",

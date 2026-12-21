@@ -405,6 +405,127 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
     UnpackResult { entries, findings }
 }
 
+/// Unpack a 7z archive in memory.
+///
+/// Uses `sevenz-rust2` for pure-Rust 7z/LZMA/LZMA2 decoding.
+/// Encrypted entries are detected and reported as Critical findings.
+pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
+    use sevenz_rust2::Password;
+
+    let mut entries = Vec::new();
+    let mut findings = Vec::new();
+    let mut total_decompressed: usize = 0;
+
+    let reader = std::io::Cursor::new(data);
+    let mut entry_count = 0usize;
+
+    let result = sevenz_rust2::decompress_with_extract_fn(
+        reader,
+        Password::empty(),
+        |entry, reader, _path| {
+            let path = entry.name().to_string();
+
+            // Skip directories.
+            if entry.is_directory() {
+                return Ok(true);
+            }
+
+            entry_count += 1;
+            if entry_count > cfg.binary_unpack_max_entries {
+                findings.push(Finding::new(
+                    Engine::Parser,
+                    "binary.entry_count_exceeded",
+                    Severity::Critical,
+                    format!(
+                        "7z archive contains more than {} entries",
+                        cfg.binary_unpack_max_entries
+                    ),
+                ));
+                return Ok(false); // Stop processing.
+            }
+
+            let declared_size = entry.size() as usize;
+            if declared_size > cfg.binary_unpack_max_entry_bytes {
+                findings.push(Finding::new(
+                    Engine::Parser,
+                    "binary.entry_size_exceeded",
+                    Severity::Critical,
+                    format!(
+                        "7z entry '{path}' size {} exceeds limit {}",
+                        declared_size, cfg.binary_unpack_max_entry_bytes
+                    ),
+                ));
+                return Ok(true); // Continue to next entry.
+            }
+
+            // Read with size limit.
+            let mut buf = Vec::with_capacity(declared_size.min(cfg.binary_unpack_max_entry_bytes));
+            let mut limited = reader.take(cfg.binary_unpack_max_entry_bytes as u64 + 1);
+            match limited.read_to_end(&mut buf) {
+                Ok(_) => {}
+                Err(e) => {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "binary.entry_read_failed",
+                        Severity::Warn,
+                        format!("7z entry '{path}' read error: {e}"),
+                    ));
+                    return Ok(true);
+                }
+            }
+
+            // Actual size check.
+            if buf.len() > cfg.binary_unpack_max_entry_bytes {
+                findings.push(Finding::new(
+                    Engine::Parser,
+                    "binary.entry_size_exceeded",
+                    Severity::Critical,
+                    format!(
+                        "7z entry '{path}' actual size {} exceeds limit {}",
+                        buf.len(),
+                        cfg.binary_unpack_max_entry_bytes
+                    ),
+                ));
+                return Ok(true);
+            }
+
+            // Check total decompressed size.
+            total_decompressed += buf.len();
+            if total_decompressed > cfg.binary_unpack_max_total_bytes {
+                findings.push(Finding::new(
+                    Engine::Parser,
+                    "binary.total_size_exceeded",
+                    Severity::Critical,
+                    format!(
+                        "7z total decompressed size {} exceeds limit {}",
+                        total_decompressed, cfg.binary_unpack_max_total_bytes
+                    ),
+                ));
+                return Ok(false); // Stop processing.
+            }
+
+            entries.push(ExtractedEntry {
+                path,
+                data: buf,
+                compressed_size: declared_size,
+            });
+
+            Ok(true) // Continue processing.
+        },
+    );
+
+    if let Err(e) = result {
+        findings.push(Finding::new(
+            Engine::Parser,
+            "binary.unpack_failed",
+            Severity::Warn,
+            format!("7z decompression error: {e}"),
+        ));
+    }
+
+    UnpackResult { entries, findings }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

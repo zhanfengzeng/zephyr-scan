@@ -50,6 +50,7 @@ infer = "0.19"
 zip = "2"
 tar = "0.4"
 goblin = "0.9"
+sevenz-rust2 = "0.13"
 
 # --- caching ---
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
