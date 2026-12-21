@@ -403,6 +403,7 @@ pub async fn run_deep(
     cfg: &crate::config::ScanConfig,
     llm_cfg: &crate::config::LlmConfig,
     sandbox_cfg: &crate::pipeline::sandbox::SandboxConfig,
+    cache_key: &str,
 ) -> ScanReport {
     let started = Instant::now();
     let mut report = run(req, cfg);
@@ -410,17 +411,21 @@ pub async fn run_deep(
     // Sandbox analysis (L3, async). Submit without blocking hot path.
     if sandbox_cfg.enabled {
         if let Some(sandbox) = sandbox::global() {
-            // Compute payload hash for cache lookup
-            let payload_hash = {
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(&req.body);
-                format!("{:x}", hasher.finalize())
-            };
+            let payload_hash = crate::cache::hash_payload(&req.body);
 
-            // Submit file to sandbox (fire-and-forget, non-blocking)
-            // Clone report for background merging
-            match sandbox::submit_and_track(&req.body, payload_hash, report.clone(), &req.id).await {
+            // Submit file to sandbox (fire-and-forget, non-blocking).
+            // The poller merges the result into a clone of the report and
+            // writes it back under the same cache key the scan path uses.
+            match sandbox::submit_and_track(
+                &req.body,
+                cache_key.to_owned(),
+                payload_hash,
+                report.clone(),
+                cfg,
+                &req.id,
+            )
+            .await
+            {
                 Ok(task_id) => {
                     tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
                 }

@@ -187,6 +187,7 @@ async fn scan(
             &state.settings.scan,
             &state.settings.llm,
             &state.settings.sandbox,
+            &key,
         )
         .await
     } else {

@@ -284,6 +284,30 @@ For 7z/RAR archives:
 | Header corruption | File header is malformed or truncated |
 | Suspicious entry names | Executable extensions in archive names |
 
+### 4.7 Sandbox Analysis (L3, async)
+
+Optional dynamic analysis via an external sandbox service (`sandbox.enabled`). Only runs on the deep path (HTTP API); the gateway hot path is never blocked by it.
+
+The flow is asynchronous end to end:
+
+```
+run_deep ──submit──> sandbox service
+     │                    │
+     └── register task ──>│  (minutes)
+                          ▼
+poller ──task_state──> pending / failed / finished
+                          ▼
+        get_report → merge findings → re-fuse verdict → cache writeback
+```
+
+- **Submit is fire-and-forget** — the scan response returns immediately with the L1/L2 verdict.
+- **A background poller** checks pending tasks every 10 s. On completion, sandbox findings are merged into the original report, the verdict is re-fused with the **configuration captured at submit time**, and the enriched report is written back under the scan path's cache key — so subsequent scans of the same payload hit the enriched verdict.
+- **Expiry** — tasks the sandbox never finishes are expired after `sandbox.timeout_secs` with a `sandbox.timeout` warning finding. The registry never grows unbounded.
+- **Transient failures retry** — a report fetch failure keeps the task registered for the next poll instead of losing the analysis.
+- **Backends** — `cuckoo` (Cuckoo Sandbox / CAPE), `joe` (Joe Sandbox, jbxapi v2), pluggable via the `SandboxAnalyzer` trait.
+
+Sandbox failures produce `Severity::Warn` findings — never a silent pass. **Privacy:** enabling the sandbox sends full payload bytes to the sandbox endpoint; see the warnings in `conf/sandbox.toml.example`.
+
 ## Fail-Closed
 
 The engine **never fails open**:

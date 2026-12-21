@@ -17,6 +17,12 @@
 #   Default: false
 #   Note:    Submits suspicious files to external sandbox for behavioral analysis.
 #            Async and slow (minutes). Requires external sandbox service.
+#   Privacy: WARNING — enabling this sends full payload bytes to the sandbox
+#            endpoint. If the service is outside your network perimeter, the
+#            data leaves your boundary. Use an on-premises deployment, or
+#            ensure the sandbox vendor's data-handling policy matches yours.
+#            For payloads that may contain sensitive content (documents,
+#            business data), review data residency requirements first.
 #   Recommend:
 #     High-security environments:  true
 #     Latency-sensitive gateways:  false (default)
@@ -27,9 +33,9 @@ enabled = false
 #   Values:  "cuckoo" | "joe" | "custom"
 #   Default: "cuckoo"
 #   Note:    Which sandbox service to connect to
-#   Recommend:
-#     Self-hosted:     "cuckoo" (Cuckoo Sandbox)
-#     Commercial:      "joe" (Joe Sandbox)
+#     Self-hosted:     "cuckoo" (Cuckoo Sandbox / CAPE — CAPE keeps the
+#                      Cuckoo REST API, so this backend works with both)
+#     Commercial:      "joe" (Joe Sandbox, jbxapi v2)
 #     Custom API:      "custom"
 backend = "cuckoo"
 
