@@ -1,12 +1,12 @@
-# API 参考
+# API Reference
 
 ## HTTP API
 
-基础 URL：`http://<host>:8080`
+Base URL: `http://<host>:8080`
 
 ### `GET /health`
 
-存活探针。进程存活时返回 `200`。
+Liveness probe. Returns `200` when the process is alive.
 
 ```json
 { "status": "ok" }
@@ -14,7 +14,7 @@
 
 ### `GET /api/v1/status`
 
-引擎状态与配置摘要。
+Engine status and configuration summary.
 
 ```json
 {
@@ -29,16 +29,16 @@
 
 ### `POST /api/v1/scan`
 
-扫描一份原始载荷。
+Scan a raw payload.
 
-**请求**
+**Request**
 
-| 请求头 | 是否必需 | 说明 |
+| Header | Required | Description |
 |---|---|---|
-| `Content-Type` | 推荐 | 驱动格式检测。`application/xml`、`application/hl7-v2`、`application/json`、`text/plain` |
-| body | 是 | 载荷原文 |
+| `Content-Type` | Recommended | Drives format detection. `application/xml`, `application/hl7-v2`, `application/json`, `text/plain` |
+| body | Yes | Raw payload bytes |
 
-**响应** —— 扫描完成时始终返回 `200`，即使是拦截判定。调用方检查 `verdict` 字段。传输层失败使用 4xx/5xx。
+**Response** — always `200` when scanning completes, even for blocking verdicts. Callers inspect the `verdict` field. Transport-layer failures use 4xx/5xx.
 
 ```json
 {
@@ -58,28 +58,28 @@
 }
 ```
 
-**判定值**
+**Verdict values**
 
-| 值 | 含义 | 是否拦截 |
+| Value | Meaning | Blocks |
 |---|---|---|
-| `clean` | 没有引擎产生可操作发现 | 否 |
-| `suspicious` | 有可疑之处，但未达拦截阈值 | 是 |
-| `malicious` | 确认为恶意 | 是 |
-| `error` | 管线自身失败 | 是（fail-closed） |
+| `clean` | No engine produced an actionable finding | No |
+| `suspicious` | Something looks off, but below the block threshold | Yes |
+| `malicious` | Confirmed malicious | Yes |
+| `error` | Pipeline itself failed | Yes (fail-closed) |
 
-**引擎值**：`precheck`、`parser`、`rule`、`ai`
+**Engine values**: `precheck`, `parser`, `rule`, `ai`
 
-**严重度值**：`info`、`warn`、`critical`
+**Severity values**: `info`, `warn`, `critical`
 
-**错误**
+**Errors**
 
-| 状态码 | 原因 |
+| Status | Reason |
 |---|---|
-| `413` | 请求体超过 `scan.max_body_bytes` |
-| `400` | 请求格式错误 |
-| `500` | 内部错误 |
+| `413` | Request body exceeds `scan.max_body_bytes` |
+| `400` | Malformed request |
+| `500` | Internal error |
 
-**示例**
+**Example**
 
 ```bash
 curl -sS -X POST http://localhost:8080/api/v1/scan \
@@ -89,9 +89,9 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
 
 ### `POST /api/v1/rules/reload`
 
-热重载 YARA 规则。从 `scan.rules_dir` 重新编译所有 `.yar` 文件。编译失败时保留旧引擎不变 —— 更新绝不能削弱现有防护。
+Hot-reload YARA rules. Recompiles all `.yar` files from `scan.rules_dir`. On compilation failure the old engine is preserved unchanged — an update must never weaken existing protection.
 
-**响应**
+**Response**
 
 ```json
 {
@@ -100,21 +100,21 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
 }
 ```
 
-**示例**
+**Example**
 
 ```bash
-# 导入社区规则后重载
+# Reload after importing community rules
 python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 
 ## ICAP
 
-ZephyrScan 在 `server.icap_addr`（默认 `1344`）上实现 RFC 3507。
+ZephyrScan implements RFC 3507 on `server.icap_addr` (default `1344`).
 
 ### `OPTIONS`
 
-能力通告。
+Capability advertisement.
 
 ```
 ICAP/1.0 200 OK
@@ -130,42 +130,42 @@ Transfer-Encoding: chunked
 
 ### `RESPMOD` / `REQMOD`
 
-扫描封装的 HTTP 请求体。ZephyrScan 不作为 HTTP 代理，也从不重写封装的消息。
+Scan the encapsulated HTTP request/response body. ZephyrScan does not act as an HTTP proxy and never rewrites encapsulated messages.
 
-| 响应 | 含义 |
+| Response | Meaning |
 |---|---|
-| `204 No Modifications` | 干净 —— 转发原始消息 |
-| `403 Forbidden` | 拦截判定 —— 不要转发 |
-| `400 Bad Request` | ICAP 请求格式错误 |
-| `405 Method Not Allowed` | 不支持的方法 |
+| `204 No Modifications` | Clean — forward the original message |
+| `403 Forbidden` | Blocked — do not forward |
+| `400 Bad Request` | Malformed ICAP request |
+| `405 Method Not Allowed` | Unsupported method |
 
-**响应头：**
+**Response headers:**
 
-| 头 | 说明 |
+| Header | Description |
 |---|---|
-| `X-Scan-Verdict` | 判定结果（`clean` / `suspicious` / `malicious` / `error`） |
-| `X-Infection-Found` | 威胁详情（仅 403 响应） |
-| `Encapsulated` | `null-body=0`（204）或 `res-body=0`（403） |
+| `X-Scan-Verdict` | Verdict (`clean` / `suspicious` / `malicious` / `error`) |
+| `X-Infection-Found` | Threat details (403 responses only) |
+| `Encapsulated` | `null-body=0` (204) or `res-body=0` (403) |
 
-### Preview 模式（流式）
+### Preview Mode (Streaming)
 
-调用方通过 `Preview: N` 头自行决定，无需服务端配置：
+The caller decides via the `Preview: N` header; no server-side configuration needed:
 
-| 调用方行为 | 服务端行为 |
+| Caller behavior | Server behavior |
 |---|---|
-| 发送 `Preview: 1024` | 读 1KB → 早期判定 → 命中直接返回 204/403；未命中回 `100 Continue` 继续接收 |
-| 不发送 `Preview` | 读完完整封装体 → 完整扫描 |
+| Send `Preview: 1024` | Read 1 KB → early verdict → hit returns 204/403 directly; miss responds `100 Continue` and continues receiving |
+| No `Preview` | Read the complete encapsulated body → full scan |
 
-**示例：调用方声明预览**
+**Example: caller declares a preview**
 
 ```
 RESPMOD icap://server/respmod ICAP/1.0
 Preview: 1024
 Encapsulated: req-hdr=0, res-hdr=137, res-body=274
-[前 1024 字节]
+[first 1024 bytes]
 ```
 
-**服务端早期命中：**
+**Server early hit:**
 
 ```
 ICAP/1.0 403 Forbidden
@@ -174,13 +174,13 @@ Encapsulated: res-body=0
 {"verdict":"Malicious","score":1.0,"threats":["xml.xxe.external_entity"]}
 ```
 
-**服务端未命中，继续接收：**
+**Server miss, continue receiving:**
 
 ```
 ICAP/1.0 100 Continue
 ```
 
-### Squid 集成
+### Squid Integration
 
 ```
 icap_enable on
@@ -189,29 +189,29 @@ icap_service zephyr_resp respmod_precache bypass=0 icap://127.0.0.1:1344/respmod
 adaptation_access zephyr_resp allow all
 ```
 
-`bypass=0` 是刻意的：如果 ZephyrScan 不可达，Squid 会 fail-closed，而非转发未扫描的内容。
+`bypass=0` is deliberate: if ZephyrScan is unreachable, Squid fails closed rather than forwarding unscanned content.
 
-## 配置
+## Configuration
 
-分层加载，优先级从低到高：
+Layered loading, precedence from low to high:
 
-1. 内置默认值
-2. 引入的外部配置文件（通过 `include` 键）
-3. 主 TOML 文件（`--config <path>` 或 `ZEPHYR_CONFIG`）
-4. 以 `ZEPHYR_` 为前缀的环境变量，`__` 作为嵌套分隔符
+1. Built-in defaults
+2. Included external config files (via the `include` key)
+3. Main TOML file (`--config <path>` or `ZEPHYR_CONFIG`)
+4. Environment variables prefixed with `ZEPHYR_`, using `__` as the nesting separator
 
-### 引入外部配置文件
+### Including External Config Files
 
-在主配置文件中通过 `include` 键引入其他 TOML 文件：
+Pull other TOML files into the main config via the `include` key:
 
 ```toml
-# 路径相对于主配置文件，或绝对路径
+# Paths relative to the main config file, or absolute
 include = ["cache.toml", "logging.toml"]
 ```
 
-引入的文件优先级低于主文件 —— 主文件中的同名键会覆盖引入文件。适合将不同职责的配置拆分到不同文件。
+Included files have lower precedence than the main file — keys in the main file override included files of the same name. Useful for splitting config by responsibility.
 
-### 环境变量覆盖
+### Environment Variable Overrides
 
 ```bash
 ZEPHYR_SCAN__AI_ENABLED=true
@@ -219,4 +219,4 @@ ZEPHYR_CACHE__ENABLED=true
 ZEPHYR_CACHE__URL=redis://redis:6379
 ```
 
-每个配置项及其默认值见 `conf/zephyrscan.toml.example`。
+For each option and its default, see `conf/zephyrscan.toml.example`.

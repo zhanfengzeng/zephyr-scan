@@ -1,58 +1,58 @@
 # ZephyrScan
 
-> AI 驱动的内容安全扫描引擎
+> AI-powered content security scanning engine
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Build](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml)
 
-ZephyrScan 是一个由 AI 驱动的开源内容安全扫描引擎。它为 XML、HL7 和 JSON 文档内容提供高检出率和低误报率 —— 设计目标是成为 ClamAV 的更优替代方案。
+ZephyrScan is an AI-powered, open-source content security scanning engine. It delivers high detection rates and low false-positive rates for XML, HL7, and JSON document content — designed to be a better alternative to ClamAV.
 
-**不是通用杀毒软件。** ZephyrScan 不分析 PE/ELF 二进制文件。它判定一份*文档*载荷是否可以安全地传递给下游系统。
+**Not a general-purpose antivirus.** ZephyrScan does not analyze PE/ELF binaries. It decides whether a *document* payload is safe to pass to a downstream system.
 
-## 特性
+## Features
 
-- 🔍 **多层检测** —— L1 规则匹配 + L1.5 启发式分析 + L2 AI 推理 + L3 LLM（可选）
-- 📋 **YARA 规则引擎** —— yara-x 后端，支持热重载和社区规则导入
-- 🧠 **启发式扫描** —— 结构异常、内容异常、熵值检测，识别零日威胁
-- 🔌 **ICAP + HTTP** —— RFC 3507 合规，支持 Preview 流式模式
-- 📡 **流式接收** —— 调用方驱动，边收边扫，命中即拦截
-- 📊 **扫描报表** —— 命令行 + HTTP API，复用现有数据库
-- 🗄️ **多级缓存** —— Redis（L1）→ 持久化（L2）→ 引擎（L3）
-- 📁 **模块化配置** —— TOML 拆分 + `include` 引入 + 环境变量覆盖
-- 📝 **日志轮转** —— 按天/小时/大小轮转，gzip 压缩，自动清理
-- 🛡️ **默认 fail-closed** —— 引擎从不 fail-open
-- ⚡ **高性能** —— 10MB 文件 < 1 秒
+- 🔍 **Multi-layer detection** — L1 rule matching + L1.5 heuristic analysis + L2 AI inference + L3 LLM (optional)
+- 📋 **YARA rule engine** — yara-x backend, hot-reload and community rule import
+- 🧠 **Heuristic scanning** — structural anomalies, content anomalies, entropy detection, zero-day threat identification
+- 🔌 **ICAP + HTTP** — RFC 3507 compliant, Preview streaming mode
+- 📡 **Streaming reception** — caller-driven, scan-as-you-receive, block on hit
+- 📊 **Scan reporting** — CLI + HTTP API, reuses existing database
+- 🗄️ **Multi-level cache** — Redis (L1) → Persistence (L2) → Engine (L3)
+- 📁 **Modular config** — TOML split + `include` + env var overrides
+- 📝 **Log rotation** — daily/hourly/size rotation, gzip compression, auto-cleanup
+- 🛡️ **Fail-closed by default** — the engine never fails open
+- ⚡ **High performance** — 10 MB file < 1 second
 
-## 状态
+## Status
 
-| 组件 | 状态 | 说明 |
+| Component | Status | Notes |
 |---|---|---|
-| ICAP 服务（RESPMOD/REQMOD/OPTIONS） | ✅ | RFC 3507 合规，支持 Preview |
-| HTTP 扫描 + 管理 API | ✅ | 流式接收，早期判定 |
-| 预检（大小、类型、炸弹、白名单） | ✅ | 可独立开关，超时预算 |
-| XML / HL7 / JSON 解析器 | ✅ | 非验证型，资源上限 |
-| 规则引擎（L1） | ✅ | yara-x + 内置回退 + 热重载 |
-| 启发式分析（L1.5） | ✅ | 结构 + 内容异常检测 |
-| AI 分析器（L2） | ✅ | ONNX Runtime，桩模型可用 |
-| LLM 深度分析（L3） | ✅ | OpenAI 兼容端点 |
-| 判定融合 | ✅ | 多级阈值，critical 强制拦截 |
-| 多级缓存 | ✅ | Redis + PostgreSQL/MySQL/MongoDB |
-| 扫描报表 | ✅ | 命令行 + HTTP API |
-| 日志系统 | ✅ | 结构化 + 文件轮转 |
-| 模块化配置 | ✅ | TOML include + 环境变量 |
+| ICAP service (RESPMOD/REQMOD/OPTIONS) | ✅ | RFC 3507 compliant, Preview support |
+| HTTP scan + management API | ✅ | Streaming reception, early verdict |
+| Precheck (size, type, bomb, allowlist) | ✅ | Independent switches, timeout budget |
+| XML / HL7 / JSON parser | ✅ | Non-validating, resource limits |
+| Rule engine (L1) | ✅ | yara-x + built-in fallback + hot-reload |
+| Heuristic analysis (L1.5) | ✅ | Structural + content anomaly detection |
+| AI analyzer (L2) | ✅ | ONNX Runtime, placeholder model available |
+| LLM deep analysis (L3) | ✅ | OpenAI-compatible endpoint |
+| Verdict fusion | ✅ | Multi-level thresholds, critical force-block |
+| Multi-level cache | ✅ | Redis + PostgreSQL/MySQL/MongoDB |
+| Scan reporting | ✅ | CLI + HTTP API |
+| Logging system | ✅ | Structured + file rotation |
+| Modular config | ✅ | TOML include + env vars |
 
-## 快速开始
+## Quick Start
 
-### 从源码构建
+### Build from source
 
 ```bash
 cargo build --release
 cp conf/*.toml.example conf/
-# 重命名为 .toml 并按需调整
+# Rename to .toml and adjust as needed
 ./target/release/zephyr-scan --config conf/zephyrscan.toml
 ```
 
-### 扫描一份文档
+### Scan a document
 
 ```bash
 curl -sS -X POST http://localhost:8080/api/v1/scan \
@@ -69,7 +69,7 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
       "engine": "rule",
       "rule_id": "active.script_tag",
       "severity": "critical",
-      "message": "载荷中的 script 元素"
+      "message": "script element in payload"
     }
   ],
   "elapsed_ms": 2,
@@ -77,114 +77,114 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
 }
 ```
 
-### 命令行报表
+### CLI reporting
 
 ```bash
-# 最近 24 小时统计
+# Last 24 hours
 zephyr-scan report
 
-# 最近 50 条扫描记录
+# Last 50 scan records
 zephyr-scan report --recent 50
 
-# JSON 格式输出
+# JSON output
 zephyr-scan report --json
 ```
 
-### 导入社区规则
+### Import community rules
 
 ```bash
 python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 
-## 架构
+## Architecture
 
 ```
-  ICAP 客户端 / HTTP 客户端
+  ICAP Client / HTTP Client
           │
           ▼
   ┌─────────────────────────────────┐
   │         ZephyrScan              │
   │  ┌───────────┐  ┌───────────┐   │
-  │  │ ICAP/HTTP │  │  管理API   │   │
+  │  │ ICAP/HTTP │  │  Mgmt API │   │
   │  └─────┬─────┘  └───────────┘   │
   │        ▼                        │
   │  ┌─────────────────────────┐    │
   │  │     Scan Pipeline       │    │
-  │  │  1. 预检                │    │
-  │  │  2. 解析                │    │
-  │  │  3. AI 分析（L2）       │    │
-  │  │  4. 规则匹配（L1）      │    │
-  │  │  4.5 启发式（L1.5）     │    │
-  │  │  5. 判定                │    │
+  │  │  1. Precheck            │    │
+  │  │  2. Parse               │    │
+  │  │  3. AI Analyze (L2)     │    │
+  │  │  4. Rule Match (L1)     │    │
+  │  │  4.5 Heuristic (L1.5)   │    │
+  │  │  5. Verdict             │    │
   │  └────────────┬────────────┘    │
   │               ▼                 │
   │  ┌─────────────────────────┐    │
-  │  │  ONNX Runtime (AI推理)  │    │
+  │  │  ONNX Runtime (AI)      │    │
   │  └─────────────────────────┘    │
   │               ▼                 │
   │  ┌─────────────────────────┐    │
-  │  │  缓存 (Redis → DB)      │    │
+  │  │  Cache (Redis → DB)     │    │
   │  └─────────────────────────┘    │
   └─────────────────────────────────┘
 ```
 
-检测是分层的：
+Detection is layered:
 
-| 层 | 技术 | 速度 | 捕获目标 |
+| Layer | Technology | Speed | Catches |
 |---|---|---|---|
-| **L1** | YARA 规则 | 毫秒级 | 已知威胁、模式 |
-| **L1.5** | 启发式分析 | 毫秒级 | 结构异常、编码内容 |
-| **L2** | ONNX 推理 | 毫秒级 | 变种、异常 |
-| **L3** | LLM 分析（可选） | 秒级 | 零日、社会工程 |
+| **L1** | YARA rules | milliseconds | Known threats, patterns |
+| **L1.5** | Heuristic analysis | milliseconds | Structural anomalies, encoded content |
+| **L2** | ONNX inference | milliseconds | Variants, anomalies |
+| **L3** | LLM analysis (optional) | seconds | Zero-days, social engineering |
 
-L1 + L1.5 默认开启。L2 需要模型。L3 可选启用。
+L1 + L1.5 are on by default. L2 requires a model. L3 is optional.
 
-## 配置
+## Configuration
 
-配置按模块拆分，通过 `include` 引入：
+Config is split by module, pulled in via `include`:
 
 ```
 conf/
-├── zephyrscan.toml    ← 主配置（服务器 + include）
-├── scan.toml          ← 扫描管线
+├── zephyrscan.toml    ← Main config (server + includes)
+├── scan.toml          ← Scan pipeline
 ├── llm.toml           ← LLM
-├── cache.toml         ← 缓存
-├── logging.toml       ← 日志
-└── report.toml        ← 报表
+├── cache.toml         ← Cache
+├── logging.toml       ← Logging
+└── report.toml        ← Reporting
 ```
 
-优先级：引入文件 < 主文件 < 环境变量。
+Precedence: included files < main file < env vars.
 
 ```bash
-# 环境变量覆盖示例
+# Environment variable override examples
 ZEPHYR_SCAN__AI_ENABLED=true
 ZEPHYR_CACHE__ENABLED=true
 ZEPHYR_REPORT__API_ENABLED=true
 ```
 
-## 文档
+## Documentation
 
-- [架构设计](docs/architecture.md)
-- [API 参考](docs/api.md)
-- [部署指南](docs/deployment.md)
-- [测试文档](docs/testing.md)
-- [项目简介](zephyr-scan-project-brief.md)
+- [Architecture](docs/architecture.md)
+- [API Reference](docs/api.md)
+- [Deployment Guide](docs/deployment.md)
+- [Testing](docs/testing.md)
+- [Project Brief](zephyr-scan-project-brief.md)
 
-## 开发
+## Development
 
 ```bash
-cargo test          # 单元 + 集成测试
-cargo fmt           # 格式化
-cargo clippy        # 静态检查
+cargo test          # Unit + integration tests
+cargo fmt           # Format
+cargo clippy        # Lint
 ```
 
-对运行中的实例做基准测试：
+Benchmark against a running instance:
 
 ```bash
 ./scripts/benchmark.sh http://localhost:8080 100
 ```
 
-## 许可证
+## License
 
-Apache 2.0 —— 见 [LICENSE](LICENSE)。
+Apache 2.0 — see [LICENSE](LICENSE).

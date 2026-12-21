@@ -1,39 +1,39 @@
-# ZephyrScan 项目搭建任务书
+# ZephyrScan Project Brief
 
-> 本文档是给 AI Agent 的项目搭建指令。请按本文档的背景、架构、任务拆分逐步执行。
+> This document provides project setup instructions for AI agents. Follow the background, architecture, and task breakdown below in order.
 
 ---
 
-## 一、项目背景
+## 1. Project Background
 
-### 1.1 为什么做这个项目
+### 1.1 Why This Project
 
-当前开源杀毒/内容扫描引擎（以 ClamAV 为代表）存在明显短板：
+Current open-source antivirus/content scanning engines (ClamAV being the representative) have notable weaknesses:
 
-- **检出率低**：对新型恶意软件检出率仅 60-70%，变种/混淆样本基本失效
-- **误报率高**：签名粗糙，正常文件常被误判
-- **无语义理解**：只能做模式匹配，无法理解内容意图
-- **更新滞后**：依赖签名库更新，零日威胁完全无法覆盖
+- **Low detection rate**: only 60–70% for novel malware; variants/obfuscated samples mostly fail
+- **High false-positive rate**: coarse signatures, normal files frequently misflagged
+- **No semantic understanding**: only pattern matching, cannot understand content intent
+- **Update lag**: dependent on signature DB updates, zero-day threats completely uncovered
 
-商业引擎（Symantec SPE、CrowdStrike 等）效果好但价格昂贵（按节点收费，一年几十万），中小企业和开源场景用不起。
+Commercial engines (Symantec SPE, CrowdStrike, etc.) work well but are expensive (priced per node, hundreds of thousands per year), unaffordable for SMEs and open-source scenarios.
 
-**ZephyrScan 的目标**：用 AI 技术做一款**免费、开源、检出率高、误报率低**的内容安全扫描引擎，比 ClamAV 优秀，媲美商业引擎的核心能力。
+**ZephyrScan's goal**: build a **free, open-source, high-detection, low-false-positive** content security scanning engine using AI technology, superior to ClamAV and matching the core capabilities of commercial engines.
 
-### 1.2 项目定位
+### 1.2 Project Positioning
 
-| 维度 | 定位 |
+| Dimension | Positioning |
 |---|---|
-| **类型** | AI 驱动的内容安全扫描引擎 |
-| **协议** | ICAP + HTTP（独立部署，不依赖 c-icap） |
-| **场景** | XML/HL7/文档内容安全（医疗数据、企业文档） |
-| **不是** | 通用杀毒引擎（不做 PE/ELF 二进制恶意软件检测） |
-| **开源协议** | Apache 2.0 或 MIT |
+| **Type** | AI-powered content security scanning engine |
+| **Protocol** | ICAP + HTTP (standalone, no c-icap dependency) |
+| **Scenario** | XML/HL7/document content security (healthcare data, enterprise documents) |
+| **Not** | A general-purpose antivirus engine (no PE/ELF binary malware detection) |
+| **License** | Apache 2.0 or MIT |
 
 ---
 
-## 二、技术架构
+## 2. Technical Architecture
 
-### 2.1 整体架构
+### 2.1 Overall Architecture
 
 ```
   ICAP Client / HTTP Client
@@ -43,9 +43,9 @@
   │         ZephyrScan              │
   │                                 │
   │  ┌───────────┐  ┌───────────┐  │
-  │  │ ICAP/HTTP │  │  管理API   │  │
-  │  │  Server   │  │  (配置/    │  │
-  │  │           │  │   监控)    │  │
+  │  │ ICAP/HTTP │  │  Mgmt API │  │
+  │  │  Server   │  │  (config/ │  │
+  │  │           │  │  monitor) │  │
   │  └─────┬─────┘  └───────────┘  │
   │        │                        │
   │        ▼                        │
@@ -60,210 +60,210 @@
   │               │                 │
   │               ▼                 │
   │  ┌─────────────────────────┐   │
-  │  │  ONNX Runtime (AI推理)  │   │
+  │  │  ONNX Runtime (AI)      │   │
   │  └─────────────────────────┘   │
   │               │                 │
   │               ▼                 │
   │  ┌─────────────────────────┐   │
-  │  │  Redis (结果缓存)       │   │
+  │  │  Redis (Result Cache)   │   │
   │  └─────────────────────────┘   │
   └─────────────────────────────────┘
 ```
 
-### 2.2 技术栈
+### 2.2 Tech Stack
 
-| 组件 | 选型 | 说明 |
+| Component | Choice | Notes |
 |---|---|---|
-| **语言** | Rust | 核心引擎，内存安全 + 高性能 |
-| **网络框架** | axum + tokio | ICAP + HTTP 服务 |
-| **AI 推理** | ort (ONNX Runtime) | Rust 绑定，成熟 |
-| **XML 解析** | quick-xml / roxmltree | 高性能 XML 解析 |
-| **规则引擎** | 自研 / yara-x | YARA 兼容规则匹配 |
-| **缓存** | redis-rs | Redis 客户端 |
-| **配置** | config + toml | TOML 配置文件 |
-| **日志** | tracing | 结构化日志 |
-| **模型训练** | Python + PyTorch | 离线训练，导出 ONNX |
+| **Language** | Rust | Core engine, memory-safe + high-performance |
+| **Network framework** | axum + tokio | ICAP + HTTP services |
+| **AI inference** | ort (ONNX Runtime) | Rust bindings, mature |
+| **XML parsing** | quick-xml / roxmltree | High-performance XML parsing |
+| **Rule engine** | In-house / yara-x | YARA-compatible rule matching |
+| **Cache** | redis-rs | Redis client |
+| **Config** | config + toml | TOML config files |
+| **Logging** | tracing | Structured logging |
+| **Model training** | Python + PyTorch | Offline training, export ONNX |
 
-### 2.3 核心模块
+### 2.3 Core Modules
 
-| 模块 | 职责 | 技术选型 |
+| Module | Responsibility | Tech Choice |
 |---|---|---|
-| **ICAP/HTTP Server** | 接收扫描请求，返回结果 | axum + tokio |
-| **Pre-check** | 文件类型识别、大小限制、格式校验 | infer / 自研 |
-| **Parser** | XML/HL7/JSON/文档解析 | quick-xml / 自研 |
-| **AI Analyzer** | AI 模型推理，语义分析 | ort (ONNX Runtime) |
-| **Rule Engine** | 规则匹配（YARA 风格） | 自研 / yara-x |
-| **Verdict** | 综合 AI + 规则结果，输出判定 | 自研 |
-| **Cache** | 扫描结果缓存 | redis-rs |
-| **Logger** | 审计日志 | tracing |
+| **ICAP/HTTP Server** | Receive scan requests, return results | axum + tokio |
+| **Pre-check** | File type identification, size limit, format validation | infer / in-house |
+| **Parser** | XML/HL7/JSON/document parsing | quick-xml / in-house |
+| **AI Analyzer** | AI model inference, semantic analysis | ort (ONNX Runtime) |
+| **Rule Engine** | Rule matching (YARA style) | In-house / yara-x |
+| **Verdict** | Combine AI + rule results, output verdict | In-house |
+| **Cache** | Scan result caching | redis-rs |
+| **Logger** | Audit logging | tracing |
 
-### 2.4 AI 检测策略
+### 2.4 AI Detection Strategy
 
-ZephyrScan 的 AI 检测分三层：
+ZephyrScan's AI detection is three-layered:
 
-| 层 | 技术 | 速度 | 检测能力 |
+| Layer | Technology | Speed | Detection Capability |
 |---|---|---|---|
-| **L1: 规则匹配** | 签名/正则/YARA | 毫秒级 | 已知威胁、模式匹配 |
-| **L2: 轻量 ML** | ONNX 模型推理 | 毫秒级 | 变种检测、异常识别 |
-| **L3: 深度语义** | LLM 分析（可选） | 秒级 | 零日威胁、社工攻击 |
+| **L1: Rule Matching** | Signature/regex/YARA | milliseconds | Known threats, pattern matching |
+| **L2: Lightweight ML** | ONNX model inference | milliseconds | Variant detection, anomaly identification |
+| **L3: Deep Semantic** | LLM analysis (optional) | seconds | Zero-day threats, social engineering |
 
-**默认启用 L1 + L2**，L3 按需开启（因为 LLM 推理较慢）。
+**L1 + L2 enabled by default**, L3 on demand (LLM inference is slow).
 
-### 2.5 与 ClamAV 的对比优势
+### 2.5 Advantages Over ClamAV
 
-| 维度 | ClamAV | ZephyrScan |
+| Dimension | ClamAV | ZephyrScan |
 |---|---|---|
-| 已知威胁 | ✅ 签名匹配 | ✅ 规则匹配 |
-| 变种/混淆 | ❌ 签名失效 | ✅ AI 泛化 |
-| 零日威胁 | ❌ 无法检测 | ⚠️ 语义分析可部分覆盖 |
-| 误报率 | 高 | 低（AI 语义理解） |
-| 速度 | 慢（秒级） | 快（L1+L2 毫秒级） |
-| 内容理解 | ❌ 无 | ✅ XML/HL7 语义分析 |
-| 可解释性 | ❌ 只有签名名 | ✅ AI 给出判定理由 |
+| Known threats | ✅ Signature matching | ✅ Rule matching |
+| Variants/obfuscation | ❌ Signatures fail | ✅ AI generalization |
+| Zero-day threats | ❌ Cannot detect | ⚠️ Semantic analysis partially covers |
+| False-positive rate | High | Low (AI semantic understanding) |
+| Speed | Slow (seconds) | Fast (L1+L2 milliseconds) |
+| Content understanding | ❌ None | ✅ XML/HL7 semantic analysis |
+| Explainability | ❌ Signature name only | ✅ AI provides verdict reasoning |
 
 ---
 
-## 三、任务拆分
+## 3. Task Breakdown
 
-### 3.1 阶段一：项目骨架（第 1 周）
+### 3.1 Phase 1: Project Skeleton (Week 1)
 
-| 任务 | 产出 | 说明 |
+| Task | Deliverable | Notes |
 |---|---|---|
-| 1.1 初始化 Git 仓库 | GitHub 仓库 | README、LICENSE、.gitignore |
-| 1.2 项目结构搭建 | 目录结构 | 按 2.2 模块划分 |
-| 1.3 构建系统 | Cargo | Rust 项目配置 |
-| 1.4 CI/CD | GitHub Actions | 自动构建 + 测试 |
-| 1.5 Docker 支持 | Dockerfile | 一键部署 |
+| 1.1 Init Git repo | GitHub repo | README, LICENSE, .gitignore |
+| 1.2 Project structure | Directory layout | Per 2.2 module breakdown |
+| 1.3 Build system | Cargo | Rust project config |
+| 1.4 CI/CD | GitHub Actions | Auto build + test |
+| 1.5 Docker support | Dockerfile | One-click deploy |
 
-### 3.2 阶段二：核心引擎（第 2-3 周）
+### 3.2 Phase 2: Core Engine (Weeks 2–3)
 
-| 任务 | 产出 | 说明 |
+| Task | Deliverable | Notes |
 |---|---|---|
-| 2.1 ICAP/HTTP 服务 | 独立 ICAP + HTTP 服务器 | 支持 RESPMOD/REQMOD |
-| 2.2 文件预检 | 类型识别、大小限制 | 防止 zip bomb 等 |
-| 2.3 XML/HL7 解析器 | 结构化解析 | 提取字段供 AI 分析 |
-| 2.4 规则引擎 | 规则匹配引擎 | 支持自定义规则 |
-| 2.5 判定引擎 | 综合判定逻辑 | 多引擎结果融合 |
+| 2.1 ICAP/HTTP service | Standalone ICAP + HTTP server | Support RESPMOD/REQMOD |
+| 2.2 File precheck | Type identification, size limit | Prevent zip bombs, etc. |
+| 2.3 XML/HL7 parser | Structured parsing | Extract fields for AI analysis |
+| 2.4 Rule engine | Rule matching engine | Support custom rules |
+| 2.5 Verdict engine | Combined verdict logic | Multi-engine result fusion |
 
-### 3.3 阶段三：AI 能力（第 4-6 周）
+### 3.3 Phase 3: AI Capability (Weeks 4–6)
 
-| 任务 | 产出 | 说明 |
+| Task | Deliverable | Notes |
 |---|---|---|
-| 3.1 数据集构建 | 标注数据集 | 恶意/正常 XML/HL7 样本 |
-| 3.2 模型训练 | ONNX 模型 | 轻量分类模型 |
-| 3.3 模型集成 | ONNX Runtime 推理 | 集成到扫描管线 |
-| 3.4 误报优化 | 阈值调优 | 平衡检出率和误报率 |
-| 3.5 LLM 接口（可选） | LLM 分析模块 | 零日威胁深度分析 |
+| 3.1 Dataset construction | Labeled dataset | Malicious/benign XML/HL7 samples |
+| 3.2 Model training | ONNX model | Lightweight classification model |
+| 3.3 Model integration | ONNX Runtime inference | Integrate into scan pipeline |
+| 3.4 False-positive tuning | Threshold tuning | Balance detection and false positives |
+| 3.5 LLM interface (optional) | LLM analysis module | Zero-day threat deep analysis |
 
-### 3.4 阶段四：生态建设（第 7-8 周）
+### 3.4 Phase 4: Ecosystem (Weeks 7–8)
 
-| 任务 | 产出 | 说明 |
+| Task | Deliverable | Notes |
 |---|---|---|
-| 4.1 Redis 缓存 | 结果缓存 | 避免重复扫描 |
-| 4.2 日志系统 | 结构化审计日志 | JSON 格式 |
-| 4.3 配置系统 | 配置文件 | 引擎开关、阈值、缓存 |
-| 4.4 文档 | 用户手册 + API 文档 | 中英文 |
-| 4.5 性能测试 | 基准测试报告 | 速度、检出率、误报率 |
+| 4.1 Redis cache | Result caching | Avoid repeat scans |
+| 4.2 Logging system | Structured audit logs | JSON format |
+| 4.3 Config system | Config files | Engine switches, thresholds, cache |
+| 4.4 Documentation | User manual + API docs | English |
+| 4.5 Performance testing | Benchmark report | Speed, detection, false positives |
 
 ---
 
-## 四、目录结构
+## 4. Directory Structure
 
 ```
 zephyr-scan/
-├── Cargo.toml                # Rust 项目配置
-├── Cargo.lock                # 依赖锁定
-├── README.md                 # 项目说明（中英文）
+├── Cargo.toml                # Rust project config
+├── Cargo.lock                # Dependency lock
+├── README.md                 # Project description (English)
 ├── LICENSE                   # Apache 2.0
-├── Dockerfile                # Docker 构建
-├── docker-compose.yml        # 一键部署
+├── Dockerfile                # Docker build
+├── docker-compose.yml        # One-click deploy
 ├── .github/
 │   └── workflows/
 │       └── ci.yml            # CI/CD
 ├── docs/
-│   ├── architecture.md       # 架构文档
-│   ├── api.md                # API 文档
-│   └── deployment.md         # 部署指南
+│   ├── architecture.md       # Architecture doc
+│   ├── api.md                # API doc
+│   └── deployment.md         # Deployment guide
 ├── src/
-│   ├── main.rs               # 入口
-│   ├── server/               # 网络服务
+│   ├── main.rs               # Entry
+│   ├── server/               # Network services
 │   │   ├── mod.rs
-│   │   ├── icap.rs           # ICAP 协议
+│   │   ├── icap.rs           # ICAP protocol
 │   │   └── http.rs           # HTTP API
-│   ├── pipeline/             # 扫描管线
+│   ├── pipeline/             # Scan pipeline
 │   │   ├── mod.rs
-│   │   ├── precheck.rs       # 文件预检
-│   │   ├── parser.rs         # XML/HL7 解析
-│   │   ├── analyzer.rs       # AI 分析
-│   │   ├── rules.rs          # 规则引擎
-│   │   └── verdict.rs        # 综合判定
-│   ├── cache/                # 缓存
+│   │   ├── precheck.rs       # File precheck
+│   │   ├── parser.rs         # XML/HL7 parsing
+│   │   ├── analyzer.rs       # AI analysis
+│   │   ├── rules.rs          # Rule engine
+│   │   └── verdict.rs        # Combined verdict
+│   ├── cache/                # Cache
 │   │   ├── mod.rs
 │   │   └── redis.rs
-│   ├── config/               # 配置
+│   ├── config/               # Config
 │   │   └── mod.rs
-│   └── util/                 # 工具
+│   └── util/                 # Utilities
 │       ├── mod.rs
 │       └── logger.rs
-├── models/                   # AI 模型
+├── models/                   # AI models
 │   ├── README.md
 │   └── zephyrscan-v1.onnx
-├── rules/                    # 规则库
+├── rules/                    # Rule library
 │   ├── xml_rules.yar
 │   └── hl7_rules.yar
-├── tests/                    # 测试
+├── tests/                    # Tests
 │   ├── test_parser.rs
 │   ├── test_rules.rs
 │   └── test_samples/
 │       ├── malicious/
 │       └── clean/
-├── scripts/                  # 脚本
-│   ├── train_model.py        # 模型训练
-│   └── benchmark.sh          # 性能测试
+├── scripts/                  # Scripts
+│   ├── train_model.py        # Model training
+│   └── benchmark.sh          # Performance testing
 └── conf/
     └── zephyrscan.toml.example
 ```
 
 ---
 
-## 五、关键要求
+## 5. Key Requirements
 
-### 5.1 性能要求
+### 5.1 Performance Requirements
 
-| 指标 | 目标 |
+| Metric | Target |
 |---|---|
-| 10MB 文件扫描 | ≤ 1 秒（L1+L2） |
-| 并发连接 | ≥ 100 |
-| 内存占用 | ≤ 512MB（不含模型） |
-| 模型大小 | ≤ 100MB（ONNX） |
+| 10 MB file scan | ≤ 1 second (L1+L2) |
+| Concurrent connections | ≥ 100 |
+| Memory usage | ≤ 512 MB (excluding model) |
+| Model size | ≤ 100 MB (ONNX) |
 
-### 5.2 检测要求
+### 5.2 Detection Requirements
 
-| 指标 | 目标 |
+| Metric | Target |
 |---|---|
-| 已知威胁检出率 | ≥ 99% |
-| 变种检出率 | ≥ 85% |
-| 误报率 | ≤ 0.1% |
-| 支持格式 | XML、HL7、JSON、纯文本 |
+| Known threat detection rate | ≥ 99% |
+| Variant detection rate | ≥ 85% |
+| False-positive rate | ≤ 0.1% |
+| Supported formats | XML, HL7, JSON, plain text |
 
-### 5.3 工程要求
+### 5.3 Engineering Requirements
 
-- **语言**：Rust（核心引擎），Python（模型训练，离线）
-- **构建**：Cargo，支持 Linux（CentOS/Ubuntu）
-- **测试**：单元测试覆盖率 ≥ 80%
-- **文档**：README 必须包含快速开始、架构说明、配置参考
-- **代码规范**：遵循 Rust 官方编码风格（rustfmt + clippy）
+- **Language**: Rust (core engine), Python (model training, offline)
+- **Build**: Cargo, support Linux (CentOS/Ubuntu)
+- **Testing**: unit test coverage ≥ 80%
+- **Documentation**: README must include quick start, architecture overview, config reference
+- **Code style**: follow official Rust style (rustfmt + clippy)
 
-### 5.4 安全要求
+### 5.4 Security Requirements
 
-- **fail-closed**：引擎异常时默认拦截，不放行
-- **输入校验**：所有外部输入必须校验，防止注入
-- **资源限制**：防止 zip bomb、XML bomb 等 DoS 攻击
-- **日志脱敏**：敏感数据（患者信息）不写入日志
+- **Fail-closed**: block by default on engine error, never pass through
+- **Input validation**: validate all external inputs to prevent injection
+- **Resource limits**: defend against zip bombs, XML bombs, and other DoS attacks
+- **Log desensitization**: sensitive data (patient info) never written to logs
 
 ---
 
-## 六、README 模板
+## 6. README Template
 
 ````markdown
 # ZephyrScan
@@ -305,41 +305,41 @@ Apache 2.0
 
 ---
 
-## 七、执行指令
+## 7. Execution Instructions
 
-请按以下顺序执行：
+Follow this order:
 
-1. **先读本文档**，理解项目背景和目标
-2. **按阶段一执行**，搭建项目骨架
-3. **每完成一个任务**，更新 README 的进度
-4. **遇到技术选型问题**，参考 2.2 节的技术栈
-5. **代码质量要求**：每个模块必须有单元测试
-6. **文档要求**：代码和配置注释一律用英文
+1. **Read this document first** to understand the project background and goals
+2. **Execute Phase 1** to build the project skeleton
+3. **After each task**, update the README's progress
+4. **For tech-selection questions**, refer to section 2.2
+5. **Code quality**: every module must have unit tests
+6. **Documentation**: code and config comments always in English
 
-### 7.1 优先级
+### 7.1 Priorities
 
-1. **P0（必须）**：项目骨架、ICAP 接口、规则引擎、基础扫描
-2. **P1（重要）**：AI 模型集成、XML/HL7 解析、Docker
-3. **P2（增强）**：Redis 缓存、LLM 接口、性能优化
+1. **P0 (required)**: project skeleton, ICAP interface, rule engine, basic scanning
+2. **P1 (important)**: AI model integration, XML/HL7 parsing, Docker
+3. **P2 (enhancement)**: Redis cache, LLM interface, performance tuning
 
-### 7.2 约束
+### 7.2 Constraints
 
-- 不要引入不必要的依赖
-- 不要过度设计，先跑通核心流程
-- 配置文件用 TOML 格式
-- 日志用结构化 JSON 格式
-- 所有对外接口必须有文档
+- Don't introduce unnecessary dependencies
+- Don't over-engineer; get the core flow running first
+- Config files in TOML format
+- Logs in structured JSON format
+- All external interfaces must be documented
 
 ---
 
-## 八、参考资源
+## 8. References
 
-| 资源 | 用途 |
+| Resource | Purpose |
 |---|---|
-| [tokio](https://tokio.rs/) | Rust 异步运行时 |
-| [axum](https://github.com/tokio-rs/axum) | Rust Web 框架 |
-| [ort](https://github.com/pykeio/ort) | ONNX Runtime Rust 绑定 |
-| [yara-x](https://github.com/VirusTotal/yara-x) | YARA 规则引擎（Rust） |
-| [quick-xml](https://github.com/tafia/quick-xml) | XML 解析 |
-| [redis-rs](https://github.com/redis-rs/redis-rs) | Redis 客户端 |
-| [ClamAV](https://www.clamav.net/) | 对比基准，学习其架构 |
+| [tokio](https://tokio.rs/) | Rust async runtime |
+| [axum](https://github.com/tokio-rs/axum) | Rust web framework |
+| [ort](https://github.com/pykeio/ort) | ONNX Runtime Rust bindings |
+| [yara-x](https://github.com/VirusTotal/yara-x) | YARA rule engine (Rust) |
+| [quick-xml](https://github.com/tafia/quick-xml) | XML parsing |
+| [redis-rs](https://github.com/redis-rs/redis-rs) | Redis client |
+| [ClamAV](https://www.clamav.net/) | Comparison baseline, learn its architecture |
