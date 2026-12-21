@@ -50,6 +50,7 @@ ZephyrScan 是一个面向结构化文档的内容安全扫描引擎 —— 支�
 | 解析器 | `src/pipeline/parser.rs` | XML / HL7 / JSON 结构提取 |
 | AI 分析器 | `src/pipeline/analyzer.rs` | ONNX 推理（Phase 3） |
 | 规则引擎 | `src/pipeline/rules.rs` | L1 特征匹配 |
+| 启发式分析 | `src/pipeline/heuristic.rs` | L1.5 结构与内容异常检测 |
 | 判定 | `src/pipeline/verdict.rs` | 发现融合、阈值判定 |
 | 缓存 | `src/cache/` | Redis 结果缓存，FNV-1a 键生成 |
 | 配置 | `src/config/mod.rs` | 分层 TOML + 环境变量加载 |
@@ -138,6 +139,28 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 | [Neo23x0/signature-base](https://github.com/Neo23x0/signature-base) | 高质量 YARA 规则（Florian Roth） |
 
 严重度来自每条规则的 `meta.severity`；`meta.description` 成为发现消息。
+
+### 4.5 启发式分析（L1.5）
+
+不依赖已知特征码，通过分析**结构异常**和**内容异常**识别未知威胁。总开关 `heuristic_enabled` 默认开启。
+
+#### 结构启发式
+
+| 检测项 | 配置键 | 默认值 | 说明 |
+|---|---|---|---|
+| 嵌套深度异常 | `heuristic_max_depth` | 20 | 文档嵌套层数超过阈值时告警 |
+| 节点数异常 | `heuristic_max_nodes` | 100000 | 文档节点数超过阈值时告警 |
+
+#### 内容启发式
+
+| 检测项 | 配置键 | 默认值 | 说明 |
+|---|---|---|---|
+| 高熵内容 | `heuristic_entropy_threshold` | 4.5 | 字段值熵值过高（可能编码/混淆） |
+| 超长字段 | `heuristic_max_field_len` | 4096 | 单个字段值长度超过阈值 |
+| 控制字符 | — | — | 不可见控制字符（`\x00`-`\x08` 等） |
+| 编码内容 | — | — | 连续 base64/hex 编码超过 200 字符 |
+
+熵值检测原理：正常英文文本熵约 3.5-4.0，随机数据熵约 7.5-8.0。超过阈值表示字段内容可能是编码、加密或混淆的载荷。
 
 ### 5. 判定融合
 

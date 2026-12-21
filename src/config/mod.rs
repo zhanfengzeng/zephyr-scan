@@ -105,6 +105,16 @@ pub struct ScanConfig {
     pub suspect_threshold: f32,
     /// ONNX 模型路径，`ai_enabled` 时使用。
     pub model_path: PathBuf,
+    /// 运行启发式分析（L1.5）。关闭则仅依赖规则匹配和 AI 推理。
+    pub heuristic_enabled: bool,
+    /// 启发式分析：最大允许嵌套深度。超过则告警。
+    pub heuristic_max_depth: usize,
+    /// 启发式分析：最大允许节点数。超过则告警。
+    pub heuristic_max_nodes: usize,
+    /// 启发式分析：字段值熵值阈值。超过则告警（高熵 = 可能编码/混淆）。
+    pub heuristic_entropy_threshold: f64,
+    /// 启发式分析：最大允许字段值长度（字节）。超过则告警。
+    pub heuristic_max_field_len: usize,
 }
 
 impl Default for ScanConfig {
@@ -124,6 +134,11 @@ impl Default for ScanConfig {
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             model_path: PathBuf::from("models/zephyrscan-v1.onnx"),
+            heuristic_enabled: true,
+            heuristic_max_depth: 20,
+            heuristic_max_nodes: 100_000,
+            heuristic_entropy_threshold: 4.5,
+            heuristic_max_field_len: 4096,
         }
     }
 }

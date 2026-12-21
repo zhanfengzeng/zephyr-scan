@@ -6,9 +6,11 @@
 //! 2. [`parser`] —— XML / HL7 / JSON 结构化提取。
 //! 3. [`analyzer`] —— AI 推理（L2）。
 //! 4. [`rules`] —— 签名 / YARA 风格匹配（L1）。
-//! 5. [`verdict`] —— 融合所有发现，产出最终判定。
+//! 5. [`heuristic`] —— 启发式分析（L1.5）。
+//! 6. [`verdict`] —— 融合所有发现，产出最终判定。
 
 pub mod analyzer;
+pub mod heuristic;
 pub mod llm;
 pub mod parser;
 pub mod precheck;
@@ -156,14 +158,16 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
 
     // 阶段 2 —— 解析。解析失败会被记录但不致命：无法解析的载荷本身就可疑，
     // 但后续阶段仍可能基于字节匹配。
-    match parser::parse(req) {
+    let parsed_opt = match parser::parse(req) {
         Ok(parsed) => {
             // 阶段 3 —— AI 分析（L2）。未加载模型时为空操作。
-            // 在 `parsed.findings` 被移出之前执行。
             if cfg.ai_enabled {
                 findings.extend(analyzer::analyze(&parsed));
             }
-            findings.extend(parsed.findings);
+            // 启发式分析需要 parsed，所以先保留引用。
+            let parsed_findings = parsed.findings.clone();
+            findings.extend(parsed_findings);
+            Some(parsed)
         }
         Err(err) => {
             findings.push(Finding::new(
@@ -172,12 +176,20 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
                 Severity::Warn,
                 format!("载荷无法解析：{err}"),
             ));
+            None
         }
-    }
+    };
 
     // 阶段 4 —— 规则匹配（L1）。无论解析结果如何，都基于原始字节执行。
     if cfg.rules_enabled {
         findings.extend(rules::match_all(&req.body));
+    }
+
+    // 阶段 4.5 —— 启发式分析（L1.5）。需要解析结果，未解析时跳过。
+    if cfg.heuristic_enabled {
+        if let Some(parsed) = &parsed_opt {
+            findings.extend(heuristic::analyze(parsed, cfg));
+        }
     }
 
     // 阶段 5 —— 判定融合。
