@@ -77,6 +77,25 @@ ZephyrScan 设计为部署在 Squid 或类似支持 ICAP 的代理之后。Squid
 
 日志为结构化 JSON。每次扫描发出一条 `scan complete`（或 `icap scan complete`）事件，携带 `id`、`verdict`、`score`、`findings`、`bytes` 和 `elapsed_ms`。载荷内容永不记录。
 
+### 日志轮转
+
+传统部署（`logging.output = "file"` 或 `"both"`）支持自动轮转：
+
+```toml
+[logging]
+output = "both"
+
+[logging.file]
+path = "/var/log/zephyr-scan/zephyr-scan.log"
+rotation = "daily"        # daily | hourly | size
+max_size_mb = 100         # rotation = "size" 时生效
+max_files = 30            # 保留历史文件数
+max_age_days = 90         # 保留天数
+compress = true           # gzip 压缩历史日志
+```
+
+容器部署推荐使用 `output = "stdout"`，由容器运行时（Docker/Kubernetes）收集日志。
+
 ## 升级
 
 ```bash

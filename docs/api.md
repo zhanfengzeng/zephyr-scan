@@ -154,8 +154,22 @@ adaptation_access zephyr_resp allow all
 分层加载，优先级从低到高：
 
 1. 内置默认值
-2. TOML 文件（`--config <path>` 或 `ZEPHYR_CONFIG`）
-3. 以 `ZEPHYR_` 为前缀的环境变量，`__` 作为嵌套分隔符
+2. 引入的外部配置文件（通过 `include` 键）
+3. 主 TOML 文件（`--config <path>` 或 `ZEPHYR_CONFIG`）
+4. 以 `ZEPHYR_` 为前缀的环境变量，`__` 作为嵌套分隔符
+
+### 引入外部配置文件
+
+在主配置文件中通过 `include` 键引入其他 TOML 文件：
+
+```toml
+# 路径相对于主配置文件，或绝对路径
+include = ["cache.toml", "logging.toml"]
+```
+
+引入的文件优先级低于主文件 —— 主文件中的同名键会覆盖引入文件。适合将不同职责的配置拆分到不同文件。
+
+### 环境变量覆盖
 
 ```bash
 ZEPHYR_SCAN__AI_ENABLED=true

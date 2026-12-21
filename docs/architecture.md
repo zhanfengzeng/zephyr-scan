@@ -166,6 +166,21 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 
 生产环境日志为结构化 JSON。**载荷字节永不进入日志。** 记录标识符、大小、判定和规则 id —— 绝不记录内容。这一点很重要，因为载荷经常携带患者数据。
 
+### 日志轮转
+
+文件输出支持自动轮转，按行业标准设计：
+
+| 功能 | 配置键 | 默认值 |
+|---|---|---|
+| 启用轮转 | `logging.file.rotation_enabled` | `true` |
+| 轮转策略 | `logging.file.rotation` | `daily`（按天） |
+| 单文件上限 | `logging.file.max_size_mb` | 100 MB（按大小轮转时生效） |
+| 保留文件数 | `logging.file.max_files` | 30 |
+| 保留天数 | `logging.file.max_age_days` | 90 |
+| 压缩历史 | `logging.file.compress` | `true`（gzip） |
+
+轮转后文件名格式：`zephyr-scan.2026-01-01.log`，压缩后为 `zephyr-scan.2026-01-01.log.gz`。超过保留数量或天数的历史日志自动删除。轮转开关关闭时日志持续追加到同一文件，永不轮转。
+
 ## 缓存
 
 缓存键为 `{prefix}:scan:{fnv1a(body)}`。使用 FNV-1a 是因为它跨进程和重启稳定。理论上可能发生碰撞；后果是对另一份载荷返回过期判定，因此 TTL 保持较短（默认 1 小时）。

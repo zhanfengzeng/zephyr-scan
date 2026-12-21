@@ -1,81 +1,67 @@
-# ZephyrScan 配置示例。
-#
-# 复制为 `conf/zephyrscan.toml` 并按需调整。此处显示的每个值都是内置默认值，
-# 因此空文件也是有效的。
-#
-# 环境变量会覆盖此文件。前缀 `ZEPHYR_`，用 `__` 表示嵌套：
-# `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`。
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                     ZephyrScan 配置示例                                ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ 复制为 conf/zephyrscan.toml 并按需调整。此处显示的每个值都是内置默认值，║
+# ║ 因此空文件也是有效的。                                                  ║
+# ║                                                                        ║
+# ║ 配置文件结构：                                                          ║
+# ║   conf/                                                                ║
+# ║   ├── zephyrscan.toml.example   ← 本文件（服务器 + 引入其他配置）        ║
+# ║   ├── scan.toml.example         ← 扫描管线配置                         ║
+# ║   ├── llm.toml.example          ← LLM 分析配置                         ║
+# ║   ├── cache.toml.example        ← 缓存配置                             ║
+# ║   └── logging.toml.example      ← 日志配置                             ║
+# ║                                                                        ║
+# ║ 使用方式：                                                              ║
+# ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                  ║
+# ║   cp conf/scan.toml.example       conf/scan.toml                        ║
+# ║   cp conf/llm.toml.example        conf/llm.toml                         ║
+# ║   cp conf/cache.toml.example      conf/cache.toml                       ║
+# ║   cp conf/logging.toml.example    conf/logging.toml                     ║
+# ║                                                                        ║
+# ║ 优先级（从低到高）：                                                    ║
+# ║   1. 引入的外部配置文件                                                 ║
+# ║   2. 本文件                                                             ║
+# ║   3. 环境变量（前缀 ZEPHYR_，__ 表示嵌套）                              ║
+# ║      例如：ZEPHYR_SCAN__MAX_BODY_BYTES=1048576                         ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
 
+# 引入外部配置文件
+#   类型: 字符串数组
+#   格式: 相对路径（相对于本文件）或绝对路径
+#   说明: 引入的文件优先级低于本文件 —— 本文件中的同名键会覆盖引入文件
+include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  服务器 —— 网络监听器
+# ═══════════════════════════════════════════════════════════════════════════
 [server]
-# HTTP 扫描 + 管理 API。
+
+# HTTP 扫描 + 管理 API 绑定地址
+#   类型: 字符串
+#   格式: "IP:端口"
+#   默认值: "0.0.0.0:8080"
+#   示例:
+#     监听所有网卡:     "0.0.0.0:8080"
+#     仅本地:           "127.0.0.1:8080"
+#     指定网卡:         "192.168.1.100:8080"
 http_addr = "0.0.0.0:8080"
-# 用于代理集成的 ICAP 监听器。
+
+# ICAP 监听器绑定地址
+#   类型: 字符串
+#   格式: "IP:端口"
+#   默认值: "0.0.0.0:1344"
+#   说明: 用于 Squid 等 ICAP 兼容代理集成
+#   示例:
+#     监听所有网卡:     "0.0.0.0:1344"
+#     仅本地:           "127.0.0.1:1344"
 icap_addr = "0.0.0.0:1344"
-# 最大并发在途扫描数。
+
+# 最大并发在途扫描数
+#   类型: 整数
+#   范围: 1 ~ 无上限
+#   默认值: 256
+#   说明: 超过上限的请求排队等待，防止内存耗尽
+#   推荐: CPU 核数 × 4 ~ CPU 核数 × 8
 max_concurrency = 256
-
-[scan]
-# 载荷大小硬上限。更大的载荷在解析前即被拒绝。
-max_body_bytes = 33554432        # 32 MiB
-
-# 预检阶段。每个防护可独立开关；大小限制始终开启，由 max_body_bytes 控制。
-precheck_enabled = true
-precheck_type_sniff = true
-precheck_bomb_guard = true
-# 类型白名单。为空则不限制。可选值："xml"、"hl7"、"json"。
-precheck_allowed_types = []
-# 预检超时预算（毫秒）。超时跳过剩余检查，放行给引擎。0 表示不限时。
-precheck_timeout_ms = 5000
-# 预检自身出错时的策略："skip" 放行给引擎，"reject" 直接拒绝。
-precheck_on_error = "skip"
-
-# L1 —— 特征 / 规则匹配。
-rules_enabled = true
-# *.yar 文件目录，由 yara-x 后端在启动时编译。
-rules_dir = "rules"
-
-# L2 —— AI 推理。需要 `model_path` 处存在模型。
-ai_enabled = false
-model_path = "models/zephyrscan-v1.onnx"
-# AI 层标记载荷的恶意概率阈值（达到或超过即标记）。
-ai_threshold = 0.5
-
-# 判定阈值。`suspect_threshold` 不得超过 `block_threshold`。
-block_threshold = 0.8
-suspect_threshold = 0.3
-
-[llm]
-# L3 深度语义分析。可选启用且较慢（秒级）—— 用于模式匹配无法捕获的
-# 零日威胁和社会工程内容。
-enabled = false
-# 任何兼容 OpenAI 的 chat-completions 端点。
-endpoint = "https://api.openai.com/v1/chat/completions"
-# 优先使用 ZEPHYR_LLM__API_KEY，而非将密钥写入此文件。
-api_key = ""
-model = "gpt-4o-mini"
-timeout_secs = 30
-max_input_chars = 8000
-
-[cache]
-# 多级缓存：Redis（L1）-> 持久化存储（L2）-> 扫描引擎（L3）。
-# L2 命中会回填 L1。写入失败会记录日志并忽略。
-enabled = false
-key_prefix = "zephyr"
-
-[cache.redis]
-url = "redis://127.0.0.1:6379"
-ttl_secs = 3600
-
-# 持久化存储（L2）。取消注释以启用。后端类型三选一：
-# "postgres"、"mysql" 或 "mongodb"。
-# [cache.persistence]
-# type = "postgres"
-# url = "postgres://user:pass@localhost/zephyr"
-# table = "scan_cache"
-# ttl_secs = 0
-
-[logging]
-# 生产环境用 "json"，本地开发用 "pretty"。
-format = "json"
-# tracing env-filter 指令。
-level = "info"

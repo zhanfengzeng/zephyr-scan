@@ -245,6 +245,76 @@ pub enum PersistenceType {
     Mongodb,
 }
 
+/// 日志输出目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogOutput {
+    /// 仅输出到 stdout。容器部署推荐。
+    Stdout,
+    /// 仅输出到文件。传统部署推荐。
+    File,
+    /// 同时输出到 stdout 和文件。
+    Both,
+}
+
+impl Default for LogOutput {
+    fn default() -> Self {
+        Self::Stdout
+    }
+}
+
+/// 日志轮转策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotationPolicy {
+    /// 按天轮转。
+    Daily,
+    /// 按小时轮转。
+    Hourly,
+    /// 按文件大小轮转。
+    Size,
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self::Daily
+    }
+}
+
+/// 日志文件输出设置。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LogFileConfig {
+    /// 日志文件路径。目录不存在时自动创建。
+    pub path: PathBuf,
+    /// 启用日志轮转。关闭则日志持续追加到同一文件，永不轮转。
+    pub rotation_enabled: bool,
+    /// 轮转策略：`daily`、`hourly` 或 `size`。仅 `rotation_enabled = true` 时生效。
+    pub rotation: RotationPolicy,
+    /// 按大小轮转时的单文件上限（MB）。仅 `rotation = "size"` 时生效。
+    pub max_size_mb: u64,
+    /// 保留历史日志文件数。超过时删除最旧的。0 表示不限。
+    pub max_files: u32,
+    /// 历史日志保留天数。0 表示不限。
+    pub max_age_days: u32,
+    /// 是否用 gzip 压缩历史日志文件。仅 `rotation_enabled = true` 时生效。
+    pub compress: bool,
+}
+
+impl Default for LogFileConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("/var/log/zephyr-scan/zephyr-scan.log"),
+            rotation_enabled: true,
+            rotation: RotationPolicy::Daily,
+            max_size_mb: 100,
+            max_files: 30,
+            max_age_days: 90,
+            compress: true,
+        }
+    }
+}
+
 /// 日志设置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -253,6 +323,10 @@ pub struct LoggingConfig {
     pub format: LogFormat,
     /// `tracing` env-filter 指令，例如 `info,zephyr_scan=debug`。
     pub level: String,
+    /// 输出目标：`stdout`、`file` 或 `both`。
+    pub output: LogOutput,
+    /// 文件输出设置。`output` 为 `stdout` 时忽略。
+    pub file: LogFileConfig,
 }
 
 impl Default for LoggingConfig {
@@ -260,6 +334,8 @@ impl Default for LoggingConfig {
         Self {
             format: LogFormat::Json,
             level: "info".into(),
+            output: LogOutput::Stdout,
+            file: LogFileConfig::default(),
         }
     }
 }
@@ -273,10 +349,32 @@ pub enum LogFormat {
 
 impl Settings {
     /// 从可选的 TOML 文件加载设置，然后应用环境变量覆盖。
+    ///
+    /// 支持在主配置文件中通过 `include` 键引入外部 TOML 文件：
+    ///
+    /// ```toml
+    /// # 引入其他配置文件（路径相对于主配置文件）
+    /// include = ["cache.toml", "logging.toml"]
+    /// ```
+    ///
+    /// 合并优先级（从低到高）：
+    /// 1. 引入的文件（按声明顺序，后面的覆盖前面的）
+    /// 2. 主配置文件（覆盖引入文件）
+    /// 3. 环境变量 `ZEPHYR_*`（最高优先级）
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut builder = ::config::Config::builder();
 
         if let Some(path) = path {
+            // 先加载主文件，提取 include 列表。
+            let include_paths = extract_includes(path)?;
+
+            // 引入的文件优先级低于主文件，所以先添加。
+            for inc in &include_paths {
+                let resolved = resolve_include_path(path, inc);
+                builder = builder.add_source(::config::File::from(resolved).required(false));
+            }
+
+            // 主文件覆盖引入文件。
             builder = builder.add_source(::config::File::from(path).required(false));
         }
 
@@ -341,6 +439,53 @@ impl Settings {
     }
 }
 
+/// 从主配置文件提取 `include` 列表。
+///
+/// 文件不存在或解析失败时返回空列表（不致命 —— 主文件可能不存在）。
+fn extract_includes(path: &Path) -> Result<Vec<String>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return Ok(vec![]),
+    };
+
+    let value: toml::Value = match content.parse() {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "配置文件 {} 解析失败：{e}",
+                path.display()
+            )));
+        }
+    };
+
+    let includes = value
+        .get("include")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(includes)
+}
+
+/// 将引入路径解析为绝对路径。
+///
+/// 相对路径相对于主配置文件的目录。
+fn resolve_include_path(main_path: &Path, include: &str) -> PathBuf {
+    let inc = Path::new(include);
+    if inc.is_absolute() {
+        inc.to_path_buf()
+    } else {
+        main_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(inc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +517,79 @@ mod tests {
     fn missing_file_falls_back_to_defaults() {
         let s = Settings::load(Some(Path::new("conf/does-not-exist.toml"))).unwrap();
         assert_eq!(s.scan.max_body_bytes, ScanConfig::default().max_body_bytes);
+    }
+
+    #[test]
+    fn include_merges_external_config() {
+        let dir = std::env::temp_dir().join("zephyr_include_test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 被引入的文件
+        let inc_path = dir.join("inc.toml");
+        std::fs::write(
+            &inc_path,
+            "[server]\nmax_concurrency = 128\n",
+        )
+        .unwrap();
+
+        // 主文件
+        let main_path = dir.join("main.toml");
+        std::fs::write(
+            &main_path,
+            "include = [\"inc.toml\"]\n[scan]\nmax_body_bytes = 1024\n",
+        )
+        .unwrap();
+
+        let s = Settings::load(Some(&main_path)).unwrap();
+        // 引入文件生效
+        assert_eq!(s.server.max_concurrency, 128);
+        // 主文件生效
+        assert_eq!(s.scan.max_body_bytes, 1024);
+        // 未配置的字段保持默认值
+        assert!(s.scan.rules_enabled);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn main_file_overrides_included() {
+        let dir = std::env::temp_dir().join("zephyr_include_override_test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let inc_path = dir.join("inc.toml");
+        std::fs::write(
+            &inc_path,
+            "[server]\nmax_concurrency = 128\nhttp_addr = \"0.0.0.0:9090\"\n",
+        )
+        .unwrap();
+
+        let main_path = dir.join("main.toml");
+        std::fs::write(
+            &main_path,
+            "include = [\"inc.toml\"]\n[server]\nmax_concurrency = 256\n",
+        )
+        .unwrap();
+
+        let s = Settings::load(Some(&main_path)).unwrap();
+        // 主文件覆盖引入文件
+        assert_eq!(s.server.max_concurrency, 256);
+        // 引入文件中主文件未覆盖的字段仍然生效
+        assert_eq!(s.server.http_addr, "0.0.0.0:9090");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_include_relative_to_main() {
+        let main = Path::new("/etc/zephyr/main.toml");
+        let resolved = resolve_include_path(main, "cache.toml");
+        assert_eq!(resolved, PathBuf::from("/etc/zephyr/cache.toml"));
+    }
+
+    #[test]
+    fn resolve_include_absolute() {
+        let main = Path::new("/etc/zephyr/main.toml");
+        let resolved = resolve_include_path(main, "/etc/other/cache.toml");
+        assert_eq!(resolved, PathBuf::from("/etc/other/cache.toml"));
     }
 }

@@ -29,6 +29,7 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 config = { version = "0.15", default-features = false, features = ["toml"] }
+toml = "0.8"
 
 # --- parsing ---
 quick-xml = "0.37"
@@ -57,6 +58,8 @@ futures = "0.3"
 # --- observability ---
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+tracing-appender = "0.2"
+flate2 = "1"
 
 # --- errors ---
 thiserror = "2"
