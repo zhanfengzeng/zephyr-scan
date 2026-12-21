@@ -113,6 +113,27 @@ ZephyrScan 是一个面向结构化文档的内容安全扫描引擎 —— 支�
 
 yara-x 引擎在启动时编译 `scan.rules_dir` 中的每个 `*.yar` 文件。编译失败的规则库会记录警告并回退到内置规则集 —— 扫描器继续运行而非拒绝启动。当前生效的后端由 `GET /api/v1/status` 以 `rules_backend` 字段报告。
 
+#### 规则管理与热重载
+
+规则支持运行时热重载，无需重启服务：
+
+```bash
+# 1. 导入社区 YARA 规则
+python scripts/import_rules.py https://github.com/Yara-Rules/rules
+
+# 2. 热重载
+curl -X POST http://localhost:8080/api/v1/rules/reload
+```
+
+热重载使用 `RwLock` 替换全局引擎。编译失败时保留旧引擎不变 —— 更新绝不能削弱现有防护。
+
+推荐的社区规则来源：
+
+| 仓库 | 说明 |
+|---|---|
+| [Yara-Rules/rules](https://github.com/Yara-Rules/rules) | 通用 YARA 规则集 |
+| [Neo23x0/signature-base](https://github.com/Neo23x0/signature-base) | 高质量 YARA 规则（Florian Roth） |
+
 严重度来自每条规则的 `meta.severity`；`meta.description` 成为发现消息。
 
 ### 5. 判定融合

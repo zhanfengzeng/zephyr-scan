@@ -4,13 +4,14 @@
 //!
 //! * **yara-x** —— 真正的引擎。从规则目录加载每个 `*.yar` 文件，
 //!   基于原始字节匹配。调用 [`init_global`] 后这是默认后端。
+//!   支持热重载：调用 [`reload_global`] 可在不重启的情况下重新编译规则。
 //! * **内置** —— 一小组静态签名，在未加载规则语料库时作为回退，
 //!   让管线在测试和最小部署中仍有 L1 层。
 //!
 //! 匹配始终基于原始字节，所以即使解析器无法处理的载荷也会触发规则。
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
@@ -154,43 +155,81 @@ fn description_of(rule: &yara_x::Rule) -> Option<String> {
 // 全局引擎
 // ---------------------------------------------------------------------------
 
-static ENGINE: OnceLock<RuleEngine> = OnceLock::new();
+/// 全局规则引擎。`RwLock` 支持热重载 —— 调用 [`reload_global`] 可在运行时
+/// 替换引擎，不中断扫描服务。
+static ENGINE: OnceLock<RwLock<Option<RuleEngine>>> = OnceLock::new();
+
+fn engine_slot() -> &'static RwLock<Option<RuleEngine>> {
+    ENGINE.get_or_init(|| RwLock::new(None))
+}
 
 /// 安装进程级规则引擎。
 ///
-/// 如果引擎已安装则返回错误。
+/// 如果引擎已安装则返回错误。使用 [`reload_global`] 在运行时替换。
 pub fn init_global(engine: RuleEngine) -> Result<()> {
-    ENGINE
-        .set(engine)
-        .map_err(|_| Error::Other(anyhow::anyhow!("规则引擎已初始化")))
+    let slot = engine_slot();
+    let mut guard = slot.write().map_err(|_| {
+        Error::Other(anyhow::anyhow!("规则引擎锁中毒"))
+    })?;
+    if guard.is_some() {
+        return Err(Error::Other(anyhow::anyhow!("规则引擎已初始化")));
+    }
+    *guard = Some(engine);
+    Ok(())
 }
 
-/// 进程级引擎（如已安装）。
-pub fn global() -> Option<&'static RuleEngine> {
-    ENGINE.get()
+/// 从 `dir` 重新编译规则并替换全局引擎。
+///
+/// 编译失败时保留旧引擎不变 —— 更新绝不能削弱现有防护。
+/// 返回新引擎编译的规则数。
+pub fn reload_global(dir: &Path) -> Result<usize> {
+    let new_engine = RuleEngine::from_dir(dir)?;
+    let count = new_engine.rule_count();
+    let slot = engine_slot();
+    let mut guard = slot.write().map_err(|_| {
+        Error::Other(anyhow::anyhow!("规则引擎锁中毒"))
+    })?;
+    *guard = Some(new_engine);
+    Ok(count)
+}
+
+/// 进程级引擎（如已安装）的规则数快照。
+pub fn global_rule_count() -> Option<usize> {
+    let slot = ENGINE.get()?;
+    let guard = slot.read().ok()?;
+    guard.as_ref().map(|e| e.rule_count())
 }
 
 /// 将所有规则与 `body` 匹配。
 ///
 /// 已安装 yara-x 引擎时使用它，否则回退到内置签名集。
 pub fn match_all(body: &[u8]) -> Vec<Finding> {
-    match ENGINE.get() {
-        Some(engine) => engine.scan(body),
-        None => builtin_match(body),
+    if let Some(slot) = ENGINE.get() {
+        if let Ok(guard) = slot.read() {
+            if let Some(engine) = guard.as_ref() {
+                return engine.scan(body);
+            }
+        }
     }
+    builtin_match(body)
 }
 
 /// 已加载的规则数。由管理 API 暴露。
 pub fn rule_count() -> usize {
-    match ENGINE.get() {
-        Some(engine) => engine.rule_count(),
+    match global_rule_count() {
+        Some(n) => n,
         None => BUILTIN_RULES.len(),
     }
 }
 
 /// 当前活跃的后端，供状态端点使用。
 pub fn backend() -> &'static str {
-    if ENGINE.get().is_some() {
+    if ENGINE
+        .get()
+        .and_then(|s| s.read().ok())
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+    {
         "yara-x"
     } else {
         "builtin"
@@ -349,5 +388,14 @@ mod tests {
         let engine = RuleEngine::from_dir(Path::new("rules")).unwrap();
         let hits = engine.scan(b"<patient><name>Alice</name></patient>");
         assert!(hits.is_empty(), "意外的发现：{hits:?}");
+    }
+
+    #[test]
+    fn reload_replaces_engine() {
+        let count = reload_global(Path::new("rules")).expect("reload should succeed");
+        assert!(count > 0, "no rules compiled");
+        // 重载后引擎应该能匹配已知威胁。
+        let hits = match_all(b"<script>alert(1)</script>");
+        assert!(!hits.is_empty(), "reload 后规则不匹配");
     }
 }

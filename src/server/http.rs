@@ -1,10 +1,11 @@
 //! HTTP 扫描 API 和管理端点。
 //!
-//! | 方法 | 路径            | 用途                                  |
-//! |--------|-----------------|------------------------------------------|
-//! | GET    | `/health`       | 存活探针                           |
-//! | GET    | `/api/v1/status`| 引擎状态和已加载规则数      |
-//! | POST   | `/api/v1/scan`  | 扫描原始载荷                       |
+//! | 方法 | 路径                    | 用途                                  |
+//! |--------|-------------------------|------------------------------------------|
+//! | GET    | `/health`               | 存活探针                           |
+//! | GET    | `/api/v1/status`        | 引擎状态和已加载规则数      |
+//! | POST   | `/api/v1/scan`          | 扫描原始载荷                       |
+//! | POST   | `/api/v1/rules/reload`  | 热重载 YARA 规则            |
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -26,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/scan", post(scan))
+        .route("/api/v1/rules/reload", post(rules_reload))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }
@@ -103,6 +105,30 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::OK
+    }
+}
+
+/// 热重载 YARA 规则。
+///
+/// 从 `scan.rules_dir` 重新编译规则。编译失败时保留旧引擎不变 ——
+/// 更新绝不能削弱现有防护。
+async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
+    let dir = state.settings.scan.rules_dir.clone();
+    match pipeline::rules::reload_global(&dir) {
+        Ok(count) => {
+            tracing::info!(rules = count, dir = %dir.display(), "规则引擎已热重载");
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "ok", "rules_loaded": count })),
+            )
+        }
+        Err(err) => {
+            tracing::error!(error = %err, dir = %dir.display(), "规则重载失败，保留旧引擎");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": err.to_string() })),
+            )
+        }
     }
 }
 
@@ -184,5 +210,20 @@ mod tests {
             .unwrap();
         let report: ScanReport = serde_json::from_slice(&bytes).unwrap();
         assert!(report.is_blocking());
+    }
+
+    #[tokio::test]
+    async fn rules_reload_returns_ok() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 }

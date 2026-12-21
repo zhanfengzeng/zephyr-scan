@@ -87,6 +87,27 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   --data-binary @sample.xml | jq
 ```
 
+### `POST /api/v1/rules/reload`
+
+热重载 YARA 规则。从 `scan.rules_dir` 重新编译所有 `.yar` 文件。编译失败时保留旧引擎不变 —— 更新绝不能削弱现有防护。
+
+**响应**
+
+```json
+{
+  "status": "ok",
+  "rules_loaded": 42
+}
+```
+
+**示例**
+
+```bash
+# 导入社区规则后重载
+python scripts/import_rules.py https://github.com/Yara-Rules/rules
+curl -X POST http://localhost:8080/api/v1/rules/reload
+```
+
 ## ICAP
 
 ZephyrScan 在 `server.icap_addr`（默认 `1344`）上实现 RFC 3507。
