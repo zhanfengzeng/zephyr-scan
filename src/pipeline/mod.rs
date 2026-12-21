@@ -410,8 +410,16 @@ pub async fn run_deep(
     // Sandbox analysis (L3, async). Submit without blocking hot path.
     if sandbox_cfg.enabled {
         if let Some(sandbox) = sandbox::global() {
+            // Compute payload hash for cache lookup
+            let payload_hash = {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(&req.body);
+                format!("{:x}", hasher.finalize())
+            };
+
             // Submit file to sandbox (fire-and-forget, non-blocking)
-            match sandbox.submit(&req.body, &req.id).await {
+            match sandbox::submit_and_track(&req.body, payload_hash, &req.id).await {
                 Ok(task_id) => {
                     tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
                 }

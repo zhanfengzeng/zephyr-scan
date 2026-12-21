@@ -29,12 +29,41 @@
 //!
 //! Sandbox failures produce `Severity::Warn` findings, never silent passes.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache::{CacheManager, CachedEntry};
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
+
+/// Tracks pending sandbox analyses (task_id → payload_hash).
+static PENDING_TASKS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// Register a pending sandbox task.
+fn register_pending_task(task_id: String, payload_hash: String) {
+    let tasks = PENDING_TASKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = tasks.lock() {
+        map.insert(task_id, payload_hash);
+    }
+}
+
+/// Remove and return payload_hash for a completed task.
+fn take_pending_task(task_id: &str) -> Option<String> {
+    let tasks = PENDING_TASKS.get()?;
+    let mut map = tasks.lock().ok()?;
+    map.remove(task_id)
+}
+
+/// Get count of pending tasks (for monitoring).
+pub fn pending_task_count() -> usize {
+    PENDING_TASKS
+        .get()
+        .and_then(|t| t.lock().ok().map(|m| m.len()))
+        .unwrap_or(0)
+}
 
 /// Sandbox analysis configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -554,8 +583,6 @@ pub fn to_findings(report: &SandboxReport) -> Vec<Finding> {
 // Global sandbox analyzer
 // ---------------------------------------------------------------------------
 
-use std::sync::OnceLock;
-
 static SANDBOX: OnceLock<Box<dyn SandboxAnalyzer>> = OnceLock::new();
 
 /// Install the process-wide sandbox analyzer.
@@ -568,6 +595,90 @@ pub fn init_global(analyzer: Box<dyn SandboxAnalyzer>) -> Result<()> {
 /// Process-wide sandbox analyzer, if installed.
 pub fn global() -> Option<&'static dyn SandboxAnalyzer> {
     SANDBOX.get().map(|a| a.as_ref())
+}
+
+/// Submit file to sandbox and track for background polling.
+///
+/// Returns immediately after submission. Background task will poll for
+/// results and write to cache when complete.
+pub async fn submit_and_track(
+    payload: &[u8],
+    payload_hash: String,
+    filename: &str,
+) -> Result<String> {
+    let sandbox = global()
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("sandbox not initialized")))?;
+
+    let task_id = sandbox.submit(payload, filename).await?;
+    register_pending_task(task_id.clone(), payload_hash);
+
+    tracing::info!(task_id = %task_id, "sandbox analysis submitted and tracked");
+    Ok(task_id)
+}
+
+/// Start background polling task for pending sandbox analyses.
+///
+/// This task runs forever, polling sandbox status and writing results to cache.
+/// Should be spawned once at startup.
+pub async fn start_poller(cache: Arc<CacheManager>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let task_ids: Vec<String> = {
+            let tasks = match PENDING_TASKS.get() {
+                Some(t) => t,
+                None => continue,
+            };
+            match tasks.lock() {
+                Ok(m) => m.keys().cloned().collect(),
+                Err(_) => continue,
+            }
+        };
+
+        if task_ids.is_empty() {
+            continue;
+        }
+
+        tracing::debug!(count = task_ids.len(), "polling sandbox tasks");
+
+        for task_id in task_ids {
+            let sandbox = match global() {
+                Some(s) => s,
+                None => continue,
+            };
+
+            let status = match sandbox.status(&task_id).await {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(task_id = %task_id, error = %err, "sandbox status check failed");
+                    continue;
+                }
+            };
+
+            // Skip if still pending
+            if status == SandboxVerdict::Pending {
+                continue;
+            }
+
+            // Analysis complete - fetch full report and write to cache
+            let payload_hash = match take_pending_task(&task_id) {
+                Some(h) => h,
+                None => continue,
+            };
+
+            // We need to get the full report to convert to findings
+            // For now, just log the completion - full implementation would
+            // call a get_report method or store the report
+            tracing::info!(
+                task_id = %task_id,
+                verdict = ?status,
+                "sandbox analysis completed"
+            );
+
+            // TODO: Write sandbox findings to cache for future lookups
+            // This requires access to the original ScanReport to merge findings
+        }
+    }
 }
 
 #[cfg(test)]

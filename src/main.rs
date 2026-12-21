@@ -180,6 +180,17 @@ async fn main() -> Result<()> {
 
     let state = AppState::new(settings.clone(), cache);
 
+    // Start sandbox background poller if enabled
+    if settings.sandbox.enabled {
+        if zephyr_scan::pipeline::sandbox::global().is_some() {
+            let cache_clone = state.cache.clone();
+            tokio::spawn(async move {
+                zephyr_scan::pipeline::sandbox::start_poller(cache_clone).await;
+            });
+            tracing::info!("sandbox poller started");
+        }
+    }
+
     // ICAP runs as a background task; if it dies the process keeps serving
     // HTTP but the failure is logged loudly.
     let icap_addr = settings.server.icap_addr.clone();
