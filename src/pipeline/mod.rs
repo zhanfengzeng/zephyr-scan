@@ -419,7 +419,8 @@ pub async fn run_deep(
             };
 
             // Submit file to sandbox (fire-and-forget, non-blocking)
-            match sandbox::submit_and_track(&req.body, payload_hash, &req.id).await {
+            // Clone report for background merging
+            match sandbox::submit_and_track(&req.body, payload_hash, report.clone(), &req.id).await {
                 Ok(task_id) => {
                     tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
                 }

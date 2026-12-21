@@ -39,19 +39,29 @@ use crate::cache::{CacheManager, CachedEntry};
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
 
-/// Tracks pending sandbox analyses (task_id → payload_hash).
-static PENDING_TASKS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// Tracks pending sandbox analyses (task_id → (payload_hash, scan_report)).
+static PENDING_TASKS: OnceLock<Mutex<HashMap<String, PendingTask>>> = OnceLock::new();
+
+/// Pending sandbox task with original scan report for merging.
+#[derive(Debug, Clone)]
+pub struct PendingTask {
+    pub payload_hash: String,
+    pub scan_report: crate::pipeline::ScanReport,
+}
 
 /// Register a pending sandbox task.
-fn register_pending_task(task_id: String, payload_hash: String) {
+fn register_pending_task(task_id: String, payload_hash: String, scan_report: crate::pipeline::ScanReport) {
     let tasks = PENDING_TASKS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut map) = tasks.lock() {
-        map.insert(task_id, payload_hash);
+        map.insert(task_id, PendingTask {
+            payload_hash,
+            scan_report,
+        });
     }
 }
 
-/// Remove and return payload_hash for a completed task.
-fn take_pending_task(task_id: &str) -> Option<String> {
+/// Remove and return pending task for a completed task.
+fn take_pending_task(task_id: &str) -> Option<PendingTask> {
     let tasks = PENDING_TASKS.get()?;
     let mut map = tasks.lock().ok()?;
     map.remove(task_id)
@@ -195,6 +205,9 @@ pub trait SandboxAnalyzer: Send + Sync {
 
     /// Check analysis status.
     async fn status(&self, task_id: &str) -> Result<SandboxVerdict>;
+
+    /// Get full analysis report.
+    async fn get_report(&self, task_id: &str) -> Result<SandboxReport>;
 
     /// Get backend name.
     fn backend_name(&self) -> &str;
@@ -457,6 +470,10 @@ impl SandboxAnalyzer for HttpSandboxClient {
         })
     }
 
+    async fn get_report(&self, task_id: &str) -> Result<SandboxReport> {
+        self.get_cuckoo_report(task_id).await
+    }
+
     fn backend_name(&self) -> &str {
         &self.backend
     }
@@ -604,13 +621,14 @@ pub fn global() -> Option<&'static dyn SandboxAnalyzer> {
 pub async fn submit_and_track(
     payload: &[u8],
     payload_hash: String,
+    scan_report: crate::pipeline::ScanReport,
     filename: &str,
 ) -> Result<String> {
     let sandbox = global()
         .ok_or_else(|| Error::Other(anyhow::anyhow!("sandbox not initialized")))?;
 
     let task_id = sandbox.submit(payload, filename).await?;
-    register_pending_task(task_id.clone(), payload_hash);
+    register_pending_task(task_id.clone(), payload_hash, scan_report);
 
     tracing::info!(task_id = %task_id, "sandbox analysis submitted and tracked");
     Ok(task_id)
@@ -661,22 +679,49 @@ pub async fn start_poller(cache: Arc<CacheManager>) {
             }
 
             // Analysis complete - fetch full report and write to cache
-            let payload_hash = match take_pending_task(&task_id) {
-                Some(h) => h,
+            let pending = match take_pending_task(&task_id) {
+                Some(p) => p,
                 None => continue,
             };
 
-            // We need to get the full report to convert to findings
-            // For now, just log the completion - full implementation would
-            // call a get_report method or store the report
+            // Fetch full sandbox report
+            let sandbox_report = match sandbox.get_report(&task_id).await {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(task_id = %task_id, error = %err, "failed to fetch sandbox report");
+                    continue;
+                }
+            };
+
             tracing::info!(
                 task_id = %task_id,
-                verdict = ?status,
+                verdict = ?sandbox_report.verdict,
                 "sandbox analysis completed"
             );
 
-            // TODO: Write sandbox findings to cache for future lookups
-            // This requires access to the original ScanReport to merge findings
+            // Merge sandbox findings into original scan report
+            let mut report = pending.scan_report;
+            let sandbox_findings = to_findings(&sandbox_report);
+            report.findings.extend(sandbox_findings);
+
+            // Re-fuse verdict with sandbox findings
+            // Use default config for fusion - sandbox findings will affect the verdict
+            let (verdict, score) = crate::pipeline::verdict::fuse(&report.findings, &crate::config::ScanConfig::default());
+            report.verdict = verdict;
+            report.score = score;
+
+            // Write updated report to cache
+            if cache.is_enabled() {
+                let entry = crate::cache::CachedEntry::new(pending.payload_hash.clone(), report.clone());
+                // Use payload_hash as key for now
+                cache.set(&pending.payload_hash, &entry).await;
+                tracing::debug!(
+                    task_id = %task_id,
+                    payload_hash = %pending.payload_hash,
+                    verdict = ?report.verdict,
+                    "sandbox result written to cache"
+                );
+            }
         }
     }
 }
