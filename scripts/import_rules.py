@@ -65,17 +65,24 @@ def import_from_local(source: Path, dest: Path) -> int:
 
 
 def copy_yar_files(source: Path, dest: Path) -> int:
-    """Recursively find .yar files and copy to destination."""
+    """Recursively find .yar files and copy to destination.
+
+    Files are flattened into the destination directory to avoid
+    deeply nested structures from third-party repositories.
+    """
     dest.mkdir(parents=True, exist_ok=True)
     count = 0
 
     for yar_file in sorted(source.rglob("*.yar")):
-        # Preserve relative path structure to avoid filename conflicts.
-        rel = yar_file.relative_to(source)
-        target = dest / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
+        # Flatten: copy all .yar files directly to destination.
+        # Handle name conflicts by prefixing with parent directory.
+        target = dest / yar_file.name
+        if target.exists():
+            # Conflict: prefix with parent directory name.
+            parent_name = yar_file.parent.name
+            target = dest / f"{parent_name}_{yar_file.name}"
         shutil.copy2(yar_file, target)
-        print(f"  Imported: {rel}")
+        print(f"  Imported: {target.name}")
         count += 1
 
     return count
