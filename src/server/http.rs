@@ -180,9 +180,15 @@ async fn scan(
         }
     }
 
-    // L3 LLM analysis is optional and slow; only the deep path does network I/O.
-    let report = if state.settings.llm.enabled {
-        pipeline::run_deep(&req, &state.settings.scan, &state.settings.llm).await
+    // L3 analysis (LLM + sandbox) is optional and slow; only the deep path does network I/O.
+    let report = if state.settings.llm.enabled || state.settings.sandbox.enabled {
+        pipeline::run_deep(
+            &req,
+            &state.settings.scan,
+            &state.settings.llm,
+            &state.settings.sandbox,
+        )
+        .await
     } else {
         pipeline::run(&req, &state.settings.scan)
     };

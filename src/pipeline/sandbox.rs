@@ -70,6 +70,8 @@ impl Default for SandboxConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxVerdict {
+    /// Analysis is still in progress.
+    Pending,
     /// No malicious behavior detected.
     Clean,
     /// Suspicious behavior detected.
@@ -323,13 +325,19 @@ impl HttpSandboxClient {
             SandboxVerdict::Clean
         };
 
+        // Parse behavioral data from Cuckoo report
+        let behaviors = parse_cuckoo_behaviors(&report);
+        let network = parse_cuckoo_network(&report);
+        let filesystem = parse_cuckoo_filesystem(&report);
+        let registry = parse_cuckoo_registry(&report);
+
         Ok(SandboxReport {
             verdict,
             score,
-            behaviors: vec![],
-            network: vec![],
-            filesystem: vec![],
-            registry: vec![],
+            behaviors,
+            network,
+            filesystem,
+            registry,
             duration_ms: 0,
             task_id: task_id.to_string(),
         })
@@ -411,9 +419,12 @@ impl SandboxAnalyzer for HttpSandboxClient {
             .map_err(|e| Error::Other(anyhow::anyhow!("sandbox status parse failed: {e}")))?;
 
         Ok(match status.task.status.as_str() {
-            "reported" | "completed" => SandboxVerdict::Clean, // Actual verdict from report
+            "reported" | "completed" => {
+                // Fetch the actual report to determine verdict
+                self.get_cuckoo_report(task_id).await?.verdict
+            }
             "failed_analysis" | "failed_processing" => SandboxVerdict::Error,
-            _ => SandboxVerdict::Clean, // Still running, assume clean for now
+            _ => SandboxVerdict::Pending, // Still running
         })
     }
 
@@ -451,6 +462,31 @@ struct CuckooInfo {
     score: f32,
 }
 
+/// Parse behaviors from Cuckoo report.
+fn parse_cuckoo_behaviors(report: &CuckooReport) -> Vec<BehaviorIndicator> {
+    // Cuckoo behavior structure varies by version
+    // For now, return empty - full parsing requires version-specific handling
+    vec![]
+}
+
+/// Parse network activity from Cuckoo report.
+fn parse_cuckoo_network(report: &CuckooReport) -> Vec<NetworkActivity> {
+    // Cuckoo network structure varies by version
+    vec![]
+}
+
+/// Parse filesystem activity from Cuckoo report.
+fn parse_cuckoo_filesystem(report: &CuckooReport) -> Vec<FileActivity> {
+    // Cuckoo filesystem structure varies by version
+    vec![]
+}
+
+/// Parse registry activity from Cuckoo report.
+fn parse_cuckoo_registry(report: &CuckooReport) -> Vec<RegistryActivity> {
+    // Cuckoo registry structure varies by version
+    vec![]
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline integration
 // ---------------------------------------------------------------------------
@@ -462,7 +498,7 @@ pub fn to_findings(report: &SandboxReport) -> Vec<Finding> {
     match report.verdict {
         SandboxVerdict::Malicious => {
             findings.push(Finding::new(
-                Engine::Ai,
+                Engine::Sandbox,
                 "sandbox.malicious",
                 Severity::Critical,
                 format!(
@@ -473,7 +509,7 @@ pub fn to_findings(report: &SandboxReport) -> Vec<Finding> {
         }
         SandboxVerdict::Suspicious => {
             findings.push(Finding::new(
-                Engine::Ai,
+                Engine::Sandbox,
                 "sandbox.suspicious",
                 Severity::Warn,
                 format!(
@@ -484,14 +520,14 @@ pub fn to_findings(report: &SandboxReport) -> Vec<Finding> {
         }
         SandboxVerdict::Error => {
             findings.push(Finding::new(
-                Engine::Ai,
+                Engine::Sandbox,
                 "sandbox.error",
                 Severity::Warn,
                 format!("Sandbox analysis failed (task={})", report.task_id),
             ));
         }
-        SandboxVerdict::Clean => {
-            // No finding for clean verdict
+        SandboxVerdict::Pending | SandboxVerdict::Clean => {
+            // No finding for clean or pending verdict
         }
     }
 
@@ -634,5 +670,129 @@ mod tests {
         };
         let result = HttpSandboxClient::new(&cfg);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn to_findings_skips_pending() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Pending,
+            score: 0.0,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 0,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn to_findings_converts_error() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Error,
+            score: 1.0,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 0,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert!(!findings.is_empty());
+        assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn to_findings_includes_behaviors() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Malicious,
+            score: 0.9,
+            behaviors: vec![BehaviorIndicator {
+                category: "execution".to_string(),
+                name: "shell_exec".to_string(),
+                severity: "high".to_string(),
+                description: "Executed shell command".to_string(),
+            }],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert_eq!(findings.len(), 2); // 1 verdict + 1 behavior
+    }
+
+    #[test]
+    fn to_findings_behavior_severity_mapping() {
+        // critical → Critical
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Malicious,
+            score: 0.9,
+            behaviors: vec![BehaviorIndicator {
+                category: "persistence".to_string(),
+                name: "autorun".to_string(),
+                severity: "critical".to_string(),
+                description: "Installed autorun".to_string(),
+            }],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("persistence")).unwrap();
+        assert_eq!(behavior_finding.severity, Severity::Critical);
+
+        // medium → Warn
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Suspicious,
+            score: 0.6,
+            behaviors: vec![BehaviorIndicator {
+                category: "evasion".to_string(),
+                name: "sleep".to_string(),
+                severity: "medium".to_string(),
+                description: "Used sleep for evasion".to_string(),
+            }],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("evasion")).unwrap();
+        assert_eq!(behavior_finding.severity, Severity::Warn);
+
+        // low → Info
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Clean,
+            score: 0.1,
+            behaviors: vec![BehaviorIndicator {
+                category: "collection".to_string(),
+                name: "read_file".to_string(),
+                severity: "low".to_string(),
+                description: "Read system file".to_string(),
+            }],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("collection")).unwrap();
+        assert_eq!(behavior_finding.severity, Severity::Info);
+    }
+
+    #[test]
+    fn sandbox_verdict_pending_serializes() {
+        let v = SandboxVerdict::Pending;
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("pending"));
     }
 }

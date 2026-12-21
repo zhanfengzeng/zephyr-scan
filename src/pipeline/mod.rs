@@ -79,6 +79,7 @@ pub enum Engine {
     Parser,
     Rule,
     Ai,
+    Sandbox,
 }
 
 /// A single concrete observation about the payload.
@@ -401,11 +402,36 @@ pub async fn run_deep(
     req: &ScanRequest,
     cfg: &crate::config::ScanConfig,
     llm_cfg: &crate::config::LlmConfig,
+    sandbox_cfg: &crate::pipeline::sandbox::SandboxConfig,
 ) -> ScanReport {
     let started = Instant::now();
     let mut report = run(req, cfg);
 
+    // Sandbox analysis (L3, async). Submit without blocking hot path.
+    if sandbox_cfg.enabled {
+        if let Some(sandbox) = sandbox::global() {
+            // Submit file to sandbox (fire-and-forget, non-blocking)
+            match sandbox.submit(&req.body, &req.id).await {
+                Ok(task_id) => {
+                    tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
+                }
+                Err(err) => {
+                    report.findings.push(Finding::new(
+                        Engine::Sandbox,
+                        "sandbox.submit_error",
+                        Severity::Warn,
+                        format!("sandbox submission failed: {err}"),
+                    ));
+                }
+            }
+        }
+    }
+
     if !llm_cfg.enabled {
+        let (verdict, score) = verdict::fuse(&report.findings, cfg);
+        report.verdict = verdict;
+        report.score = score;
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
         return report;
     }
 

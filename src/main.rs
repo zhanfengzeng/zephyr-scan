@@ -157,6 +157,27 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Initialize sandbox analyzer (optional).
+    if settings.sandbox.enabled {
+        match zephyr_scan::pipeline::sandbox::HttpSandboxClient::new(&settings.sandbox) {
+            Ok(sandbox) => {
+                tracing::info!(
+                    backend = %settings.sandbox.backend,
+                    endpoint = %settings.sandbox.endpoint,
+                    "sandbox analyzer initialized"
+                );
+                zephyr_scan::pipeline::sandbox::init_global(Box::new(sandbox))?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    backend = %settings.sandbox.backend,
+                    "sandbox analyzer unavailable"
+                );
+            }
+        }
+    }
+
     let state = AppState::new(settings.clone(), cache);
 
     // ICAP runs as a background task; if it dies the process keeps serving

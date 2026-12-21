@@ -81,6 +81,7 @@ pub fn engine_str(finding: &Finding) -> &'static str {
         crate::pipeline::Engine::Parser => "parser",
         crate::pipeline::Engine::Rule => "rule",
         crate::pipeline::Engine::Ai => "ai",
+        crate::pipeline::Engine::Sandbox => "sandbox",
     }
 }
 
