@@ -114,6 +114,8 @@ conf/
 
 ## 提交规范
 
+使用 [Conventional Commits](https://www.conventionalcommits.org/) 规范，详见 `.skills/zephyr-git/SKILL.md`。
+
 - 不添加 AI 指纹（Co-Authored-By 等）
-- 提交信息使用英文，简洁描述变更
+- 提交信息使用英文，格式：`<type>(<scope>): <subject>`
 - 提交前确保 `cargo fmt`、`cargo clippy`、`cargo test` 通过

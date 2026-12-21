@@ -39,6 +39,7 @@
 | `zephyr-architecture` | 添加管线阶段、修改判定逻辑、不确定模块归属 |
 | `zephyr-rule-authoring` | 编写检测规则、调优严重度、调试漏检 |
 | `zephyr-security-review` | 审查 diff 中的 fail-closed 回归或日志泄露 |
+| `zephyr-git` | 提交规范、分支管理、PR 流程 |
 
 ### 通用（来自 [anthropics/skills](https://github.com/anthropics/skills)）
 

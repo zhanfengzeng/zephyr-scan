@@ -38,10 +38,23 @@ cargo fmt --all -- --check     # 验证格式化（CI 会执行）
 三项都必须通过 —— CI 使用 `RUSTFLAGS: -D warnings` 运行它们：
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features
-cargo test
+cargo fmt --all -- --check     # 格式化检查（等同 Prettier）
+cargo clippy --all-targets --all-features   # 静态检查（等同 ESLint）
+cargo test                     # 测试
 ```
+
+### Rust 工具链与 Node.js 对照
+
+| Rust | Node.js | 说明 |
+|---|---|---|
+| `cargo clippy` | ESLint | 静态分析、代码规范检查 |
+| `cargo fmt` | Prettier | 代码格式化 |
+| `cargo check` | TypeScript `tsc --noEmit` | 类型检查（不生成产物） |
+| `cargo test` | Jest / Mocha | 单元测试 |
+| `cargo build` | webpack / vite | 构建 |
+| `cargo doc` | TypeDoc | 文档生成 |
+
+**`cargo clippy` 是 Rust 的 ESLint** —— 检查代码质量、潜在 bug、不规范写法。`--all-targets` 包含测试代码，`--all-features` 包含所有 feature 组合。`RUSTFLAGS: -D warnings` 将警告视为错误。
 
 ## 本地运行
 
