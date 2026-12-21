@@ -129,18 +129,9 @@ mod tests {
 
     #[test]
     fn format_from_content_type_works() {
-        assert_eq!(
-            format_from_content_type(Some("application/xml")),
-            "xml"
-        );
-        assert_eq!(
-            format_from_content_type(Some("application/hl7-v2")),
-            "hl7"
-        );
-        assert_eq!(
-            format_from_content_type(Some("application/json")),
-            "json"
-        );
+        assert_eq!(format_from_content_type(Some("application/xml")), "xml");
+        assert_eq!(format_from_content_type(Some("application/hl7-v2")), "hl7");
+        assert_eq!(format_from_content_type(Some("application/json")), "json");
         assert_eq!(
             format_from_content_type(Some("application/octet-stream")),
             "unknown"
@@ -151,8 +142,14 @@ mod tests {
     #[test]
     fn verdict_str_works() {
         assert_eq!(verdict_str(crate::pipeline::Verdict::Clean), "clean");
-        assert_eq!(verdict_str(crate::pipeline::Verdict::Suspicious), "suspicious");
-        assert_eq!(verdict_str(crate::pipeline::Verdict::Malicious), "malicious");
+        assert_eq!(
+            verdict_str(crate::pipeline::Verdict::Suspicious),
+            "suspicious"
+        );
+        assert_eq!(
+            verdict_str(crate::pipeline::Verdict::Malicious),
+            "malicious"
+        );
         assert_eq!(verdict_str(crate::pipeline::Verdict::Error), "error");
     }
 }

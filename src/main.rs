@@ -194,10 +194,7 @@ async fn run_report(args: &[String]) -> Result<()> {
             }
             "--recent" | "-r" => {
                 i += 1;
-                recent_limit = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(20);
+                recent_limit = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(20);
             }
             "--help" | "-h" => {
                 print_report_help();
@@ -223,7 +220,9 @@ async fn run_report(args: &[String]) -> Result<()> {
     let persistence = match &settings.cache.persistence {
         Some(p) => p,
         None => {
-            eprintln!("error: reporting requires persistence storage. Configure cache.persistence.");
+            eprintln!(
+                "error: reporting requires persistence storage. Configure cache.persistence."
+            );
             return Ok(());
         }
     };
@@ -278,8 +277,14 @@ fn print_summary(summary: &zephyr_scan::report::ReportSummary) {
     println!("║ Period: {} ~ {}", summary.from, summary.to);
     println!("╠══════════════════════════════════════════════════════════════╣");
     println!("║ Total scans:       {:>10}", summary.total_scans);
-    println!("║ Total bytes:       {:>10}", format_bytes(summary.total_bytes));
-    println!("║ Avg payload size:  {:>10}", format_bytes(summary.avg_body_size as u64));
+    println!(
+        "║ Total bytes:       {:>10}",
+        format_bytes(summary.total_bytes)
+    );
+    println!(
+        "║ Avg payload size:  {:>10}",
+        format_bytes(summary.avg_body_size as u64)
+    );
     println!("╠══════════════════════════════════════════════════════════════╣");
     println!("║ Verdicts:");
     println!("║   clean:           {:>10}", summary.verdicts.clean);
@@ -289,7 +294,10 @@ fn print_summary(summary: &zephyr_scan::report::ReportSummary) {
     println!("╠══════════════════════════════════════════════════════════════╣");
     println!("║ Cache:");
     println!("║   hits:            {:>10}", summary.cache_hits);
-    println!("║   hit rate:        {:>9.1}%", summary.cache_hit_rate * 100.0);
+    println!(
+        "║   hit rate:        {:>9.1}%",
+        summary.cache_hit_rate * 100.0
+    );
     println!("╠══════════════════════════════════════════════════════════════╣");
     println!("║ Precheck rejects:  {:>10}", summary.precheck_rejections);
     println!("╠══════════════════════════════════════════════════════════════╣");
@@ -332,13 +340,19 @@ fn print_recent_scans(records: &[zephyr_scan::report::ScanRecord]) {
         return;
     }
 
-    println!("{:<38} {:<10} {:<10} {:<8} {:>6} {:>8} {:>6}",
-        "ID", "Time", "Format", "Verdict", "Hits", "ms", "Size");
+    println!(
+        "{:<38} {:<10} {:<10} {:<8} {:>6} {:>8} {:>6}",
+        "ID", "Time", "Format", "Verdict", "Hits", "ms", "Size"
+    );
     println!("{}", "-".repeat(90));
 
     for r in records {
         let id_short = if r.id.len() > 36 { &r.id[..36] } else { &r.id };
-        let time_short = if r.timestamp.len() > 19 { &r.timestamp[..19] } else { &r.timestamp };
+        let time_short = if r.timestamp.len() > 19 {
+            &r.timestamp[..19]
+        } else {
+            &r.timestamp
+        };
         println!(
             "{:<38} {:<10} {:<10} {:<8} {:>6} {:>8} {:>6}",
             id_short,

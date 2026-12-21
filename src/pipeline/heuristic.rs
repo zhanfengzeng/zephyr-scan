@@ -290,7 +290,9 @@ mod tests {
         let mut parsed = make_parsed(vec![("test", "value")]);
         parsed.max_depth = 10;
         let findings = analyze(&parsed, &cfg);
-        assert!(findings.iter().any(|f| f.rule_id == "heuristic.depth_exceeded"));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.depth_exceeded"));
     }
 
     #[test]
@@ -312,7 +314,9 @@ mod tests {
         let cfg = ScanConfig::default();
         let parsed = make_parsed(vec![("test", "value")]);
         let findings = analyze(&parsed, &cfg);
-        assert!(!findings.iter().any(|f| f.rule_id == "heuristic.depth_exceeded"));
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.depth_exceeded"));
     }
 
     // ─── Content heuristics ─────────────────────────────────────────────
@@ -324,7 +328,9 @@ mod tests {
         let random: String = (0..256).map(|i| char::from((i % 256) as u8)).collect();
         let parsed = make_parsed(vec![("data", &random)]);
         let findings = analyze(&parsed, &cfg);
-        assert!(findings.iter().any(|f| f.rule_id == "heuristic.high_entropy"));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.high_entropy"));
     }
 
     #[test]
@@ -333,7 +339,9 @@ mod tests {
         let text = "This is a normal structured document with regular English text.";
         let parsed = make_parsed(vec![("note", text)]);
         let findings = analyze(&parsed, &cfg);
-        assert!(!findings.iter().any(|f| f.rule_id == "heuristic.high_entropy"));
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.high_entropy"));
     }
 
     #[test]

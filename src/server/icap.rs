@@ -130,7 +130,9 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
         }
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
-            return Err(crate::Error::Rejected("ICAP header block exceeds limit".into()));
+            return Err(crate::Error::Rejected(
+                "ICAP header block exceeds limit".into(),
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -387,10 +389,7 @@ async fn read_chunked(
 }
 
 /// Drain remaining data (up to max_bytes).
-async fn drain_remaining(
-    reader: &mut BufReader<TcpStream>,
-    max_bytes: usize,
-) -> crate::Result<()> {
+async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> crate::Result<()> {
     let mut drained = 0;
     while drained < max_bytes {
         let chunk = read_one_chunk(reader, max_bytes - drained).await?;
@@ -536,7 +535,10 @@ mod tests {
 
     #[test]
     fn parses_body_offset() {
-        assert_eq!(parse_body_offset(Some("req-hdr=0, res-hdr=137, res-body=274")), 274);
+        assert_eq!(
+            parse_body_offset(Some("req-hdr=0, res-hdr=137, res-body=274")),
+            274
+        );
     }
 
     #[test]

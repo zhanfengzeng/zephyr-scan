@@ -1,0 +1,412 @@
+//! Stage 2a — Binary format detection and routing.
+//!
+//! Detects whether a payload is a binary format (PE, ELF, archives, etc.)
+//! and routes it to the appropriate analysis path. This runs before the
+//! structured document parser.
+//!
+//! # Detection
+//!
+//! Uses `infer` for magic-byte detection, supplemented by custom checks
+//! for archive formats. Detection is based on content, not declared
+//! Content-Type, so callers cannot bypass it with mislabeled headers.
+//!
+//! # Routing
+//!
+//! | Detected type | Path |
+//! |---|---|
+//! | XML / HL7 / JSON / text | Structured path (existing pipeline) |
+//! | PE / ELF / Mach-O | Binary heuristic analysis |
+//! | ZIP / TAR / GZIP | Unpack, then recurse |
+//! | 7z / RAR | Reject (fail-closed) |
+//! | Unknown binary | Rule matching only |
+
+use crate::config::ScanConfig;
+use crate::pipeline::{Engine, Finding, Severity};
+
+/// Detected binary format category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryType {
+    /// Windows PE executable.
+    Pe,
+    /// Linux ELF executable.
+    Elf,
+    /// macOS Mach-O binary.
+    MachO,
+    /// ZIP archive.
+    Zip,
+    /// TAR archive.
+    Tar,
+    /// GZIP compressed stream.
+    Gzip,
+    /// 7z archive (rejected by default).
+    SevenZ,
+    /// RAR archive (rejected by default).
+    Rar,
+    /// Other binary format not specifically categorized.
+    Other,
+}
+
+impl BinaryType {
+    /// Returns `true` if this type should be unpacked and recursed.
+    pub fn is_archive(&self) -> bool {
+        matches!(self, Self::Zip | Self::Tar | Self::Gzip)
+    }
+
+    /// Returns `true` if this type is an executable format.
+    pub fn is_executable(&self) -> bool {
+        matches!(self, Self::Pe | Self::Elf | Self::MachO)
+    }
+
+    /// String representation for config matching.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pe => "pe",
+            Self::Elf => "elf",
+            Self::MachO => "macho",
+            Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::Gzip => "gzip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Result of binary format detection.
+#[derive(Debug)]
+pub enum DetectionResult {
+    /// Payload is a structured document (XML/HL7/JSON/text).
+    Structured,
+    /// Payload is a binary file.
+    Binary(BinaryType),
+    /// Payload format could not be determined.
+    Unknown,
+}
+
+/// Detect the format of a payload.
+///
+/// This is the primary entry point for format routing. It checks both
+/// content-type headers and magic bytes to determine whether the payload
+/// should follow the structured or binary analysis path.
+pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
+    if body.is_empty() {
+        return DetectionResult::Unknown;
+    }
+
+    // 1. Check magic bytes via `infer`.
+    if let Some(inferred) = infer::get(body) {
+        let mime = inferred.mime_type();
+        match mime {
+            // Structured document types
+            m if m.starts_with("text/") => return DetectionResult::Structured,
+            m if m.contains("xml") => return DetectionResult::Structured,
+            m if m.contains("json") => return DetectionResult::Structured,
+
+            // Binary types
+            m if m.contains("zip") || m.contains("java-archive") => {
+                return DetectionResult::Binary(BinaryType::Zip);
+            }
+            m if m.contains("gzip") => {
+                return DetectionResult::Binary(BinaryType::Gzip);
+            }
+            m if m.contains("x-tar") => {
+                return DetectionResult::Binary(BinaryType::Tar);
+            }
+            m if m.contains("x-7z") => {
+                return DetectionResult::Binary(BinaryType::SevenZ);
+            }
+            m if m.contains("x-rar") || m.contains("vnd.rar") => {
+                return DetectionResult::Binary(BinaryType::Rar);
+            }
+            m if m.contains("x-dosexec") || m.contains("x-msdownload") => {
+                return DetectionResult::Binary(BinaryType::Pe);
+            }
+            m if m.contains("x-elf") || m.contains("x-executable") => {
+                return DetectionResult::Binary(BinaryType::Elf);
+            }
+            m if m.contains("x-mach-binary") => {
+                return DetectionResult::Binary(BinaryType::MachO);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Check magic bytes directly for formats `infer` may miss.
+    if body.len() >= 4 {
+        let magic = &body[..4];
+        match magic {
+            // ZIP: PK\x03\x04
+            [0x50, 0x4B, 0x03, 0x04] => return DetectionResult::Binary(BinaryType::Zip),
+            // GZIP: \x1f\x8b
+            [0x1F, 0x8B, _, _] => return DetectionResult::Binary(BinaryType::Gzip),
+            // 7z: 7z\xbc\xaf
+            [0x37, 0x7A, 0xBC, 0xAF] => return DetectionResult::Binary(BinaryType::SevenZ),
+            // RAR: Rar!
+            [0x52, 0x61, 0x72, 0x21] => return DetectionResult::Binary(BinaryType::Rar),
+            // ELF: \x7fELF
+            [0x7F, 0x45, 0x4C, 0x46] => return DetectionResult::Binary(BinaryType::Elf),
+            // Mach-O (32-bit): \xfe\xed\xfa\xce
+            [0xFE, 0xED, 0xFA, 0xCE] | [0xCE, 0xFA, 0xED, 0xFE] => {
+                return DetectionResult::Binary(BinaryType::MachO)
+            }
+            // Mach-O (64-bit): \xfe\xed\xfa\xcf
+            [0xFE, 0xED, 0xFA, 0xCF] | [0xCF, 0xFA, 0xED, 0xFE] => {
+                return DetectionResult::Binary(BinaryType::MachO)
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Check PE signature (MZ header).
+    if body.len() >= 2 && body[0] == 0x4D && body[1] == 0x5A {
+        return DetectionResult::Binary(BinaryType::Pe);
+    }
+
+    // 4. Check TAR (ustar magic at offset 257).
+    if body.len() >= 263 && &body[257..262] == b"ustar" {
+        return DetectionResult::Binary(BinaryType::Tar);
+    }
+
+    // 5. Fall back to content-type header.
+    if let Some(ct) = content_type {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.contains("xml") || ct_lower.contains("json") || ct_lower.contains("hl7") {
+            return DetectionResult::Structured;
+        }
+        if ct_lower.contains("zip") {
+            return DetectionResult::Binary(BinaryType::Zip);
+        }
+        if ct_lower.contains("gzip") || ct_lower.contains("x-gzip") {
+            return DetectionResult::Binary(BinaryType::Gzip);
+        }
+        if ct_lower.contains("x-tar") {
+            return DetectionResult::Binary(BinaryType::Tar);
+        }
+        if ct_lower.contains("octet-stream") {
+            return DetectionResult::Binary(BinaryType::Other);
+        }
+    }
+
+    // 6. Check if it looks like a structured document.
+    if looks_like_structured(body) {
+        return DetectionResult::Structured;
+    }
+
+    DetectionResult::Unknown
+}
+
+/// Check if the payload looks like a structured document by content.
+fn looks_like_structured(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(512)];
+
+    // XML: starts with `<?xml` or `<`
+    if head.starts_with(b"<?xml") || head.starts_with(b"<") {
+        return true;
+    }
+
+    // JSON: starts with `{` or `[`
+    if head.starts_with(b"{") || head.starts_with(b"[") {
+        return true;
+    }
+
+    // HL7: starts with `MSH`
+    if head.starts_with(b"MSH") {
+        return true;
+    }
+
+    // Text: mostly printable ASCII
+    let printable_ratio = head
+        .iter()
+        .filter(|&&b| b >= 0x20 && b <= 0x7E || b == b'\n' || b == b'\r' || b == b'\t')
+        .count() as f64
+        / head.len().max(1) as f64;
+    printable_ratio > 0.9
+}
+
+/// Check if a binary type is allowed by the configuration.
+pub fn is_allowed(binary_type: &BinaryType, cfg: &ScanConfig) -> bool {
+    if !cfg.binary_enabled {
+        return false;
+    }
+
+    if cfg.binary_allowed_types.is_empty() {
+        return true; // Empty allowlist = all types allowed
+    }
+
+    cfg.binary_allowed_types
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(binary_type.as_str()))
+}
+
+/// Check if a binary type should be rejected outright.
+///
+/// Certain archive formats (7z, RAR) are rejected by default because they
+/// cannot be safely unpacked in memory with pure Rust.
+pub fn should_reject(binary_type: &BinaryType, cfg: &ScanConfig) -> Option<Finding> {
+    if !cfg.binary_enabled {
+        return None;
+    }
+
+    match binary_type {
+        BinaryType::SevenZ => Some(Finding::new(
+            Engine::Precheck,
+            "binary.unsupported_archive",
+            Severity::Critical,
+            "7z archive format is not supported for unpacking (fail-closed)",
+        )),
+        BinaryType::Rar => Some(Finding::new(
+            Engine::Precheck,
+            "binary.unsupported_archive",
+            Severity::Critical,
+            "RAR archive format is not supported for unpacking (fail-closed)",
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_zip() {
+        let zip = b"PK\x03\x04test";
+        assert!(matches!(
+            detect(zip, None),
+            DetectionResult::Binary(BinaryType::Zip)
+        ));
+    }
+
+    #[test]
+    fn detects_gzip() {
+        let gz = [0x1F, 0x8B, 0x08, 0x00];
+        assert!(matches!(
+            detect(&gz, None),
+            DetectionResult::Binary(BinaryType::Gzip)
+        ));
+    }
+
+    #[test]
+    fn detects_elf() {
+        let elf = [0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01];
+        assert!(matches!(
+            detect(&elf, None),
+            DetectionResult::Binary(BinaryType::Elf)
+        ));
+    }
+
+    #[test]
+    fn detects_pe() {
+        let pe = [0x4D, 0x5A, 0x90, 0x00];
+        assert!(matches!(
+            detect(&pe, None),
+            DetectionResult::Binary(BinaryType::Pe)
+        ));
+    }
+
+    #[test]
+    fn detects_7z() {
+        let sevenz = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+        assert!(matches!(
+            detect(&sevenz, None),
+            DetectionResult::Binary(BinaryType::SevenZ)
+        ));
+    }
+
+    #[test]
+    fn detects_rar() {
+        let rar = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
+        assert!(matches!(
+            detect(&rar, None),
+            DetectionResult::Binary(BinaryType::Rar)
+        ));
+    }
+
+    #[test]
+    fn detects_xml_as_structured() {
+        let xml = b"<?xml version=\"1.0\"?><root/>";
+        assert!(matches!(detect(xml, None), DetectionResult::Structured));
+    }
+
+    #[test]
+    fn detects_json_as_structured() {
+        let json = b"{\"key\": \"value\"}";
+        assert!(matches!(detect(json, None), DetectionResult::Structured));
+    }
+
+    #[test]
+    fn detects_hl7_as_structured() {
+        let hl7 = b"MSH|^~\\&|SENDING|FACILITY";
+        assert!(matches!(detect(hl7, None), DetectionResult::Structured));
+    }
+
+    #[test]
+    fn empty_payload_is_unknown() {
+        assert!(matches!(detect(b"", None), DetectionResult::Unknown));
+    }
+
+    #[test]
+    fn binary_disabled_by_default() {
+        let cfg = ScanConfig::default();
+        assert!(!is_allowed(&BinaryType::Zip, &cfg));
+    }
+
+    #[test]
+    fn binary_enabled_allows_all_by_default() {
+        let cfg = ScanConfig {
+            binary_enabled: true,
+            ..Default::default()
+        };
+        assert!(is_allowed(&BinaryType::Zip, &cfg));
+        assert!(is_allowed(&BinaryType::Pe, &cfg));
+    }
+
+    #[test]
+    fn binary_allowlist_restricts() {
+        let cfg = ScanConfig {
+            binary_enabled: true,
+            binary_allowed_types: vec!["zip".into()],
+            ..Default::default()
+        };
+        assert!(is_allowed(&BinaryType::Zip, &cfg));
+        assert!(!is_allowed(&BinaryType::Pe, &cfg));
+    }
+
+    #[test]
+    fn sevenz_is_rejected() {
+        let cfg = ScanConfig {
+            binary_enabled: true,
+            ..Default::default()
+        };
+        let finding = should_reject(&BinaryType::SevenZ, &cfg);
+        assert!(finding.is_some());
+        assert_eq!(finding.unwrap().severity, Severity::Critical);
+    }
+
+    #[test]
+    fn zip_is_not_rejected() {
+        let cfg = ScanConfig {
+            binary_enabled: true,
+            ..Default::default()
+        };
+        assert!(should_reject(&BinaryType::Zip, &cfg).is_none());
+    }
+
+    #[test]
+    fn is_archive_works() {
+        assert!(BinaryType::Zip.is_archive());
+        assert!(BinaryType::Tar.is_archive());
+        assert!(BinaryType::Gzip.is_archive());
+        assert!(!BinaryType::Pe.is_archive());
+        assert!(!BinaryType::SevenZ.is_archive());
+    }
+
+    #[test]
+    fn is_executable_works() {
+        assert!(BinaryType::Pe.is_executable());
+        assert!(BinaryType::Elf.is_executable());
+        assert!(BinaryType::MachO.is_executable());
+        assert!(!BinaryType::Zip.is_executable());
+    }
+}

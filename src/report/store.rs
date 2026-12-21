@@ -8,8 +8,8 @@
 use sqlx::{AnyPool, Row};
 
 use crate::report::{
-    EngineCounts, FormatCounts, LatencyStats, ReportSummary, RuleCount, ScanRecord,
-    TrendPoint, VerdictCounts,
+    EngineCounts, FormatCounts, LatencyStats, ReportSummary, RuleCount, ScanRecord, TrendPoint,
+    VerdictCounts,
 };
 use crate::Result;
 
@@ -304,13 +304,13 @@ impl ReportStore {
 
     /// Query recent scan records.
     pub async fn recent_scans(&self, limit: usize) -> Result<Vec<ScanRecord>> {
-        let rows = sqlx::query(
-            "SELECT * FROM scan_records ORDER BY timestamp DESC LIMIT ?",
-        )
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query recent records: {e}")))?;
+        let rows = sqlx::query("SELECT * FROM scan_records ORDER BY timestamp DESC LIMIT ?")
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                crate::Error::Other(anyhow::anyhow!("failed to query recent records: {e}"))
+            })?;
 
         let mut records = Vec::new();
         for row in rows {
@@ -346,7 +346,9 @@ impl ReportStore {
             .bind(&cutoff_str)
             .execute(&self.pool)
             .await
-            .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to clean up expired records: {e}")))?;
+            .map_err(|e| {
+                crate::Error::Other(anyhow::anyhow!("failed to clean up expired records: {e}"))
+            })?;
 
         Ok(result.rows_affected())
     }

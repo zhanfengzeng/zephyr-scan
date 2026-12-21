@@ -135,6 +135,36 @@ pub struct ScanConfig {
     /// `false`: always wait for the complete file to avoid missing
     /// threats in the tail.
     pub stream_early_verdict: bool,
+    /// Enable binary file detection and analysis (PE/ELF/archives).
+    pub binary_enabled: bool,
+    /// Binary: allowed binary types. Empty means all types allowed.
+    /// Valid values: `pe`, `elf`, `macho`, `zip`, `tar`, `gzip`, `7z`, `rar`.
+    pub binary_allowed_types: Vec<String>,
+    /// Binary: enable archive unpacking (ZIP/TAR/GZIP).
+    pub binary_unpack_enabled: bool,
+    /// Binary unpack: maximum recursion depth for nested archives.
+    pub binary_unpack_max_depth: usize,
+    /// Binary unpack: maximum total decompressed bytes across all entries.
+    pub binary_unpack_max_total_bytes: usize,
+    /// Binary unpack: maximum single entry size in bytes.
+    pub binary_unpack_max_entry_bytes: usize,
+    /// Binary unpack: maximum number of entries to process.
+    pub binary_unpack_max_entries: usize,
+    /// Binary unpack: maximum compression ratio (decompressed/compressed).
+    /// Exceeding this indicates a decompression bomb.
+    pub binary_unpack_max_compression_ratio: f64,
+    /// Binary: enable PE/ELF structural heuristics.
+    pub binary_heuristic_enabled: bool,
+    /// Binary heuristic: section entropy threshold for packing detection.
+    pub binary_heuristic_section_entropy_threshold: f64,
+    /// Binary heuristic: detect packed executables (high entropy, UPX, etc.).
+    pub binary_heuristic_detect_packing: bool,
+    /// Binary heuristic: detect suspicious import combinations.
+    pub binary_heuristic_detect_suspicious_imports: bool,
+    /// Binary heuristic: detect writable+executable sections.
+    pub binary_heuristic_detect_rwx_sections: bool,
+    /// Binary heuristic: detect overlay/appended data.
+    pub binary_heuristic_detect_overlay: bool,
 }
 
 impl Default for ScanConfig {
@@ -161,6 +191,20 @@ impl Default for ScanConfig {
             heuristic_max_field_len: 4096,
             stream_window_kb: 64,
             stream_early_verdict: true,
+            binary_enabled: false,
+            binary_allowed_types: vec![],
+            binary_unpack_enabled: true,
+            binary_unpack_max_depth: 3,
+            binary_unpack_max_total_bytes: 64 * 1024 * 1024,
+            binary_unpack_max_entry_bytes: 16 * 1024 * 1024,
+            binary_unpack_max_entries: 1000,
+            binary_unpack_max_compression_ratio: 100.0,
+            binary_heuristic_enabled: true,
+            binary_heuristic_section_entropy_threshold: 7.0,
+            binary_heuristic_detect_packing: true,
+            binary_heuristic_detect_suspicious_imports: true,
+            binary_heuristic_detect_rwx_sections: true,
+            binary_heuristic_detect_overlay: true,
         }
     }
 }
@@ -550,10 +594,7 @@ fn resolve_include_path(main_path: &Path, include: &str) -> PathBuf {
     if inc.is_absolute() {
         inc.to_path_buf()
     } else {
-        main_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(inc)
+        main_path.parent().unwrap_or(Path::new(".")).join(inc)
     }
 }
 
@@ -597,11 +638,7 @@ mod tests {
 
         // Included file
         let inc_path = dir.join("inc.toml");
-        std::fs::write(
-            &inc_path,
-            "[server]\nmax_concurrency = 128\n",
-        )
-        .unwrap();
+        std::fs::write(&inc_path, "[server]\nmax_concurrency = 128\n").unwrap();
 
         // Main file
         let main_path = dir.join("main.toml");

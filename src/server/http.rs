@@ -42,9 +42,7 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/report/trend", get(report_trend));
     }
 
-    router
-        .layer(DefaultBodyLimit::max(limit))
-        .with_state(state)
+    router.layer(DefaultBodyLimit::max(limit)).with_state(state)
 }
 
 async fn health() -> impl IntoResponse {
@@ -178,11 +176,7 @@ async fn read_body_streaming(
 
         // Early verdict: attempt once enough data has arrived.
         if cfg.stream_early_verdict && buf.len() >= window_size && !buf.is_empty() {
-            let req = ScanRequest::new(
-                Source::Http,
-                None,
-                Bytes::copy_from_slice(&buf),
-            );
+            let req = ScanRequest::new(Source::Http, None, Bytes::copy_from_slice(&buf));
             let report = pipeline::run(&req, cfg);
             if report.is_blocking() {
                 return (buf, Some(report));
@@ -332,10 +326,7 @@ async fn report_recent(
 }
 
 /// Trend data (hourly).
-async fn report_trend(
-    State(state): State<AppState>,
-    Query(query): Query<ReportQuery>,
-) -> Response {
+async fn report_trend(State(state): State<AppState>, Query(query): Query<ReportQuery>) -> Response {
     let (from, to) = default_time_range(&query.from, &query.to);
 
     let store = match open_report_store(&state).await {

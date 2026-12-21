@@ -53,7 +53,9 @@ pub fn init(cfg: &LoggingConfig) {
                 .json()
                 .flatten_event(true)
                 .with_current_span(false)
-                .with_writer(move || MultiWriter { file: writer.clone() })
+                .with_writer(move || MultiWriter {
+                    file: writer.clone(),
+                })
                 .try_init()
         }
         (LogFormat::Json, false, true) => {
@@ -82,7 +84,9 @@ pub fn init(cfg: &LoggingConfig) {
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_target(true)
-                .with_writer(move || MultiWriter { file: writer.clone() })
+                .with_writer(move || MultiWriter {
+                    file: writer.clone(),
+                })
                 .try_init()
         }
         (LogFormat::Pretty, false, true) => {
@@ -254,10 +258,7 @@ fn rotated_filename(path: &Path, policy: &RotationPolicy) -> PathBuf {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("zephyr-scan");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("log");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("log");
 
     path.with_file_name(format!("{stem}.{suffix}.{ext}"))
 }
@@ -305,8 +306,7 @@ fn cleanup_old_logs(base_path: &Path, max_files: u32, max_age_days: u32) {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if name.starts_with(&prefix)
-                    && (name.ends_with(&format!(".{ext}"))
-                        || name.ends_with(&format!(".{ext}.gz")))
+                    && (name.ends_with(&format!(".{ext}")) || name.ends_with(&format!(".{ext}.gz")))
                 {
                     log_files.push(path);
                 }

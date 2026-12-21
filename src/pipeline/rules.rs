@@ -172,11 +172,13 @@ fn engine_slot() -> &'static RwLock<Option<RuleEngine>> {
 /// to replace at runtime.
 pub fn init_global(engine: RuleEngine) -> Result<()> {
     let slot = engine_slot();
-    let mut guard = slot.write().map_err(|_| {
-        Error::Other(anyhow::anyhow!("rule engine lock poisoned"))
-    })?;
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
     if guard.is_some() {
-        return Err(Error::Other(anyhow::anyhow!("rule engine already initialized")));
+        return Err(Error::Other(anyhow::anyhow!(
+            "rule engine already initialized"
+        )));
     }
     *guard = Some(engine);
     Ok(())
@@ -190,9 +192,9 @@ pub fn reload_global(dir: &Path) -> Result<usize> {
     let new_engine = RuleEngine::from_dir(dir)?;
     let count = new_engine.rule_count();
     let slot = engine_slot();
-    let mut guard = slot.write().map_err(|_| {
-        Error::Other(anyhow::anyhow!("rule engine lock poisoned"))
-    })?;
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
     *guard = Some(new_engine);
     Ok(count)
 }
@@ -358,9 +360,8 @@ mod tests {
 
     #[test]
     fn detects_eicar() {
-        let hits = match_all(
-            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
-        );
+        let hits =
+            match_all(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
         assert!(hits.iter().any(|f| f.rule_id == "eicar.test_file"));
     }
 

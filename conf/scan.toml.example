@@ -259,3 +259,140 @@ block_threshold = 0.8
 #   Note:    Score >= this value is judged suspicious (blocked)
 #   WARNING: Must not exceed block_threshold, or config loading fails
 suspect_threshold = 0.3
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Binary Analysis — PE/ELF/Archive Detection                              │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Binary detection master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable binary file detection and analysis (PE/ELF/archives)
+#     false  — Only scan structured documents (XML/HL7/JSON)
+#   Default: false
+#   Note:    When enabled, the engine detects binary formats by magic bytes
+#            and routes them to the binary analysis path
+binary_enabled = false
+
+# Binary type allowlist
+#   Type:    String array
+#   Values:  "pe" / "elf" / "macho" / "zip" / "tar" / "gzip" / "7z" / "rar"
+#   Default: [] (empty array, all types allowed when binary_enabled = true)
+#   Note:    Only binary types in the list pass; others are rejected
+#   Examples:
+#     Archives only:      ["zip", "tar", "gzip"]
+#     Executables only:   ["pe", "elf"]
+#     All types:          [] or ["pe", "elf", "macho", "zip", "tar", "gzip"]
+binary_allowed_types = []
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Binary Unpacking — Archive Extraction                                   │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Archive unpacking master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Unpack archives (ZIP/TAR/GZIP) and scan entries
+#     false  — Skip archive unpacking, scan archive as raw bytes
+#   Default: true
+binary_unpack_enabled = true
+
+# Maximum recursion depth for nested archives
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 3
+#   Note:    Prevents zip-of-zip-of-zip attacks
+#   Recommend:
+#     No nesting:  1
+#     General:     3
+#     Deep:        5
+binary_unpack_max_depth = 3
+
+# Maximum total decompressed bytes across all entries
+#   Type:    Integer
+#   Unit:    Bytes
+#   Range:   1 ~ unlimited
+#   Default: 67108864 (64 MiB)
+#   Note:    Prevents decompression bombs
+#   Recommend:
+#     Strict:   16777216  (16 MiB)
+#     General:  67108864  (64 MiB)
+#     Large:    268435456 (256 MiB)
+binary_unpack_max_total_bytes = 67108864
+
+# Maximum single entry size
+#   Type:    Integer
+#   Unit:    Bytes
+#   Range:   1 ~ unlimited
+#   Default: 16777216 (16 MiB)
+binary_unpack_max_entry_bytes = 16777216
+
+# Maximum entries per archive
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 1000
+#   Note:    Prevents entry-count bombs
+binary_unpack_max_entries = 1000
+
+# Maximum compression ratio (decompressed / compressed)
+#   Type:    Float
+#   Range:   1.0 ~ unlimited
+#   Default: 100.0
+#   Note:    Exceeding this indicates a decompression bomb.
+#            Normal files have ratios of 2-10:1; bombs exceed 100:1
+#   Recommend:
+#     Strict:   50.0
+#     General:  100.0
+#     Lenient:  200.0
+binary_unpack_max_compression_ratio = 100.0
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Binary Heuristics — PE/ELF Structural Analysis                          │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Binary heuristic analysis master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable PE/ELF structural analysis
+#     false  — Skip binary heuristics, rely only on rule matching
+#   Default: true
+binary_heuristic_enabled = true
+
+# Section entropy threshold for packing detection
+#   Type:    Float
+#   Range:   0.0 ~ 8.0
+#   Default: 7.0
+#   Note:    Sections with entropy above this are flagged as potentially
+#            packed or encrypted. Normal code sections are 5.5-6.8;
+#            compressed/encrypted data is 7.5-8.0
+#   Recommend:
+#     Strict:   6.5
+#     General:  7.0
+#     Lenient:  7.5
+binary_heuristic_section_entropy_threshold = 7.0
+
+# Detect packed executables
+#   Type:    Boolean
+#   Default: true
+#   Note:    Checks for known packer section names (UPX, ASPack, etc.)
+#            and high-entropy sections
+binary_heuristic_detect_packing = true
+
+# Detect suspicious import combinations
+#   Type:    Boolean
+#   Default: true
+#   Note:    Flags suspicious API combinations like
+#            VirtualAlloc + WriteProcessMemory + CreateRemoteThread
+binary_heuristic_detect_suspicious_imports = true
+
+# Detect writable+executable sections
+#   Type:    Boolean
+#   Default: true
+#   Note:    RWX sections are a common indicator of self-modifying code
+binary_heuristic_detect_rwx_sections = true
+
+# Detect overlay/appended data
+#   Type:    Boolean
+#   Default: true
+#   Note:    Flags data appended after the PE image (possible embedded payload)
+binary_heuristic_detect_overlay = true

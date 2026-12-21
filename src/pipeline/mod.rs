@@ -10,11 +10,14 @@
 //! 6. [`verdict`] — fuse all findings into a final verdict.
 
 pub mod analyzer;
+pub mod binary;
+pub mod binary_heuristic;
 pub mod heuristic;
 pub mod llm;
 pub mod parser;
 pub mod precheck;
 pub mod rules;
+pub mod unpack;
 pub mod verdict;
 
 use std::time::Instant;
@@ -156,6 +159,21 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
         }
     }
 
+    // Stage 1.5 — binary format detection. Route to binary or structured path.
+    if cfg.binary_enabled {
+        match binary::detect(&req.body, req.content_type.as_deref()) {
+            binary::DetectionResult::Binary(binary_type) => {
+                return run_binary(req, cfg, binary_type, started);
+            }
+            binary::DetectionResult::Structured => {
+                // Continue to structured path below.
+            }
+            binary::DetectionResult::Unknown => {
+                // Continue to structured path (may fail at parse, which is fine).
+            }
+        }
+    }
+
     // Stage 2 — parse. A parse failure is recorded but not fatal: an
     // unparseable payload is itself suspicious, but later stages may still
     // match on raw bytes.
@@ -194,6 +212,112 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     }
 
     // Stage 5 — verdict fusion.
+    let (verdict, score) = verdict::fuse(&findings, cfg);
+
+    ScanReport {
+        id: req.id.clone(),
+        verdict,
+        score,
+        findings,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cached: false,
+    }
+}
+
+/// Binary analysis path. Handles PE/ELF executables and archives.
+fn run_binary(
+    req: &ScanRequest,
+    cfg: &crate::config::ScanConfig,
+    binary_type: binary::BinaryType,
+    started: Instant,
+) -> ScanReport {
+    let mut findings = Vec::new();
+
+    // Check if this binary type should be rejected outright.
+    if let Some(rejection) = binary::should_reject(&binary_type, cfg) {
+        findings.push(rejection);
+        let (verdict, score) = verdict::fuse(&findings, cfg);
+        return ScanReport {
+            id: req.id.clone(),
+            verdict,
+            score,
+            findings,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cached: false,
+        };
+    }
+
+    // Check if this binary type is allowed by the allowlist.
+    if !binary::is_allowed(&binary_type, cfg) {
+        findings.push(Finding::new(
+            Engine::Precheck,
+            "binary.type_not_allowed",
+            Severity::Critical,
+            format!(
+                "binary type '{}' not in allowlist {:?}",
+                binary_type.as_str(),
+                cfg.binary_allowed_types
+            ),
+        ));
+        let (verdict, score) = verdict::fuse(&findings, cfg);
+        return ScanReport {
+            id: req.id.clone(),
+            verdict,
+            score,
+            findings,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cached: false,
+        };
+    }
+
+    // Archive unpacking.
+    if binary_type.is_archive() && cfg.binary_unpack_enabled {
+        let unpack_result = match binary_type {
+            binary::BinaryType::Zip => unpack::unpack_zip(&req.body, cfg),
+            binary::BinaryType::Tar => unpack::unpack_tar(&req.body, cfg),
+            binary::BinaryType::Gzip => unpack::unpack_gzip(&req.body, cfg),
+            _ => unpack::UnpackResult {
+                entries: vec![],
+                findings: vec![],
+            },
+        };
+
+        // Collect unpack findings (limits exceeded, encrypted entries, etc.).
+        findings.extend(unpack_result.findings);
+
+        // Scan each extracted entry recursively.
+        for entry in &unpack_result.entries {
+            let entry_req = ScanRequest::new(Source::Http, None, Bytes::from(entry.data.clone()));
+            let entry_report = run(&entry_req, cfg);
+            findings.extend(entry_report.findings);
+        }
+
+        // If unpacking produced entries, don't run the outer binary heuristics
+        // on the archive itself — the entries were already scanned.
+        if !unpack_result.entries.is_empty() {
+            let (verdict, score) = verdict::fuse(&findings, cfg);
+            return ScanReport {
+                id: req.id.clone(),
+                verdict,
+                score,
+                findings,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cached: false,
+            };
+        }
+    }
+
+    // Binary structural heuristics (PE/ELF analysis).
+    if binary_type.is_executable() {
+        findings.extend(binary_heuristic::analyze(&req.body, cfg));
+    }
+
+    // Rule matching (L1) — runs on raw bytes.
+    if cfg.rules_enabled {
+        findings.extend(rules::match_all(&req.body));
+    }
+
+    // Verdict fusion.
     let (verdict, score) = verdict::fuse(&findings, cfg);
 
     ScanReport {

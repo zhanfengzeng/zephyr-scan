@@ -195,7 +195,10 @@ fn malicious_hl7_script_sample_is_blocked() {
 #[test]
 fn malicious_eicar_sample_is_blocked() {
     let body = include_str!("test_samples/malicious/eicar.txt");
-    let report = pipeline::run(&req("application/octet-stream", body), &ScanConfig::default());
+    let report = pipeline::run(
+        &req("application/octet-stream", body),
+        &ScanConfig::default(),
+    );
     assert!(report.is_blocking(), "EICAR 样本应被拦截");
 }
 
@@ -278,15 +281,8 @@ fn precheck_allowed_types_rejects_disallowed() {
         precheck_allowed_types: vec!["xml".into()],
         ..Default::default()
     };
-    let report = pipeline::run(
-        &req("application/hl7-v2", "MSH|^~\\&|SEND|FAC"),
-        &cfg,
-    );
-    assert_eq!(
-        report.verdict,
-        Verdict::Error,
-        "不允许的格式应被预检拒绝"
-    );
+    let report = pipeline::run(&req("application/hl7-v2", "MSH|^~\\&|SEND|FAC"), &cfg);
+    assert_eq!(report.verdict, Verdict::Error, "不允许的格式应被预检拒绝");
 }
 
 #[test]
@@ -298,8 +294,5 @@ fn precheck_master_switch_skips_all_guards() {
     // 即使载荷包含 DTD 实体，总开关关闭时也不拦截
     let bomb = r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><lolz>&lol;</lolz>"#;
     let report = pipeline::run(&req("application/xml", bomb), &cfg);
-    assert!(
-        report.verdict != Verdict::Error,
-        "总开关关闭时预检不应拦截"
-    );
+    assert!(report.verdict != Verdict::Error, "总开关关闭时预检不应拦截");
 }
