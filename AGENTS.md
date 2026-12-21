@@ -4,9 +4,7 @@ This document provides development guidance for AI coding assistants working on 
 
 ## Project Overview
 
-ZephyrScan is a content security scanning engine for **structured documents** (XML, HL7 v2, JSON) and **binary formats** (PE, ELF, archives, Office documents, PDF).
-
-**Scope:** Not a general-purpose antivirus. Binary detection is in early development — the engine provides structural heuristics and basic rule matching, but does not maintain a comprehensive malware signature database.
+ZephyrScan is a content security scanning engine for **structured documents** (XML, HL7 v2, JSON) and **binary formats** (PE, ELF, archives, Office documents, PDF). It combines signature-based detection with structural heuristics and AI inference to identify threats.
 
 ## Tech Stack
 

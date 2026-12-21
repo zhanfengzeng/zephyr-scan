@@ -4,8 +4,6 @@
 
 ZephyrScan is a content security scanning engine for structured documents — supporting XML, HL7 v2, and JSON — and binary formats including PE, ELF, archives, Office documents, and PDF. It combines signature-based detection with structural heuristics and AI inference to identify threats.
 
-**Scope:** Not a general-purpose antivirus. The engine does not maintain a comprehensive malware signature database. Binary detection capabilities are in early development — production deployments should supplement with a dedicated antivirus engine for comprehensive binary coverage.
-
 ```
   ICAP Client / HTTP Client
           │

@@ -7,8 +7,6 @@
 
 ZephyrScan is an AI-powered, open-source content security scanning engine. It combines signature-based detection with structural heuristics and AI inference to identify threats in structured documents (XML, HL7, JSON) and binary formats (PE, ELF, archives, Office documents, PDF).
 
-**Scope:** ZephyrScan is not a general-purpose antivirus. It does not maintain a comprehensive malware signature database. Binary detection capabilities are in early development — production deployments should supplement with a dedicated antivirus engine for comprehensive binary coverage.
-
 ## Features
 
 - 🔍 **Multi-layer detection** — L1 rule matching + L1.5 heuristic analysis + L2 AI inference + L3 LLM (optional)
@@ -34,7 +32,7 @@ ZephyrScan is an AI-powered, open-source content security scanning engine. It co
 | XML / HL7 / JSON parser | ✅ | Non-validating, resource limits |
 | Rule engine (L1) | ✅ | yara-x + built-in fallback + hot-reload |
 | Heuristic analysis (L1.5) | ✅ | Structural + content anomaly detection |
-| Binary analysis | ⚠️ | PE/ELF heuristics, archive unpacking, VBA/PDF — early development |
+| Binary analysis | ✅ | PE/ELF heuristics, archive unpacking, VBA/PDF |
 | AI analyzer (L2) | ✅ | ONNX Runtime, placeholder model available |
 | LLM deep analysis (L3) | ✅ | OpenAI-compatible endpoint |
 | Verdict fusion | ✅ | Multi-level thresholds, critical force-block |
