@@ -225,7 +225,7 @@ impl Default for ScanConfig {
             precheck_timeout_ms: 5000,
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
-            rules_dir: PathBuf::from("rules"),
+            rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
             signatures_dir: None,
             ai_enabled: false,
             ai_threshold: 0.5,

@@ -103,28 +103,17 @@ rules_enabled = true
 # Rules directory
 #   Type:    String (path)
 #   Format:  Relative or absolute path
-#   Default: "rules"
-#   Note:    yara-x backend compiles all *.yar files in this directory at startup
+#   Default: "./zephyr-scan-signatures/yara"
+#   Note:    yara-x backend compiles all *.yar files recursively from this
+#            directory at startup. Points to the signatures repository's yara/
+#            subdirectory which contains documents/, binary/, and imported/
+#            rule sets.
 #            Supports hot reload: POST /api/v1/rules/reload
 #   Examples:
-#     Project directory:  "rules"
-#     System directory:   "/etc/zephyr-scan/rules"
-#     Custom directory:   "/opt/security/yara-rules"
-rules_dir = "rules"
-
-# Signatures repository directory (optional)
-#   Type:    String (path) or empty (disabled)
-#   Format:  Relative or absolute path
-#   Default: "" (disabled — only rules_dir is loaded)
-#   Note:    Points to an external signatures repository (e.g.
-#            zephyr-scan-signatures). Rules from this directory are loaded
-#            in addition to rules_dir. The signatures repository contains
-#            YARA rules, hash signatures, feature patterns, and threat intel
-#   Examples:
-#     Local clone:       "./zephyr-scan-signatures"
-#     System directory:  "/opt/zephyr-scan-signatures"
-#     CI/CD artifact:    "/var/lib/zephyr-scan/signatures"
-# signatures_dir = ""
+#     Local clone:       "./zephyr-scan-signatures/yara"
+#     System directory:  "/opt/zephyr-scan-signatures/yara"
+#     Custom directory:  "/opt/security/yara-rules"
+rules_dir = "./zephyr-scan-signatures/yara"
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1.5 — Heuristic Analysis                                              │

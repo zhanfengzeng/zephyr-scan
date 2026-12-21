@@ -15,6 +15,10 @@ venv/
 conf/zephyrscan.toml
 .env
 
+# Local config overrides (user-specific, not committed)
+conf/local_*.toml
+local_*.toml
+
 # IDE
 .idea/
 .vscode/

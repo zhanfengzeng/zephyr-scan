@@ -264,26 +264,22 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
 
 /// Hot-reload YARA rules.
 ///
-/// Recompiles rules from `scan.rules_dir` and `scan.signatures_dir`.
+/// Recompiles rules from `scan.rules_dir`.
 /// On compilation failure the old engine is preserved unchanged —
 /// an update must never weaken existing protection.
 async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
-    let mut dirs: Vec<&std::path::Path> = vec![state.settings.scan.rules_dir.as_path()];
+    let dir = state.settings.scan.rules_dir.clone();
 
-    if let Some(sig_dir) = &state.settings.scan.signatures_dir {
-        dirs.push(sig_dir.as_path());
-    }
-
-    match pipeline::rules::reload_global_dirs(&dirs) {
+    match pipeline::rules::reload_global(&dir) {
         Ok(count) => {
-            tracing::info!(rules = count, dirs = ?dirs, "rule engine hot-reloaded");
+            tracing::info!(rules = count, dir = %dir.display(), "rule engine hot-reloaded");
             (
                 StatusCode::OK,
                 Json(json!({ "status": "ok", "rules_loaded": count })),
             )
         }
         Err(err) => {
-            tracing::error!(error = %err, dirs = ?dirs, "rule reload failed, keeping old engine");
+            tracing::error!(error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "status": "error", "message": err.to_string() })),

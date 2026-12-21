@@ -74,8 +74,7 @@ python scripts/import_hashes.py --output /opt/zephyr-scan-signatures/hashes/
 ```toml
 # conf/zephyrscan.toml
 [scan]
-rules_dir = "rules"                              # Built-in fallback rules
-signatures_dir = "/opt/zephyr-scan-signatures/yara"  # External signatures
+rules_dir = "/opt/zephyr-scan-signatures/yara"    # Signatures repository
 ```
 
 ### Update signatures

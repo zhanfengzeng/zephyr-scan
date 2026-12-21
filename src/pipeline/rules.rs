@@ -167,6 +167,11 @@ fn collect_yar_files(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
 
         if path.is_dir() {
+            // Skip the "imported" directory — it contains third-party rules
+            // that may not be compatible with yara-x.
+            if path.file_name().is_some_and(|n| n == "imported") {
+                continue;
+            }
             collect_yar_files(&path, entries)?;
         } else if path
             .extension()
@@ -439,16 +444,17 @@ mod tests {
     }
 
     #[test]
-    fn from_dir_loads_project_rules() {
-        let engine =
-            RuleEngine::from_dir(Path::new("rules")).expect("project rules should compile");
+    fn from_dir_loads_signatures_repo() {
+        let engine = RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara"))
+            .expect("signatures repo rules should compile");
         assert!(engine.rule_count() > 0, "no rules compiled");
         assert!(!engine.sources().is_empty());
     }
 
     #[test]
     fn yara_engine_detects_script_tag() {
-        let engine = RuleEngine::from_dir(Path::new("rules")).unwrap();
+        let engine =
+            RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara/documents")).unwrap();
         let hits = engine.scan(b"<doc><script>alert(1)</script></doc>");
         assert!(
             hits.iter().any(|f| f.severity == Severity::Critical),
@@ -458,14 +464,16 @@ mod tests {
 
     #[test]
     fn yara_engine_ignores_clean_payload() {
-        let engine = RuleEngine::from_dir(Path::new("rules")).unwrap();
+        let engine =
+            RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara/documents")).unwrap();
         let hits = engine.scan(b"<patient><name>Alice</name></patient>");
         assert!(hits.is_empty(), "unexpected findings: {hits:?}");
     }
 
     #[test]
     fn reload_replaces_engine() {
-        let count = reload_global(Path::new("rules")).expect("reload should succeed");
+        let count = reload_global(Path::new("./zephyr-scan-signatures/yara"))
+            .expect("reload should succeed");
         assert!(count > 0, "no rules compiled");
         // After reload the engine should still match known threats.
         let hits = match_all(b"<script>alert(1)</script>");
