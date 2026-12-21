@@ -50,6 +50,22 @@ impl Default for ServerConfig {
     }
 }
 
+/// 预检阶段自身出错时的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrecheckErrorPolicy {
+    /// 跳过预检，放行给引擎裁决。引擎仍然会扫描载荷。
+    Skip,
+    /// 直接拒绝载荷。用于要求严格 fail-closed 的部署。
+    Reject,
+}
+
+impl Default for PrecheckErrorPolicy {
+    fn default() -> Self {
+        Self::Skip
+    }
+}
+
 /// 扫描管线行为。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -62,6 +78,15 @@ pub struct ScanConfig {
     pub precheck_type_sniff: bool,
     /// 预检：拒绝声明 DTD 实体的 XML 文档。
     pub precheck_bomb_guard: bool,
+    /// 预检：允许的格式白名单。为空则不限制。
+    /// 可选值：`xml`、`hl7`、`json`。
+    pub precheck_allowed_types: Vec<String>,
+    /// 预检：单次预检的超时预算（毫秒）。超时则跳过剩余检查，
+    /// 放行给引擎（不拦截）。0 表示不限时。
+    pub precheck_timeout_ms: u64,
+    /// 预检：预检自身出错时的处理策略。
+    /// `skip` 放行给引擎，`reject` 直接拒绝。
+    pub precheck_on_error: PrecheckErrorPolicy,
     /// 运行 L1 规则引擎。
     pub rules_enabled: bool,
     /// 包含 `*.yar` 规则文件的目录，由 yara-x 后端加载。
@@ -89,6 +114,9 @@ impl Default for ScanConfig {
             precheck_enabled: true,
             precheck_type_sniff: true,
             precheck_bomb_guard: true,
+            precheck_allowed_types: vec![],
+            precheck_timeout_ms: 5000,
+            precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
             rules_dir: PathBuf::from("rules"),
             ai_enabled: false,

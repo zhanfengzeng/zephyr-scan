@@ -63,9 +63,12 @@ ZephyrScan 是一个面向结构化文档的内容安全扫描引擎 —— 支�
 
 在任何解析之前运行的廉价防护：
 
-- **大小限制** —— 超过 `scan.max_body_bytes` 的载荷直接拒绝。
+- **大小限制** —— 超过 `scan.max_body_bytes` 的载荷直接拒绝。始终生效。
+- **类型白名单** —— `precheck_allowed_types` 拒绝不在允许列表内的格式。
 - **类型一致性** —— 声明为 XML/HL7/JSON 但嗅探为二进制归档的载荷被拒绝。
 - **DTD 实体防护** —— 字节级启发式检测，在解析器看到文档之前捕获 `<!DOCTYPE ... <!ENTITY`。
+- **超时预算** —— `precheck_timeout_ms` 控制预检耗时上限，超时跳过剩余检查。
+- **失败策略** —— `precheck_on_error` 决定预检自身出错时 `skip`（放行）还是 `reject`（拒绝）。
 
 ### 2. 解析
 
