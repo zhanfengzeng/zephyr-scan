@@ -14,6 +14,7 @@
 //! [`Verdict::Error`](pipeline::Verdict::Error), which the caller **must** treat
 //! as blocking. See [`pipeline::ScanReport::is_blocking`].
 
+pub mod acl;
 pub mod cache;
 pub mod config;
 pub mod pipeline;

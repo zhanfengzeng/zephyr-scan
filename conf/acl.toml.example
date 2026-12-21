@@ -1,0 +1,66 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                     ZephyrScan ACL Configuration                          ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["acl.toml"]                                                  ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+
+[acl]
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Access Control — IP Filtering & API Key                                 │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# ACL master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable access control (IP filtering + API key)
+#     false  — Allow all connections (development mode)
+#   Default: false
+#   Note:    Enable in production to restrict access to known clients
+acl.enabled = false
+
+# IP allowlist (CIDR notation)
+#   Type:    String array
+#   Format:  "IP/PREFIX" or "IP" (single host)
+#   Default: [] (empty = allow all IPs when acl.enabled = true)
+#   Note:    When non-empty, only IPs in this list are allowed
+#   Examples:
+#     Single IP:        ["127.0.0.1/32"]
+#     Private networks: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+#     Corporate LAN:    ["192.168.1.0/24"]
+#     All IPv4:         ["0.0.0.0/0"]
+#     IPv6 localhost:   ["::1/128"]
+acl.allow_ips = []
+
+# IP denylist (CIDR notation)
+#   Type:    String array
+#   Format:  "IP/PREFIX" or "IP" (single host)
+#   Default: [] (empty = no IPs explicitly blocked)
+#   Note:    Denylist takes precedence over allowlist. An IP in both
+#            lists will be denied
+#   Examples:
+#     Block one IP:     ["10.0.0.1/32"]
+#     Block a subnet:   ["192.168.100.0/24"]
+acl.deny_ips = []
+
+# API key for HTTP authentication
+#   Type:    String
+#   Default: "" (empty = no API key required)
+#   Note:    When set, HTTP requests must include:
+#            Authorization: Bearer <key>
+#            The /health endpoint is exempt by default
+#   Security: Use a strong random key (32+ characters).
+#            Set via environment variable to avoid storing in config:
+#            ZEPHYR_ACL__API_KEY=your-secret-key
+acl.api_key = ""
+
+# Require API key for /health endpoint
+#   Type:    Boolean
+#   Values:
+#     true   — /health also requires API key
+#     false  — /health is always accessible (for load balancer health checks)
+#   Default: false
+#   Note:    Keep false if using load balancers that probe /health
+acl.require_key_for_health = false

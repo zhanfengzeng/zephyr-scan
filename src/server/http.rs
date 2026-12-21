@@ -27,6 +27,7 @@ use crate::server::AppState;
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;
+    let acl_cfg = state.settings.acl.clone();
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -42,7 +43,69 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/report/trend", get(report_trend));
     }
 
-    router.layer(DefaultBodyLimit::max(limit)).with_state(state)
+    router
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(axum::middleware::from_fn_with_state(
+            acl_cfg,
+            acl_middleware,
+        ))
+        .with_state(state)
+}
+
+/// ACL middleware — checks IP allowlist/denylist and API key.
+async fn acl_middleware(
+    axum::extract::State(acl_cfg): axum::extract::State<crate::config::AclConfig>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    use crate::acl;
+
+    // Skip ACL for /health if not required.
+    let path = req.uri().path();
+    if path == "/health" && !acl_cfg.require_key_for_health {
+        return next.run(req).await;
+    }
+
+    // Check API key.
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let token = auth_header.and_then(|h| acl::extract_bearer_token(h));
+
+    match acl::check_api_key(token, &acl_cfg) {
+        acl::AclDecision::Deny => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or missing API key" })),
+            )
+                .into_response();
+        }
+        acl::AclDecision::Allow => {}
+    }
+
+    // Check IP from X-Forwarded-For or peer address.
+    let ip_str = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|s| acl::extract_ip(s.trim()));
+
+    if let Some(ip) = ip_str {
+        match acl::check_ip(ip, &acl_cfg) {
+            acl::AclDecision::Deny => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "IP address not allowed" })),
+                )
+                    .into_response();
+            }
+            acl::AclDecision::Allow => {}
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn health() -> impl IntoResponse {

@@ -28,6 +28,8 @@ pub struct Settings {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub report: ReportConfig,
+    #[serde(default)]
+    pub acl: AclConfig,
 }
 
 /// Network listener settings.
@@ -48,6 +50,42 @@ impl Default for ServerConfig {
             http_addr: "0.0.0.0:8080".into(),
             icap_addr: "0.0.0.0:1344".into(),
             max_concurrency: 256,
+        }
+    }
+}
+
+/// Access control list (ACL) settings.
+///
+/// Controls who can access the HTTP API and ICAP listener. When disabled
+/// (default), all connections are allowed — suitable for development.
+/// Enable in production to restrict access.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AclConfig {
+    /// Master switch. When disabled, all connections are allowed.
+    pub enabled: bool,
+    /// IP allowlist (CIDR notation). Empty = allow all IPs (when enabled).
+    /// Examples: `["127.0.0.1/32", "10.0.0.0/8", "192.168.1.0/24"]`.
+    pub allow_ips: Vec<String>,
+    /// IP denylist (CIDR notation). Takes precedence over allowlist.
+    /// Examples: `["0.0.0.0/32"]` (block all), `["10.0.0.1/32"]`.
+    pub deny_ips: Vec<String>,
+    /// API key for HTTP authentication. Empty = no key required.
+    /// When set, HTTP requests must include `Authorization: Bearer <key>`.
+    pub api_key: String,
+    /// Require API key for all endpoints (including /health).
+    /// When false (default), /health is always accessible.
+    pub require_key_for_health: bool,
+}
+
+impl Default for AclConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_ips: vec![],
+            deny_ips: vec![],
+            api_key: String::new(),
+            require_key_for_health: false,
         }
     }
 }

@@ -57,6 +57,17 @@ pub async fn serve(addr: &str, state: AppState) -> crate::Result<()> {
             }
         };
 
+        // ACL check — reject connections from denied IPs.
+        if state.settings.acl.enabled {
+            if let Some(ip) = crate::acl::extract_ip(&peer.to_string()) {
+                if crate::acl::check_ip(ip, &state.settings.acl) == crate::acl::AclDecision::Deny {
+                    tracing::warn!(peer = %peer, "ICAP connection rejected by ACL");
+                    drop(stream);
+                    continue;
+                }
+            }
+        }
+
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_connection(stream, state).await {

@@ -33,7 +33,7 @@
 #   Format:  Relative path (relative to this file) or absolute path
 #   Note:    Included files have lower precedence — keys in this file
 #            override included files
-include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml"]
+include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
