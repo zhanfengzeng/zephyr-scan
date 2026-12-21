@@ -61,12 +61,9 @@ ZephyrScan supports an external signatures repository for managing YARA rules, h
 # Clone signatures repository
 git clone https://github.com/zhanfengzeng/zephyr-scan-signatures.git /opt/zephyr-scan-signatures
 
-# Import additional community rules (optional)
-python scripts/import_rules.py https://github.com/Neo23x0/signature-base \
-    --out /opt/zephyr-scan-signatures/yara/imported
-
-# Import malware hashes (optional)
-python scripts/import_hashes.py --output /opt/zephyr-scan-signatures/hashes/
+# Run installation script (sets up cron for auto-updates)
+cd /opt/zephyr-scan-signatures
+./scripts/install.sh --install-dir /opt/zephyr-scan-signatures --cron
 ```
 
 ### Configure engine
@@ -77,11 +74,11 @@ python scripts/import_hashes.py --output /opt/zephyr-scan-signatures/hashes/
 rules_dir = "/opt/zephyr-scan-signatures/yara"    # Signatures repository
 ```
 
-### Update signatures
+### Update signatures manually
 
 ```bash
-# Pull latest signatures
-cd /opt/zephyr-scan-signatures && git pull
+# Update all signatures (hashes + YARA)
+cd /opt/zephyr-scan-signatures && python3 scripts/update_signatures.py
 
 # Hot-reload rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
@@ -90,14 +87,23 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 curl http://localhost:8080/api/v1/status | jq '.rules_loaded'
 ```
 
-### Automated updates
+### Update signatures automatically
 
-Add a cron job for automatic signature updates:
+The `install.sh` script sets up a cron job for automatic updates:
 
 ```bash
-# /etc/cron.d/zephyr-signatures
-0 */6 * * * root cd /opt/zephyr-scan-signatures && git pull -q && \
-    curl -s -X POST http://localhost:8080/api/v1/rules/reload
+# Manual cron setup (/etc/cron.d/zephyr-signatures)
+0 */6 * * * root cd /opt/zephyr-scan-signatures && python3 scripts/update_signatures.py >> /var/log/zephyr-signatures-update.log 2>&1
+```
+
+### YARA hot-reload
+
+ZephyrScan supports automatic hot-reload of YARA rules when files change:
+
+```toml
+[scan]
+rules_hot_reload = true              # Enable auto-reload (default: true)
+rules_reload_interval_secs = 60      # Check interval (default: 60s)
 ```
 
 ## Running Behind a Proxy
