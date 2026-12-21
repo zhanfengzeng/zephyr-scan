@@ -130,7 +130,7 @@ heuristic_enabled = true
 #   Type:    Integer
 #   Range:   1 ~ unlimited
 #   Default: 20
-#   Note:    Warn when document nesting exceeds this. Normal clinical documents
+#   Note:    Warn when document nesting exceeds this. Normal structured documents
 #            rarely exceed 10 levels
 #   Recommend:
 #     Simple documents:  10

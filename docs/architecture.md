@@ -223,7 +223,7 @@ No server-side configuration needed.
 
 ## Logging and Desensitization
 
-Production logs are structured JSON. **Payload bytes never enter logs.** Identifiers, sizes, verdicts, and rule IDs are logged — never content. This matters because payloads frequently carry patient data.
+Production logs are structured JSON. **Payload bytes never enter logs.** Identifiers, sizes, verdicts, and rule IDs are logged — never content. This matters because payloads frequently carry sensitive data.
 
 ### Log Rotation
 

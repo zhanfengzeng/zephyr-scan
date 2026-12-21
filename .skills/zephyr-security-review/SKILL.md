@@ -23,7 +23,7 @@ The single most important property. Check every error path.
 
 ## 2. No payload content in logs
 
-Payloads carry patient data. Check every `tracing::` call and every `Finding::message`.
+Payloads carry sensitive data. Check every `tracing::` call and every `Finding::message`.
 
 - [ ] No `body`, `payload`, `content`, or `text` fields in log events
 - [ ] No `Debug` formatting of `ScanRequest` or `Bytes` into logs

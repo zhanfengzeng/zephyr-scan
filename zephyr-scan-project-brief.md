@@ -25,7 +25,7 @@ Commercial engines (Symantec SPE, CrowdStrike, etc.) work well but are expensive
 |---|---|
 | **Type** | AI-powered content security scanning engine |
 | **Protocol** | ICAP + HTTP (standalone, no c-icap dependency) |
-| **Scenario** | XML/HL7/document content security (healthcare data, enterprise documents) |
+| **Scenario** | XML/HL7/document content security (enterprise documents, data exchange) |
 | **Not** | A general-purpose antivirus engine (no PE/ELF binary malware detection) |
 | **License** | Apache 2.0 or MIT |
 
@@ -259,7 +259,7 @@ zephyr-scan/
 - **Fail-closed**: block by default on engine error, never pass through
 - **Input validation**: validate all external inputs to prevent injection
 - **Resource limits**: defend against zip bombs, XML bombs, and other DoS attacks
-- **Log desensitization**: sensitive data (patient info) never written to logs
+- **Log desensitization**: sensitive data (personal info) never written to logs
 
 ---
 

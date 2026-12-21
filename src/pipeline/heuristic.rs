@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn normal_text_has_low_entropy() {
         let cfg = ScanConfig::default();
-        let text = "This is a normal clinical document with regular English text.";
+        let text = "This is a normal structured document with regular English text.";
         let parsed = make_parsed(vec![("note", text)]);
         let findings = analyze(&parsed, &cfg);
         assert!(!findings.iter().any(|f| f.rule_id == "heuristic.high_entropy"));

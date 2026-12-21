@@ -59,7 +59,7 @@ The one deliberate exception: unavailable Redis is a performance problem, not a 
 
 ### Payload bytes never reach the log
 
-Log identifiers, sizes, verdicts, and rule ids — **never content**. Payloads routinely carry patient data. This applies to `tracing` calls, error messages that get logged, and `Finding::message`.
+Log identifiers, sizes, verdicts, and rule ids — **never content**. Payloads routinely carry sensitive data. This applies to `tracing` calls, error messages that get logged, and `Finding::message`.
 
 ### Payload bytes never reach reporting
 

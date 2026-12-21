@@ -28,9 +28,9 @@ pub enum Format {
 ///
 /// | Format | Example |
 /// |---|---|
-/// | XML | `clinicalDocument.recordTarget.patientRole.patient.name.given` |
+/// | XML | `document.recordTarget.entityRole.entity.name.given` |
 /// | HL7 | `MSH.3`, `PID.5.1` |
-/// | JSON | `patient.name.given` |
+/// | JSON | `entity.name.given` |
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldValue {
     /// Dot-separated path from the document root.
@@ -306,7 +306,7 @@ fn truncate(s: &str, max: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Flag element names that are dangerous in a medical/document context.
+/// Flag element names that are dangerous in a document context.
 fn check_element(name: &str, findings: &mut Vec<Finding>) {
     let local = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
 

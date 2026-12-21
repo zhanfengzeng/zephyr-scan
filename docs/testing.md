@@ -24,9 +24,9 @@ zephyr-scan/
     ├── test_rules.rs             # 16 rule engine integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
-        │   ├── adt_a01.hl7       # HL7 ADT^A01 admission message
-        │   ├── cda_summary.xml   # CDA clinical document
-        │   ├── oru_r01.hl7       # HL7 ORU^R01 lab results
+        │   ├── adt_a01.hl7       # HL7 ADT^A01 event message
+        │   ├── cda_summary.xml   # CDA structured document
+        │   ├── oru_r01.hl7       # HL7 ORU^R01 results message
         │   └── patient.json      # FHIR Patient resource
         └── malicious/            # Malicious samples
             ├── billion_laughs.xml    # XML entity expansion bomb
@@ -69,10 +69,10 @@ zephyr-scan/
 
 | Sample | Format | Description |
 |---|---|---|
-| `adt_a01.hl7` | HL7 v2 | Standard admission message (ADT^A01), with MSH/EVN/PID/NK1/PV1 segments |
-| `cda_summary.xml` | XML | CDA clinical document summary with patient info and diagnosis |
-| `oru_r01.hl7` | HL7 v2 | Lab results message (ORU^R01), with CBC data |
-| `patient.json` | JSON | FHIR Patient resource with basic demographics |
+| `adt_a01.hl7` | HL7 v2 | Standard event message (ADT^A01), with MSH/EVN/PID/NK1/PV1 segments |
+| `cda_summary.xml` | XML | CDA structured document summary with entity info and records |
+| `oru_r01.hl7` | HL7 v2 | Results message (ORU^R01), with structured data |
+| `patient.json` | JSON | FHIR Patient resource with basic entity info |
 
 ### Malicious Samples (malicious/)
 
