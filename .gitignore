@@ -23,3 +23,6 @@ conf/zephyrscan.toml
 # OS
 .DS_Store
 Thumbs.db
+
+# Signatures repository (separate git repo)
+/zephyr-scan-signatures/
