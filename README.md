@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Build](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml)
 
-ZephyrScan is an AI-powered, open-source content security scanning engine. It delivers high detection rates and low false-positive rates for XML, HL7, and JSON document content — designed to be a better alternative to ClamAV.
+ZephyrScan is an AI-powered, open-source content security scanning engine. It delivers high detection rates and low false-positive rates for XML, HL7, and JSON document content.
 
 **Not a general-purpose antivirus.** ZephyrScan does not analyze PE/ELF binaries. It decides whether a *document* payload is safe to pass to a downstream system.
 

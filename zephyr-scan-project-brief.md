@@ -8,7 +8,7 @@
 
 ### 1.1 Why This Project
 
-Current open-source antivirus/content scanning engines (ClamAV being the representative) have notable weaknesses:
+Current open-source content scanning engines have notable weaknesses for structured documents:
 
 - **Low detection rate**: only 60–70% for novel malware; variants/obfuscated samples mostly fail
 - **High false-positive rate**: coarse signatures, normal files frequently misflagged
@@ -17,7 +17,7 @@ Current open-source antivirus/content scanning engines (ClamAV being the represe
 
 Commercial engines (Symantec SPE, CrowdStrike, etc.) work well but are expensive (priced per node, hundreds of thousands per year), unaffordable for SMEs and open-source scenarios.
 
-**ZephyrScan's goal**: build a **free, open-source, high-detection, low-false-positive** content security scanning engine using AI technology, superior to ClamAV and matching the core capabilities of commercial engines.
+**ZephyrScan's goal**: build a **free, open-source, high-detection, low-false-positive** content security scanning engine using AI technology for structured documents.
 
 ### 1.2 Project Positioning
 
@@ -109,9 +109,9 @@ ZephyrScan's AI detection is three-layered:
 
 **L1 + L2 enabled by default**, L3 on demand (LLM inference is slow).
 
-### 2.5 Advantages Over ClamAV
+### 2.5 Key Advantages
 
-| Dimension | ClamAV | ZephyrScan |
+| Dimension | Signature-based tools | ZephyrScan |
 |---|---|---|
 | Known threats | ✅ Signature matching | ✅ Rule matching |
 | Variants/obfuscation | ❌ Signatures fail | ✅ AI generalization |
@@ -275,7 +275,7 @@ zephyr-scan/
 
 ZephyrScan is an open-source content security scanning engine powered by AI.
 It provides high detection rates and low false positives for XML, HL7, and
-document content — designed as a better alternative to ClamAV.
+document content.
 
 ## Features
 
@@ -342,4 +342,3 @@ Follow this order:
 | [yara-x](https://github.com/VirusTotal/yara-x) | YARA rule engine (Rust) |
 | [quick-xml](https://github.com/tafia/quick-xml) | XML parsing |
 | [redis-rs](https://github.com/redis-rs/redis-rs) | Redis client |
-| [ClamAV](https://www.clamav.net/) | Comparison baseline, learn its architecture |
