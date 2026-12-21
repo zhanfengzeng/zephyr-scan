@@ -66,16 +66,44 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
 
 /// 扫描原始请求体。
 ///
-/// 载荷就是请求体原文；`Content-Type` 驱动格式检测。
-/// 拦截判定仍以 `200` 返回，判定在 JSON 中 —— 调用方决定如何处理。
-/// 传输层错误使用 4xx/5xx。
-async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+/// 支持流式接收：调用方可用 `Transfer-Encoding: chunked` 或
+/// `Content-Length`，服务端透明处理。
+///
+/// 流式行为（由 `scan.stream_early_verdict` 控制）：
+/// - `true`（默认）：收到 `stream_window_kb` 数据后尝试早期判定，
+///   命中即返回，不等待完整文件。
+/// - `false`：始终等待完整文件。
+///
+/// 拦截判定仍以 `200` 返回，判定在 JSON 中。
+async fn scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let req = ScanRequest::new(Source::Http, content_type, body);
+    let cfg = &state.settings.scan;
+
+    // 流式读取：边收边判定。
+    let (body_bytes, early_report) = read_body_streaming(body, cfg).await;
+
+    // 早期判定命中 —— 直接返回，不处理完整文件。
+    if let Some(report) = early_report {
+        tracing::info!(
+            id = %report.id,
+            verdict = ?report.verdict,
+            score = report.score,
+            findings = report.findings.len(),
+            bytes = body_bytes.len(),
+            "HTTP 流式早期判定命中"
+        );
+        return Json(report).into_response();
+    }
+
+    let req = ScanRequest::new(Source::Http, content_type, Bytes::from(body_bytes));
 
     // 缓存查找。任何缓存错误都不致命 —— 回退到扫描。
     let key = cache::key_for(&state.settings.cache.key_prefix, &req.body);
@@ -111,6 +139,55 @@ async fn scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     }
 
     Json(report).into_response()
+}
+
+/// 流式读取请求体，支持早期判定。
+///
+/// 边收边扫：收到 `stream_window_kb` 数据后尝试早期判定。
+/// 命中即返回（不读完剩余）；未命中则继续接收完整文件。
+///
+/// 返回 `(完整载荷, 早期判定结果)`。早期判定命中时，载荷可能不完整。
+async fn read_body_streaming(
+    body: axum::body::Body,
+    cfg: &crate::config::ScanConfig,
+) -> (Vec<u8>, Option<ScanReport>) {
+    use http_body_util::BodyExt;
+
+    let window_size = cfg.stream_window_kb * 1024;
+    let max_bytes = cfg.max_body_bytes;
+
+    // 收集器：边收边扫。
+    let mut buf = Vec::new();
+    let mut stream = body.into_data_stream();
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = match chunk_result {
+            Ok(c) => c,
+            Err(_) => break,
+        };
+
+        buf.extend_from_slice(&chunk);
+
+        // 大小限制
+        if buf.len() > max_bytes {
+            break;
+        }
+
+        // 早期判定：收到足够数据后尝试。
+        if cfg.stream_early_verdict && buf.len() >= window_size && !buf.is_empty() {
+            let req = ScanRequest::new(
+                Source::Http,
+                None,
+                Bytes::copy_from_slice(&buf),
+            );
+            let report = pipeline::run(&req, cfg);
+            if report.is_blocking() {
+                return (buf, Some(report));
+            }
+        }
+    }
+
+    (buf, None)
 }
 
 /// 将 [`ScanReport`] 转换为 HTTP 状态码，供偏好状态码信号

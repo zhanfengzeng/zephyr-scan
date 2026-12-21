@@ -119,10 +119,13 @@ ZephyrScan 在 `server.icap_addr`（默认 `1344`）上实现 RFC 3507。
 ```
 ICAP/1.0 200 OK
 Methods: RESPMOD, REQMOD
+Allow: 204
+Preview: 1024
 Service: ZephyrScan
 ISTag: "zephyrscan-0.1"
 Max-Connections: 256
 Options-TTL: 3600
+Transfer-Encoding: chunked
 ```
 
 ### `RESPMOD` / `REQMOD`
@@ -136,7 +139,46 @@ Options-TTL: 3600
 | `400 Bad Request` | ICAP 请求格式错误 |
 | `405 Method Not Allowed` | 不支持的方法 |
 
-`X-Scan-Verdict` 请求头携带判定结果，供代理侧记录日志。
+**响应头：**
+
+| 头 | 说明 |
+|---|---|
+| `X-Scan-Verdict` | 判定结果（`clean` / `suspicious` / `malicious` / `error`） |
+| `X-Infection-Found` | 威胁详情（仅 403 响应） |
+| `Encapsulated` | `null-body=0`（204）或 `res-body=0`（403） |
+
+### Preview 模式（流式）
+
+调用方通过 `Preview: N` 头自行决定，无需服务端配置：
+
+| 调用方行为 | 服务端行为 |
+|---|---|
+| 发送 `Preview: 1024` | 读 1KB → 早期判定 → 命中直接返回 204/403；未命中回 `100 Continue` 继续接收 |
+| 不发送 `Preview` | 读完完整封装体 → 完整扫描 |
+
+**示例：调用方声明预览**
+
+```
+RESPMOD icap://server/respmod ICAP/1.0
+Preview: 1024
+Encapsulated: req-hdr=0, res-hdr=137, res-body=274
+[前 1024 字节]
+```
+
+**服务端早期命中：**
+
+```
+ICAP/1.0 403 Forbidden
+X-Infection-Found: Type=0; Resolution=2; Threat=xml.xxe.external_entity
+Encapsulated: res-body=0
+{"verdict":"Malicious","score":1.0,"threats":["xml.xxe.external_entity"]}
+```
+
+**服务端未命中，继续接收：**
+
+```
+ICAP/1.0 100 Continue
+```
 
 ### Squid 集成
 

@@ -117,6 +117,13 @@ pub struct ScanConfig {
     pub heuristic_entropy_threshold: f64,
     /// 启发式分析：最大允许字段值长度（字节）。超过则告警。
     pub heuristic_max_field_len: usize,
+    /// 流式接收：首次尝试判定的窗口大小（KB）。
+    /// 收到足够数据后即尝试判定，不等待完整文件。
+    pub stream_window_kb: usize,
+    /// 流式接收：是否允许早期判定。
+    /// `true`（默认）：收到足够数据就判定，命中即返回，不等待完整文件。
+    /// `false`：始终等待完整文件，确保不遗漏尾部威胁。
+    pub stream_early_verdict: bool,
 }
 
 impl Default for ScanConfig {
@@ -141,6 +148,8 @@ impl Default for ScanConfig {
             heuristic_max_nodes: 100_000,
             heuristic_entropy_threshold: 4.5,
             heuristic_max_field_len: 4096,
+            stream_window_kb: 64,
+            stream_early_verdict: true,
         }
     }
 }
