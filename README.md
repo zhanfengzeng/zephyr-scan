@@ -1,6 +1,6 @@
 <div align="center">
 
-# ZephyrScan
+# ⚡ ZephyrScan
 
 ### Content security scanning for gateways
 
@@ -9,33 +9,115 @@ Layered threat detection for structured documents and binaries — served over I
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml)
 
-[Quick Start](#quick-start) · [Signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures) · [Documentation](#documentation)
+[✨ Highlights](#-highlights) · [🧬 Detection](#-detection-layers) · [🎯 Coverage](#-threat-coverage) · [🚀 Quick Start](#-quick-start) · [🏗️ Architecture](#%EF%B8%8F-architecture)
 
 </div>
 
 ---
 
-## Highlights
+## 🤔 Why ZephyrScan
 
-- **Layered detection** — YARA rules, structural heuristics, ONNX inference, LLM analysis, optional sandbox
-- **Gateway native** — ICAP (RFC 3507) + HTTP, streaming scan with early verdict
-- **Binary aware** — PE/ELF heuristics, recursive archive unpacking (ZIP/TAR/GZIP/7z), VBA macros, PDF threats
-- **Fail-closed** — anything not explicitly clean is blocked
-- **Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
+Gateways are where untrusted content enters your network — email, web downloads, API uploads, integration traffic. Most scanners built for this job are signature-only engines from the 2000s: slow, blind to document-structure attacks, and bolted onto proxies with glue code.
 
-## Detection Layers
+ZephyrScan is a modern alternative, built for the gateway from the ground up:
+
+- **Speaks your protocols** — native ICAP (RFC 3507) and HTTP, no proxy software required
+- **Understands documents** — parses XML, HL7, and JSON to catch injection, entity attacks, and structural abuse that byte-matching misses
+- **Understands binaries too** — PE/ELF structure, archives, Office macros, PDF threats
+- **Never fails open** — errors, timeouts, and uncertainty all block
+
+## ✨ Highlights
+
+- **🧬 Layered detection** — YARA rules, structural heuristics, ONNX inference, LLM analysis, optional sandbox
+- **🔌 Gateway native** — ICAP + HTTP, streaming scan with early verdict
+- **📦 Binary aware** — PE/ELF heuristics, recursive archive unpacking (ZIP/TAR/GZIP/7z), VBA macros, PDF threats
+- **🛡️ Fail-closed** — anything not explicitly clean is blocked
+- **⚡ Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
+- **🔥 Hot-reload** — update YARA rules at runtime without restarting
+
+## 🧬 Detection Layers
 
 | Layer | Method | Speed | Catches |
 |---|---|---|---|
-| L1 | YARA rules | ms | Known threats |
-| L1.5 | Heuristics | ms | Structural anomalies, encoded content, VBA, PDF |
-| L2 | ONNX inference | ms | Variants, anomalies |
-| L3 | LLM analysis | s | Zero-days, social engineering |
-| L3 | Sandbox *(optional)* | min | Runtime behavior |
+| L1 | 📋 YARA rules | ms | Known threats, patterns |
+| L1.5 | 🔍 Heuristics | ms | Structural anomalies, encoded content, VBA, PDF |
+| L2 | 🧠 ONNX inference | ms | Variants, anomalies |
+| L3 | 💬 LLM analysis | s | Zero-days, social engineering |
+| L3 | 🧪 Sandbox *(optional)* | min | Runtime behavior |
 
 L1 + L1.5 on by default. L2 requires a model. L3 layers are optional.
 
-## Quick Start
+## 🎯 Threat Coverage
+
+| Format | Detected threats |
+|---|---|
+| **XML** | XXE (external entities), XSLT injection, XInclude, entity-expansion bombs, active content (`<script>`, `<object>`) |
+| **HL7 v2** | Field injection (SQL, shell), script smuggling, segment flooding |
+| **JSON** | Injection payloads, depth/size anomalies |
+| **PE / ELF** | Packing indicators, suspicious imports, RWX sections, overlay data |
+| **Archives** (ZIP/TAR/GZIP/7z) | Zip bombs, encrypted entries, deep nesting, compression-ratio abuse |
+| **Office** | VBA macros |
+| **PDF** | JavaScript, embedded files, launch actions |
+| **All** | EICAR, high-entropy obfuscation, control characters, oversized fields |
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart TB
+    subgraph C["🌐 Clients"]
+        direction LR
+        ICAPC["📡 ICAP Client<br/>Proxy · Gateway · Mail"]
+        HTTPC["🖥️ HTTP Client<br/>API · Service"]
+    end
+
+    subgraph Z["⚡ ZephyrScan"]
+        ICAPS["🔌 ICAP Server<br/>RFC 3507"]
+        HTTPS["🌐 HTTP API<br/>Scan · Management"]
+
+        subgraph P["🔍 Scan Pipeline"]
+            direction LR
+            PRE["Precheck"] --> PARSE["Parse"] --> AI["AI Analyze"] --> RULES["Rules"] --> HEUR["Heuristics"] --> VERDICT["Verdict"]
+        end
+
+        SIGS[("📚 Signatures")]
+        CACHE[("🗄️ Cache")]
+    end
+
+    EXT_AI["🧠 ONNX Runtime<br/>+ LLM + Sandbox"]
+    EXT_CACHE["🗃️ Redis / Database"]
+
+    ICAPC -->|RESPMOD / REQMOD| ICAPS
+    HTTPC -->|"POST /api/v1/scan"| HTTPS
+    ICAPS --> P
+    HTTPS --> P
+    RULES -.-> SIGS
+    VERDICT -.-> CACHE
+    AI -.-> EXT_AI
+    CACHE -.-> EXT_CACHE
+
+    classDef client fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
+    classDef front fill:#fff8e1,stroke:#f9a825,color:#e65100
+    classDef stage fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
+    classDef store fill:#f3e5f5,stroke:#6a1b9a,color:#4a148c
+    classDef ext fill:#fce4ec,stroke:#ad1457,color:#880e4f
+
+    class ICAPC,HTTPC client
+    class ICAPS,HTTPS front
+    class PRE,PARSE,AI,RULES,HEUR,VERDICT stage
+    class SIGS,CACHE store
+    class EXT_AI,EXT_CACHE ext
+```
+
+Each stage may append findings; the verdict stage fuses them into a final decision:
+
+| Verdict | Meaning |
+|---|---|
+| ✅ `clean` | No findings — safe to forward |
+| ⚠️ `suspicious` | Score in the suspect range — decide by policy |
+| 🚫 `malicious` | A single `critical` finding, or score at the block threshold |
+| ❌ `error` | Stage failure — always blocks (fail-closed) |
+
+## 🚀 Quick Start
 
 ```bash
 cargo build --release
@@ -61,7 +143,40 @@ curl -X POST http://localhost:8080/api/v1/scan \
 
 ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdict` from the JSON body.
 
-## Signatures
+## 📡 Interfaces
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Liveness probe |
+| GET | `/api/v1/status` | Engine status, loaded rule count, active backend |
+| POST | `/api/v1/scan` | Scan a raw payload (`Content-Type` drives format detection) |
+| POST | `/api/v1/rules/reload` | Hot-reload YARA rules from `rules_dir` |
+
+Management endpoints can be restricted with IP allowlists and API keys (`conf/acl.toml`).
+
+## 📊 Reporting
+
+Scan statistics via CLI (requires persistence storage — PostgreSQL, MySQL, or MongoDB):
+
+```bash
+zephyr-scan report              # last 24h summary
+zephyr-scan report --recent 50  # last 50 scans
+zephyr-scan report --json       # machine-readable output
+```
+
+## ⚡ Performance
+
+Measured on a release build with L1 rule matching (see [benchmark report](docs/benchmark.md)):
+
+| Metric | Value |
+|---|---|
+| 10 MB payload | 77 ms (p50) |
+| Throughput | 2,820 req/s (50 concurrent) |
+| Memory | 22.3 MB RSS |
+
+L2 inference and L3 analysis add overhead only when enabled.
+
+## 📚 Signatures
 
 Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — 760+ YARA rules, 3,000+ hashes.
 
@@ -70,9 +185,9 @@ Rules and hashes live in a separate repository — **[zephyr-scan-signatures](ht
 rules_dir = "./zephyr-scan-signatures/yara"
 ```
 
-Rules hot-reload automatically when files change.
+Rules hot-reload automatically when files change. Community rules can be imported with `scripts/import_rules.py`.
 
-## Configuration
+## ⚙️ Configuration
 
 ```
 conf/
@@ -93,21 +208,29 @@ ZEPHYR_SCAN__AI_ENABLED=true
 ZEPHYR_CACHE__ENABLED=true
 ```
 
-## Documentation
+## 🐳 Docker
+
+```bash
+docker compose up -d
+```
+
+Runs ZephyrScan (HTTP `:8080`, ICAP `:1344`) with a Redis cache, health-checked and restarted automatically.
+
+## 📖 Documentation
 
 | | |
 |---|---|
-| [Architecture](docs/architecture.md) | Pipeline, fail-closed design |
-| [API Reference](docs/api.md) | Scan and management endpoints |
-| [Deployment](docs/deployment.md) | Production setup, signature auto-update |
-| [Testing](docs/testing.md) | Test strategy and samples |
+| 🏗️ [Architecture](docs/architecture.md) | Pipeline, fail-closed design |
+| 🔌 [API Reference](docs/api.md) | Scan and management endpoints |
+| 🚀 [Deployment](docs/deployment.md) | Production setup, signature auto-update |
+| 🧪 [Testing](docs/testing.md) | Test strategy and samples |
 
-## Development
+## 🛠️ Development
 
 ```bash
 cargo test && cargo fmt && cargo clippy
 ```
 
-## License
+## 📄 License
 
 [Apache 2.0](LICENSE)
