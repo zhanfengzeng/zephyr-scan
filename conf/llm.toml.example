@@ -1,74 +1,76 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan LLM 配置                                ║
+# ║                     ZephyrScan LLM Configuration                          ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
-# ║ 通过主配置文件的 include 键引入：                                        ║
-# ║   include = ["llm.toml"]                                                ║
+# ║ Include from main config:                                                ║
+# ║   include = ["llm.toml"]                                                 ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
 
 [llm]
 
-# L3 总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启 L3 LLM 分析（慢，秒级延迟）
-#     false  —— 跳过 L3，仅 L1 + L2
-#   默认值: false
-#   说明: 可选启用，用于模式匹配无法捕获的零日威胁和社会工程
+# L3 master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable L3 LLM analysis (slow, seconds latency)
+#     false  — Skip L3, rely only on L1 + L2
+#   Default: false
+#   Note:    Optional; for zero-day threats and social engineering
+#            that pattern matching cannot catch
 enabled = false
 
-# API 端点
-#   类型: 字符串（URL）
-#   格式: 任何兼容 OpenAI 的 chat-completions 端点
-#   默认值: "https://api.openai.com/v1/chat/completions"
-#   示例:
+# API endpoint
+#   Type:    String (URL)
+#   Format:  Any OpenAI-compatible chat-completions endpoint
+#   Default: "https://api.openai.com/v1/chat/completions"
+#   Examples:
 #     OpenAI:      "https://api.openai.com/v1/chat/completions"
 #     Azure:       "https://<resource>.openai.azure.com/openai/deployments/<model>/chat/completions"
-#     本地:        "http://127.0.0.1:11434/v1/chat/completions"  (Ollama)
+#     Local:       "http://127.0.0.1:11434/v1/chat/completions"  (Ollama)
 #     DeepSeek:    "https://api.deepseek.com/v1/chat/completions"
 endpoint = "https://api.openai.com/v1/chat/completions"
 
-# API 密钥
-#   类型: 字符串
-#   默认值: ""（空）
-#   说明: 强烈建议使用环境变量 ZEPHYR_LLM__API_KEY，而非写入配置文件
-#        环境变量不会泄露到版本控制系统
+# API key
+#   Type:    String
+#   Default: "" (empty)
+#   Note:    Strongly recommended to use ZEPHYR_LLM__API_KEY env var
+#            instead of writing the key in this file
 api_key = ""
 
-# 模型名
-#   类型: 字符串
-#   默认值: "gpt-4o-mini"
-#   示例:
+# Model name
+#   Type:    String
+#   Default: "gpt-4o-mini"
+#   Examples:
 #     OpenAI:      "gpt-4o-mini" / "gpt-4o"
 #     DeepSeek:    "deepseek-chat"
-#     本地:        "qwen2.5:7b" / "llama3.1:8b"
+#     Local:       "qwen2.5:7b" / "llama3.1:8b"
 model = "gpt-4o-mini"
 
-# 请求超时
-#   类型: 整数
-#   单位: 秒
-#   范围: 1 ~ 无上限
-#   默认值: 30
-#   说明: LLM 推理较慢，建议不低于 10 秒
+# Request timeout
+#   Type:    Integer
+#   Unit:    Seconds
+#   Range:   1 ~ unlimited
+#   Default: 30
+#   Note:    LLM inference is slow; recommend at least 10 seconds
 timeout_secs = 30
 
-# 发送给模型的最大字符数
-#   类型: 整数
-#   范围: 1 ~ 无上限
-#   默认值: 8000
-#   说明: 超过此值的载荷会被截断后发送，控制 token 消耗
-#   推荐:
-#     小文档:     4000
-#     一般场景:   8000
-#     大文档:     16000
+# Maximum characters sent to model
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 8000
+#   Note:    Payloads exceeding this are truncated before sending,
+#            controlling token consumption
+#   Recommend:
+#     Small documents:  4000
+#     General:          8000
+#     Large documents:  16000
 max_input_chars = 8000
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  配置示例
+#  Configuration Examples
 # ═══════════════════════════════════════════════════════════════════════════
 
-# ─── 示例 1: OpenAI ────────────────────────────────────────────────────────
+# ─── Example 1: OpenAI ─────────────────────────────────────────────────────
 # [llm]
 # enabled = true
 # endpoint = "https://api.openai.com/v1/chat/completions"
@@ -76,7 +78,7 @@ max_input_chars = 8000
 # timeout_secs = 30
 # max_input_chars = 8000
 
-# ─── 示例 2: 本地 Ollama ───────────────────────────────────────────────────
+# ─── Example 2: Local Ollama ───────────────────────────────────────────────
 # [llm]
 # enabled = true
 # endpoint = "http://127.0.0.1:11434/v1/chat/completions"
@@ -84,7 +86,7 @@ max_input_chars = 8000
 # timeout_secs = 60
 # max_input_chars = 4000
 
-# ─── 示例 3: DeepSeek ──────────────────────────────────────────────────────
+# ─── Example 3: DeepSeek ───────────────────────────────────────────────────
 # [llm]
 # enabled = true
 # endpoint = "https://api.deepseek.com/v1/chat/completions"

@@ -1,67 +1,70 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan 配置示例                                ║
+# ║                     ZephyrScan Configuration Example                      ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
-# ║ 复制为 conf/zephyrscan.toml 并按需调整。此处显示的每个值都是内置默认值，║
-# ║ 因此空文件也是有效的。                                                  ║
-# ║                                                                        ║
-# ║ 配置文件结构：                                                          ║
-# ║   conf/                                                                ║
-# ║   ├── zephyrscan.toml.example   ← 本文件（服务器 + 引入其他配置）        ║
-# ║   ├── scan.toml.example         ← 扫描管线配置                         ║
-# ║   ├── llm.toml.example          ← LLM 分析配置                         ║
-# ║   ├── cache.toml.example        ← 缓存配置                             ║
-# ║   └── logging.toml.example      ← 日志配置                             ║
-# ║                                                                        ║
-# ║ 使用方式：                                                              ║
-# ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                  ║
-# ║   cp conf/scan.toml.example       conf/scan.toml                        ║
-# ║   cp conf/llm.toml.example        conf/llm.toml                         ║
-# ║   cp conf/cache.toml.example      conf/cache.toml                       ║
-# ║   cp conf/logging.toml.example    conf/logging.toml                     ║
-# ║                                                                        ║
-# ║ 优先级（从低到高）：                                                    ║
-# ║   1. 引入的外部配置文件                                                 ║
-# ║   2. 本文件                                                             ║
-# ║   3. 环境变量（前缀 ZEPHYR_，__ 表示嵌套）                              ║
-# ║      例如：ZEPHYR_SCAN__MAX_BODY_BYTES=1048576                         ║
+# ║ Copy to conf/zephyrscan.toml and adjust. All values shown are built-in   ║
+# ║ defaults, so an empty file is also valid.                                ║
+# ║                                                                          ║
+# ║ Config file structure:                                                   ║
+# ║   conf/                                                                  ║
+# ║   ├── zephyrscan.toml.example   ← This file (server + includes)          ║
+# ║   ├── scan.toml.example         ← Scan pipeline config                   ║
+# ║   ├── llm.toml.example          ← LLM analysis config                    ║
+# ║   ├── cache.toml.example        ← Cache config                           ║
+# ║   ├── logging.toml.example      ← Logging config                         ║
+# ║   └── report.toml.example       ← Reporting config                       ║
+# ║                                                                          ║
+# ║ Usage:                                                                   ║
+# ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                    ║
+# ║   cp conf/scan.toml.example       conf/scan.toml                          ║
+# ║   cp conf/llm.toml.example        conf/llm.toml                           ║
+# ║   cp conf/cache.toml.example      conf/cache.toml                         ║
+# ║   cp conf/logging.toml.example    conf/logging.toml                       ║
+# ║   cp conf/report.toml.example     conf/report.toml                        ║
+# ║                                                                          ║
+# ║ Precedence (lowest to highest):                                          ║
+# ║   1. Included config files                                               ║
+# ║   2. This file                                                           ║
+# ║   3. Environment variables (prefix ZEPHYR_, __ for nesting)              ║
+# ║      Example: ZEPHYR_SCAN__MAX_BODY_BYTES=1048576                       ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
-# 引入外部配置文件
-#   类型: 字符串数组
-#   格式: 相对路径（相对于本文件）或绝对路径
-#   说明: 引入的文件优先级低于本文件 —— 本文件中的同名键会覆盖引入文件
+# Include external config files
+#   Type:    String array
+#   Format:  Relative path (relative to this file) or absolute path
+#   Note:    Included files have lower precedence — keys in this file
+#            override included files
 include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  服务器 —— 网络监听器
+#  Server — Network Listeners
 # ═══════════════════════════════════════════════════════════════════════════
 [server]
 
-# HTTP 扫描 + 管理 API 绑定地址
-#   类型: 字符串
-#   格式: "IP:端口"
-#   默认值: "0.0.0.0:8080"
-#   示例:
-#     监听所有网卡:     "0.0.0.0:8080"
-#     仅本地:           "127.0.0.1:8080"
-#     指定网卡:         "192.168.1.100:8080"
+# HTTP scan + management API bind address
+#   Type:    String
+#   Format:  "IP:PORT"
+#   Default: "0.0.0.0:8080"
+#   Examples:
+#     All interfaces:  "0.0.0.0:8080"
+#     Localhost only:  "127.0.0.1:8080"
+#     Specific NIC:    "192.168.1.100:8080"
 http_addr = "0.0.0.0:8080"
 
-# ICAP 监听器绑定地址
-#   类型: 字符串
-#   格式: "IP:端口"
-#   默认值: "0.0.0.0:1344"
-#   说明: 用于 Squid 等 ICAP 兼容代理集成
-#   示例:
-#     监听所有网卡:     "0.0.0.0:1344"
-#     仅本地:           "127.0.0.1:1344"
+# ICAP listener bind address
+#   Type:    String
+#   Format:  "IP:PORT"
+#   Default: "0.0.0.0:1344"
+#   Note:    For integration with ICAP-compatible proxies (e.g. Squid)
+#   Examples:
+#     All interfaces:  "0.0.0.0:1344"
+#     Localhost only:  "127.0.0.1:1344"
 icap_addr = "0.0.0.0:1344"
 
-# 最大并发在途扫描数
-#   类型: 整数
-#   范围: 1 ~ 无上限
-#   默认值: 256
-#   说明: 超过上限的请求排队等待，防止内存耗尽
-#   推荐: CPU 核数 × 4 ~ CPU 核数 × 8
+# Maximum concurrent in-flight scans
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 256
+#   Note:    Requests above this limit queue, preventing memory exhaustion
+#   Recommend: CPU cores × 4 ~ CPU cores × 8
 max_concurrency = 256

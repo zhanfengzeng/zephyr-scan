@@ -1,14 +1,15 @@
-//! 阶段 5 —— 判定融合。
+//! Stage 5 — Verdict fusion.
 //!
-//! 将所有引擎的发现融合为一个决策。策略刻意保守：**故障关闭**。
-//! 任何非明确 clean 的结果都拦截。
+//! Fuses findings from all engines into a single decision. The policy is
+//! deliberately conservative: **fail-closed**. Anything not explicitly clean
+//! blocks.
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::ScanConfig;
 use crate::pipeline::Finding;
 
-/// 单条 [`Finding`] 的严重程度。
+/// Severity of a single [`Finding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -17,38 +18,38 @@ pub enum Severity {
     Critical,
 }
 
-/// 载荷的最终决策。
+/// Final decision for a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
-    /// 没有引擎上报任何可操作的发现。
+    /// No engine raised anything actionable.
     Clean,
-    /// 有些可疑但未达到拦截阈值。
+    /// Something looked off, below the block threshold.
     Suspicious,
-    /// 确认恶意 —— 拦截。
+    /// Confirmed malicious — block.
     Malicious,
-    /// 管线自身出错 —— 拦截（故障关闭）。
+    /// The pipeline itself failed — block (fail-closed).
     Error,
 }
 
-/// 将发现融合为判定加置信度分数。
+/// Fuse findings into a verdict plus a confidence score.
 ///
-/// 评分：每条发现按严重程度贡献权重，总和限制在 `0.0..=1.0`。
-/// 结果阶梯可预测：
+/// Scoring: each finding contributes a weight by severity, total clamped to
+/// `0.0..=1.0`. The resulting ladder is predictable:
 ///
-/// | 发现 | 分数 | 判定（默认阈值） |
+/// | Findings | Score | Verdict (default thresholds) |
 /// |---|---|---|
 /// | 1 × info | 0.1 | clean |
 /// | 3 × info | 0.3 | suspicious |
 /// | 1 × warn | 0.4 | suspicious |
 /// | 2 × warn | 0.8 | malicious |
-/// | 1 × critical | 1.0 | malicious（短路） |
+/// | 1 × critical | 1.0 | malicious (short-circuit) |
 pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
     if findings.is_empty() {
         return (Verdict::Clean, 0.0);
     }
 
-    // 单条 critical 发现具有决定性，无论分数如何。
+    // A single critical finding is decisive regardless of score.
     if findings.iter().any(|f| f.severity == Severity::Critical) {
         return (Verdict::Malicious, 1.0);
     }

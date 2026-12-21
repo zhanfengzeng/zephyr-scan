@@ -1,115 +1,112 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan 缓存配置                                 ║
+# ║                     ZephyrScan Cache Configuration                        ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
-# ║ 通过主配置文件的 include 键引入：                                        ║
-# ║   include = ["cache.toml"]                                              ║
+# ║ Include from main config:                                                ║
+# ║   include = ["cache.toml"]                                               ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  缓存总开关
+#  Cache Master Switch
 # ═══════════════════════════════════════════════════════════════════════════
 [cache]
 
-# 缓存总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启多级缓存（推荐）
-#     false  —— 关闭缓存，每次请求都重新扫描
-#   默认值: false
-#   说明: 缓存是性能优化，非正确性依赖。关闭不影响扫描结果
-#        开启后查询顺序: Redis（L1）-> 持久化（L2）-> 引擎（L3）
+# Cache master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable multi-level cache (recommended)
+#     false  — Disable cache, every request triggers a fresh scan
+#   Default: false
+#   Note:    Cache is a performance optimization, not a correctness dependency.
+#            Disabling does not affect scan results.
+#            Query order: Redis (L1) -> Persistence (L2) -> Engine (L3)
 enabled = false
 
-# 键前缀
-#   类型: 字符串
-#   默认值: "zephyr"
-#   说明: 多个部署共享一个 Redis 时，用不同前缀隔离
-#   示例:
-#     单实例:     "zephyr"
-#     多实例:     "zephyr-prod" / "zephyr-staging" / "zephyr-dev"
+# Key prefix
+#   Type:    String
+#   Default: "zephyr"
+#   Note:    Multiple deployments sharing one Redis use different prefixes
+#   Examples:
+#     Single instance:  "zephyr"
+#     Multiple:         "zephyr-prod" / "zephyr-staging" / "zephyr-dev"
 key_prefix = "zephyr"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  L1 —— Redis 缓存
+#  L1 — Redis Cache
 # ═══════════════════════════════════════════════════════════════════════════
 [cache.redis]
 
-# Redis 连接字符串
-#   类型: 字符串（URL）
-#   格式: redis://[user:password@]host:port[/database]
-#   默认值: "redis://127.0.0.1:6379"
-#   示例:
-#     本地无密码:     "redis://127.0.0.1:6379"
-#     本地有密码:     "redis://:password@127.0.0.1:6379"
-#     远程服务器:     "redis://redis.example.com:6379"
-#     带数据库编号:   "redis://127.0.0.1:6379/2"
-#     带用户名密码:   "redis://user:password@127.0.0.1:6379"
-#     Sentinel 模式:  "redis+sentinel://host:26379/mymaster"
+# Redis connection string
+#   Type:    String (URL)
+#   Format:  redis://[user:password@]host:port[/database]
+#   Default: "redis://127.0.0.1:6379"
+#   Examples:
+#     Local no password:  "redis://127.0.0.1:6379"
+#     Local with pass:    "redis://:password@127.0.0.1:6379"
+#     Remote server:      "redis://redis.example.com:6379"
+#     With database:      "redis://127.0.0.1:6379/2"
+#     User + password:    "redis://user:password@127.0.0.1:6379"
 url = "redis://127.0.0.1:6379"
 
-# 缓存条目有效期
-#   类型: 整数
-#   单位: 秒
-#   范围: 0 ~ 无上限（0 表示永不过期）
-#   默认值: 3600
-#   说明: 过期后条目自动删除，下次请求重新扫描
-#   推荐:
-#     高频更新:   300  (5 分钟)
-#     一般场景:   3600 (1 小时)
-#     低频更新:   86400 (1 天)
+# Cache entry TTL
+#   Type:    Integer
+#   Unit:    Seconds
+#   Range:   0 ~ unlimited (0 = never expire)
+#   Default: 3600
+#   Note:    Expired entries are automatically removed; next request rescans
+#   Recommend:
+#     High churn:  300  (5 minutes)
+#     General:     3600 (1 hour)
+#     Low churn:   86400 (1 day)
 ttl_secs = 3600
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  L2 —— 持久化存储（可选）
-#  取消注释以启用。后端类型三选一："postgres"、"mysql" 或 "mongodb"
+#  L2 — Persistence Store (Optional)
+#  Uncomment to enable. Backend type: "postgres", "mysql", or "mongodb"
 # ═══════════════════════════════════════════════════════════════════════════
 #
 # [cache.persistence]
 #
-# # 后端类型
-# #   类型: 字符串
-# #   可选值: "postgres" / "mysql" / "mongodb"
-# #   默认值: "postgres"
+# # Backend type
+# #   Type:    String
+# #   Values:  "postgres" / "mysql" / "mongodb"
+# #   Default: "postgres"
 # type = "postgres"
 #
-# # 连接字符串
-# #   类型: 字符串（URL）
-# #   格式:
+# # Connection string
+# #   Type:    String (URL)
+# #   Formats:
 # #     postgres: "postgres://user:pass@host:port/database"
 # #     mysql:    "mysql://user:pass@host:port/database"
 # #     mongodb:  "mongodb://user:pass@host:port/database"
-# #   示例:
-# #     PostgreSQL 本地: "postgres://zephyr:password@localhost:5432/zephyr"
-# #     MySQL 本地:      "mysql://zephyr:password@localhost:3306/zephyr"
-# #     MongoDB 本地:    "mongodb://zephyr:password@localhost:27017/zephyr"
 # url = "postgres://user:pass@localhost/zephyr"
 #
-# # 表名（关系型）或集合名（MongoDB）
-# #   类型: 字符串
-# #   默认值: "scan_cache"
-# #   说明: 首次使用时自动创建
+# # Table name (relational) or collection name (MongoDB)
+# #   Type:    String
+# #   Default: "scan_cache"
+# #   Note:    Created automatically on first use
 # table = "scan_cache"
 #
-# # 条目有效期
-# #   类型: 整数
-# #   单位: 秒
-# #   范围: 0 ~ 无上限（0 表示永不过期）
-# #   默认值: 0
-# #   说明: 持久化层通常设置较长或永不过期，由 L1 Redis 控制短周期缓存
-# #   推荐:
-# #     一般场景:   0（永不过期）
-# #     定期清理:   604800 (7 天)
+# # Entry TTL
+# #   Type:    Integer
+# #   Unit:    Seconds
+# #   Range:   0 ~ unlimited (0 = never expire)
+# #   Default: 0
+# #   Note:    Persistence layer typically uses long or no TTL; L1 Redis
+# #            handles short-term caching
+# #   Recommend:
+# #     General:      0 (never expire)
+# #     Periodic cleanup: 604800 (7 days)
 # ttl_secs = 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  配置示例
+#  Configuration Examples
 # ═══════════════════════════════════════════════════════════════════════════
 
-# ─── 示例 1: 仅 Redis 缓存 ─────────────────────────────────────────────────
+# ─── Example 1: Redis only ─────────────────────────────────────────────────
 # [cache]
 # enabled = true
 # key_prefix = "zephyr"
@@ -118,7 +115,7 @@ ttl_secs = 3600
 # url = "redis://127.0.0.1:6379"
 # ttl_secs = 3600
 
-# ─── 示例 2: Redis + PostgreSQL 两级缓存 ───────────────────────────────────
+# ─── Example 2: Redis + PostgreSQL ─────────────────────────────────────────
 # [cache]
 # enabled = true
 # key_prefix = "zephyr"
@@ -133,7 +130,7 @@ ttl_secs = 3600
 # table = "scan_cache"
 # ttl_secs = 0
 
-# ─── 示例 3: Redis + MongoDB 两级缓存 ──────────────────────────────────────
+# ─── Example 3: Redis + MongoDB ────────────────────────────────────────────
 # [cache]
 # enabled = true
 # key_prefix = "zephyr"
@@ -148,13 +145,13 @@ ttl_secs = 3600
 # table = "scan_cache"
 # ttl_secs = 0
 
-# ─── 示例 4: 多实例共享 Redis ──────────────────────────────────────────────
-# 实例 A:
+# ─── Example 4: Multiple instances sharing Redis ───────────────────────────
+# Instance A:
 #   [cache]
 #   enabled = true
 #   key_prefix = "zephyr-prod"
 #
-# 实例 B:
+# Instance B:
 #   [cache]
 #   enabled = true
 #   key_prefix = "zephyr-staging"

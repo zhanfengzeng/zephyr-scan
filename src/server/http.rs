@@ -1,14 +1,14 @@
-//! HTTP 扫描 API 和管理端点。
+//! HTTP scan API and management endpoints.
 //!
-//! | 方法 | 路径                    | 用途                                  |
+//! | Method | Path                    | Purpose                                  |
 //! |--------|-------------------------|------------------------------------------|
-//! | GET    | `/health`               | 存活探针                           |
-//! | GET    | `/api/v1/status`        | 引擎状态和已加载规则数      |
-//! | POST   | `/api/v1/scan`          | 扫描原始载荷                       |
-//! | POST   | `/api/v1/rules/reload`  | 热重载 YARA 规则            |
-//! | GET    | `/api/v1/report/summary`| 扫描汇总统计（需启用）   |
-//! | GET    | `/api/v1/report/recent` | 最近扫描记录（需启用）   |
-//! | GET    | `/api/v1/report/trend`  | 趋势数据（需启用）        |
+//! | GET    | `/health`               | Liveness probe                           |
+//! | GET    | `/api/v1/status`        | Engine status and loaded rule count      |
+//! | POST   | `/api/v1/scan`          | Scan a raw payload                       |
+//! | POST   | `/api/v1/rules/reload`  | Hot-reload YARA rules                    |
+//! | GET    | `/api/v1/report/summary`| Scan summary stats (requires enable)     |
+//! | GET    | `/api/v1/report/recent` | Recent scan records (requires enable)    |
+//! | GET    | `/api/v1/report/trend`  | Trend data (requires enable)             |
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -24,7 +24,7 @@ use crate::pipeline::{self, ScanReport, ScanRequest, Source};
 use crate::report;
 use crate::server::AppState;
 
-/// 构建 HTTP 路由器。
+/// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;
 
@@ -34,7 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/scan", post(scan))
         .route("/api/v1/rules/reload", post(rules_reload));
 
-    // 报表 API —— 仅在 report.api_enabled = true 时注册。
+    // Report API — only registered when report.api_enabled = true.
     if state.settings.report.api_enabled {
         router = router
             .route("/api/v1/report/summary", get(report_summary))
@@ -64,17 +64,18 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-/// 扫描原始请求体。
+/// Scan the raw request body.
 ///
-/// 支持流式接收：调用方可用 `Transfer-Encoding: chunked` 或
-/// `Content-Length`，服务端透明处理。
+/// Supports streaming reception: callers may use `Transfer-Encoding: chunked`
+/// or `Content-Length`; the server handles both transparently.
 ///
-/// 流式行为（由 `scan.stream_early_verdict` 控制）：
-/// - `true`（默认）：收到 `stream_window_kb` 数据后尝试早期判定，
-///   命中即返回，不等待完整文件。
-/// - `false`：始终等待完整文件。
+/// Streaming behavior (controlled by `scan.stream_early_verdict`):
+/// - `true` (default): attempt an early verdict once `stream_window_kb`
+///   of data has arrived; on a hit, return immediately without waiting
+///   for the complete file.
+/// - `false`: always wait for the complete file.
 ///
-/// 拦截判定仍以 `200` 返回，判定在 JSON 中。
+/// Blocking verdicts are still returned with `200`; the verdict is in the JSON.
 async fn scan(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -87,10 +88,10 @@ async fn scan(
 
     let cfg = &state.settings.scan;
 
-    // 流式读取：边收边判定。
+    // Streaming read: scan as data arrives.
     let (body_bytes, early_report) = read_body_streaming(body, cfg).await;
 
-    // 早期判定命中 —— 直接返回，不处理完整文件。
+    // Early verdict hit — return directly without processing the full file.
     if let Some(report) = early_report {
         tracing::info!(
             id = %report.id,
@@ -98,25 +99,25 @@ async fn scan(
             score = report.score,
             findings = report.findings.len(),
             bytes = body_bytes.len(),
-            "HTTP 流式早期判定命中"
+            "HTTP streaming early verdict hit"
         );
         return Json(report).into_response();
     }
 
     let req = ScanRequest::new(Source::Http, content_type, Bytes::from(body_bytes));
 
-    // 缓存查找。任何缓存错误都不致命 —— 回退到扫描。
+    // Cache lookup. Any cache error is non-fatal — fall back to scanning.
     let key = cache::key_for(&state.settings.cache.key_prefix, &req.body);
     let payload_hash = cache::hash_payload(&req.body);
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
-            tracing::debug!(id = %req.id, "缓存命中");
+            tracing::debug!(id = %req.id, "cache hit");
             report.cached = true;
             return Json(report).into_response();
         }
     }
 
-    // L3 LLM 分析可选且慢；只有深度路径执行网络 I/O。
+    // L3 LLM analysis is optional and slow; only the deep path does network I/O.
     let report = if state.settings.llm.enabled {
         pipeline::run_deep(&req, &state.settings.scan, &state.settings.llm).await
     } else {
@@ -130,7 +131,7 @@ async fn scan(
         findings = report.findings.len(),
         bytes = req.len(),
         elapsed_ms = report.elapsed_ms,
-        "扫描完成"
+        "scan completed"
     );
 
     if state.cache.is_enabled() {
@@ -141,12 +142,14 @@ async fn scan(
     Json(report).into_response()
 }
 
-/// 流式读取请求体，支持早期判定。
+/// Read the request body in streaming fashion, supporting early verdicts.
 ///
-/// 边收边扫：收到 `stream_window_kb` 数据后尝试早期判定。
-/// 命中即返回（不读完剩余）；未命中则继续接收完整文件。
+/// Scans as data arrives: attempts an early verdict once `stream_window_kb`
+/// of data has been received. On a hit, returns immediately (without
+/// reading the rest); on a miss, continues receiving the full file.
 ///
-/// 返回 `(完整载荷, 早期判定结果)`。早期判定命中时，载荷可能不完整。
+/// Returns `(full_payload, early_verdict)`. When an early verdict hits,
+/// the payload may be incomplete.
 async fn read_body_streaming(
     body: axum::body::Body,
     cfg: &crate::config::ScanConfig,
@@ -156,7 +159,7 @@ async fn read_body_streaming(
     let window_size = cfg.stream_window_kb * 1024;
     let max_bytes = cfg.max_body_bytes;
 
-    // 收集器：边收边扫。
+    // Collector: scan as data arrives.
     let mut buf = Vec::new();
     let mut stream = body.into_data_stream();
 
@@ -168,12 +171,12 @@ async fn read_body_streaming(
 
         buf.extend_from_slice(&chunk);
 
-        // 大小限制
+        // Size limit
         if buf.len() > max_bytes {
             break;
         }
 
-        // 早期判定：收到足够数据后尝试。
+        // Early verdict: attempt once enough data has arrived.
         if cfg.stream_early_verdict && buf.len() >= window_size && !buf.is_empty() {
             let req = ScanRequest::new(
                 Source::Http,
@@ -190,8 +193,8 @@ async fn read_body_streaming(
     (buf, None)
 }
 
-/// 将 [`ScanReport`] 转换为 HTTP 状态码，供偏好状态码信号
-/// 而非检查响应体的调用方使用。
+/// Convert a [`ScanReport`] to an HTTP status code, for callers that
+/// prefer a status-code signal over inspecting the response body.
 pub fn status_for(report: &ScanReport) -> StatusCode {
     if report.is_blocking() {
         StatusCode::FORBIDDEN
@@ -200,22 +203,23 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
     }
 }
 
-/// 热重载 YARA 规则。
+/// Hot-reload YARA rules.
 ///
-/// 从 `scan.rules_dir` 重新编译规则。编译失败时保留旧引擎不变 ——
-/// 更新绝不能削弱现有防护。
+/// Recompiles rules from `scan.rules_dir`. On compilation failure the
+/// old engine is preserved unchanged — an update must never weaken
+/// existing protection.
 async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
     let dir = state.settings.scan.rules_dir.clone();
     match pipeline::rules::reload_global(&dir) {
         Ok(count) => {
-            tracing::info!(rules = count, dir = %dir.display(), "规则引擎已热重载");
+            tracing::info!(rules = count, dir = %dir.display(), "rule engine hot-reloaded");
             (
                 StatusCode::OK,
                 Json(json!({ "status": "ok", "rules_loaded": count })),
             )
         }
         Err(err) => {
-            tracing::error!(error = %err, dir = %dir.display(), "规则重载失败，保留旧引擎");
+            tracing::error!(error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "status": "error", "message": err.to_string() })),
@@ -224,23 +228,23 @@ async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-// ─── 报表 API ─────────────────────────────────────────────────────────
+// ─── Report API ───────────────────────────────────────────────────────
 
-/// 报表查询参数。
+/// Report query parameters.
 #[derive(Deserialize)]
 struct ReportQuery {
-    /// 起始时间（ISO 8601）。
+    /// Start time (ISO 8601).
     #[serde(default)]
     from: Option<String>,
-    /// 结束时间（ISO 8601）。
+    /// End time (ISO 8601).
     #[serde(default)]
     to: Option<String>,
-    /// 返回记录数上限。
+    /// Maximum number of records to return.
     #[serde(default)]
     limit: Option<usize>,
 }
 
-/// 默认时间范围：最近 24 小时。
+/// Default time range: last 24 hours.
 fn default_time_range(from: &Option<String>, to: &Option<String>) -> (String, String) {
     let now = chrono::Utc::now();
     let default_from = (now - chrono::Duration::hours(24)).to_rfc3339();
@@ -251,7 +255,7 @@ fn default_time_range(from: &Option<String>, to: &Option<String>) -> (String, St
     )
 }
 
-/// 打开报表数据库。
+/// Open the report database.
 async fn open_report_store(state: &AppState) -> Result<report::store::ReportStore, StatusCode> {
     let persistence = state
         .settings
@@ -265,7 +269,7 @@ async fn open_report_store(state: &AppState) -> Result<report::store::ReportStor
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// 扫描汇总统计。
+/// Scan summary statistics.
 async fn report_summary(
     State(state): State<AppState>,
     Query(query): Query<ReportQuery>,
@@ -277,7 +281,7 @@ async fn report_summary(
         Err(status) => {
             return (
                 status,
-                Json(json!({ "error": "报表数据库不可用" })),
+                Json(json!({ "error": "report database unavailable" })),
             )
                 .into_response();
         }
@@ -286,7 +290,7 @@ async fn report_summary(
     match store.summary(&from, &to).await {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => {
-            tracing::error!(error = %err, "报表查询失败");
+            tracing::error!(error = %err, "report query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": err.to_string() })),
@@ -296,7 +300,7 @@ async fn report_summary(
     }
 }
 
-/// 最近扫描记录。
+/// Recent scan records.
 async fn report_recent(
     State(state): State<AppState>,
     Query(query): Query<ReportQuery>,
@@ -308,7 +312,7 @@ async fn report_recent(
         Err(status) => {
             return (
                 status,
-                Json(json!({ "error": "报表数据库不可用" })),
+                Json(json!({ "error": "report database unavailable" })),
             )
                 .into_response();
         }
@@ -317,7 +321,7 @@ async fn report_recent(
     match store.recent_scans(limit).await {
         Ok(records) => Json(records).into_response(),
         Err(err) => {
-            tracing::error!(error = %err, "报表查询失败");
+            tracing::error!(error = %err, "report query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": err.to_string() })),
@@ -327,7 +331,7 @@ async fn report_recent(
     }
 }
 
-/// 趋势数据（按小时）。
+/// Trend data (hourly).
 async fn report_trend(
     State(state): State<AppState>,
     Query(query): Query<ReportQuery>,
@@ -339,7 +343,7 @@ async fn report_trend(
         Err(status) => {
             return (
                 status,
-                Json(json!({ "error": "报表数据库不可用" })),
+                Json(json!({ "error": "report database unavailable" })),
             )
                 .into_response();
         }
@@ -348,7 +352,7 @@ async fn report_trend(
     match store.hourly_trend(&from, &to).await {
         Ok(points) => Json(points).into_response(),
         Err(err) => {
-            tracing::error!(error = %err, "报表查询失败");
+            tracing::error!(error = %err, "report query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": err.to_string() })),

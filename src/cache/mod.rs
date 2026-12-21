@@ -1,14 +1,16 @@
-//! 多级扫描结果缓存。
+//! Multi-level scan result cache.
 //!
-//! 读取路径：**Redis（L1）→ 持久化存储（L2）→ 扫描引擎（L3）**。
+//! Read path: **Redis (L1) → Persistence store (L2) → Scan engine (L3)**.
 //!
-//! L2 命中时回填 L1，让下次请求从 Redis 返回。写入到两层；
-//! 写失败只记日志并忽略 —— 缓存是优化，绝非正确性依赖。
+//! On an L2 hit, the entry is backfilled to L1 so the next request returns
+//! from Redis. Writes fan out to both layers; write failures are logged
+//! and swallowed — cache is an optimization, never a correctness dependency.
 //!
-//! # 哈希
+//! # Hashing
 //!
-//! 缓存键是载荷的 SHA-256。完整哈希随报告一起存储并在读取时校验，
-//! 所以哈希碰撞无法返回为不同内容计算的判定。
+//! Cache keys are SHA-256 of the payload. The full hash is stored with the
+//! report and verified on read, so a hash collision cannot return a verdict
+//! computed for different content.
 
 pub mod mongo;
 pub mod redis;
@@ -24,19 +26,19 @@ use sha2::{Digest, Sha256};
 use crate::pipeline::ScanReport;
 use crate::Result;
 
-/// 缓存的扫描结果。
+/// A cached scan result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedEntry {
-    /// 载荷的 SHA-256。读取时校验以检测碰撞。
+    /// SHA-256 of the payload. Verified on read to detect collisions.
     pub payload_hash: String,
-    /// 扫描报告。
+    /// The scan report.
     pub report: ScanReport,
-    /// 此条目的写入时间。
+    /// When this entry was written.
     pub created_at: DateTime<Utc>,
 }
 
 impl CachedEntry {
-    /// 为新计算的报告构建条目。
+    /// Build an entry for a freshly computed report.
     pub fn new(payload_hash: String, report: ScanReport) -> Self {
         Self {
             payload_hash,
@@ -46,31 +48,31 @@ impl CachedEntry {
     }
 }
 
-/// 缓存存储后端。
+/// A cache storage backend.
 #[async_trait]
 pub trait CacheStore: Send + Sync {
-    /// 按键获取条目。未命中返回 `None`。
+    /// Get an entry by key. Returns `None` on miss.
     async fn get(&self, key: &str) -> Result<Option<CachedEntry>>;
 
-    /// 存储条目。
+    /// Store an entry.
     async fn set(&self, key: &str, entry: &CachedEntry) -> Result<()>;
 
-    /// 后端名称，供日志使用。
+    /// Backend name for logging.
     fn name(&self) -> &str;
 }
 
-/// 多级缓存管理器。
+/// Multi-level cache manager.
 ///
-/// 读取走 L1 → L2，L2 命中时回填 L1。写入扇出到两层。
+/// Reads go L1 → L2; on L2 hit, backfills L1. Writes fan out to both layers.
 pub struct CacheManager {
     redis: Option<Arc<dyn CacheStore>>,
     persistence: Option<Arc<dyn CacheStore>>,
 }
 
 impl CacheManager {
-    /// 从配置的层构建管理器。
+    /// Build a manager from the configured layers.
     ///
-    /// 任一层都可缺失；两层都无的管理器是空操作。
+    /// Either layer may be absent; a manager with both absent is a no-op.
     pub fn new(
         redis: Option<Arc<dyn CacheStore>>,
         persistence: Option<Arc<dyn CacheStore>>,
@@ -78,22 +80,22 @@ impl CacheManager {
         Self { redis, persistence }
     }
 
-    /// 无层的管理器 —— 每次读取都未命中，每次写入都是空操作。
+    /// Manager with no layers — every read misses, every write is a no-op.
     pub fn disabled() -> Self {
         Self::new(None, None)
     }
 
-    /// 是否有任何层处于活跃状态。
+    /// Whether any layer is active.
     pub fn is_enabled(&self) -> bool {
         self.redis.is_some() || self.persistence.is_some()
     }
 
-    /// 查找缓存的报告。
+    /// Look up a cached report.
     ///
-    /// 先走 L1 再走 L2。L2 命中时回填 L1。哈希不匹配视为未命中 ——
-    /// 该条目属于不同的内容。
+    /// Checks L1 then L2. On L2 hit, backfills L1. Hash mismatch is treated
+    /// as a miss — the entry belongs to different content.
     pub async fn get(&self, key: &str, payload_hash: &str) -> Option<ScanReport> {
-        // L1：Redis
+        // L1: Redis
         if let Some(redis) = &self.redis {
             match redis.get(key).await {
                 Ok(Some(entry)) => {
@@ -102,35 +104,35 @@ impl CacheManager {
                     }
                     tracing::warn!(
                         backend = redis.name(),
-                        "L1 缓存哈希不匹配，忽略该条目"
+                        "L1 cache hash mismatch, ignoring entry"
                     );
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(backend = redis.name(), error = %err, "L1 读取失败");
+                    tracing::warn!(backend = redis.name(), error = %err, "L1 read failed");
                 }
             }
         }
 
-        // L2：持久化
+        // L2: Persistence
         if let Some(db) = &self.persistence {
             match db.get(key).await {
                 Ok(Some(entry)) => {
                     if entry.payload_hash != payload_hash {
                         tracing::warn!(
                             backend = db.name(),
-                            "L2 缓存哈希不匹配，忽略该条目"
+                            "L2 cache hash mismatch, ignoring entry"
                         );
                         return None;
                     }
 
-                    // 回填 L1，让下次请求从 Redis 返回。
+                    // Backfill L1 so the next request returns from Redis.
                     if let Some(redis) = &self.redis {
                         if let Err(err) = redis.set(key, &entry).await {
                             tracing::warn!(
                                 backend = redis.name(),
                                 error = %err,
-                                "L1 回填失败"
+                                "L1 backfill failed"
                             );
                         }
                     }
@@ -139,7 +141,7 @@ impl CacheManager {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(backend = db.name(), error = %err, "L2 读取失败");
+                    tracing::warn!(backend = db.name(), error = %err, "L2 read failed");
                 }
             }
         }
@@ -147,34 +149,34 @@ impl CacheManager {
         None
     }
 
-    /// 将报告存储到每一层。
+    /// Store a report in every layer.
     ///
-    /// 失败只记日志并忽略 —— 缓存写入绝不能让扫描失败。
+    /// Failures are logged and swallowed — a cache write must never fail a scan.
     pub async fn set(&self, key: &str, entry: &CachedEntry) {
         if let Some(redis) = &self.redis {
             if let Err(err) = redis.set(key, entry).await {
-                tracing::warn!(backend = redis.name(), error = %err, "L1 写入失败");
+                tracing::warn!(backend = redis.name(), error = %err, "L1 write failed");
             }
         }
 
         if let Some(db) = &self.persistence {
             if let Err(err) = db.set(key, entry).await {
-                tracing::warn!(backend = db.name(), error = %err, "L2 写入失败");
+                tracing::warn!(backend = db.name(), error = %err, "L2 write failed");
             }
         }
     }
 }
 
-/// 计算载荷的 SHA-256，十六进制编码。
+/// Compute SHA-256 of the payload, hex-encoded.
 pub fn hash_payload(body: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body);
     format!("{:x}", hasher.finalize())
 }
 
-/// 为载荷构建缓存键。
+/// Build a cache key for a payload.
 ///
-/// 键是 SHA-256 十六进制摘要，加前缀用于命名空间隔离。
+/// The key is the SHA-256 hex digest with a namespace prefix.
 pub fn key_for(prefix: &str, body: &[u8]) -> String {
     format!("{prefix}:scan:{}", hash_payload(body))
 }
@@ -196,7 +198,7 @@ mod tests {
         }
     }
 
-    /// 记录调用次数并返回固定条目的存储。
+    /// Store that counts calls and returns a fixed entry.
     struct MockStore {
         name: &'static str,
         entry: Option<CachedEntry>,
@@ -240,7 +242,7 @@ mod tests {
 
     #[test]
     fn hash_is_sha256_length() {
-        // SHA-256 十六进制是 64 个字符。
+        // SHA-256 hex is 64 characters.
         assert_eq!(hash_payload(b"test").len(), 64);
     }
 
@@ -268,7 +270,7 @@ mod tests {
 
         assert!(result.is_some());
         assert_eq!(redis.gets.load(Ordering::Relaxed), 1);
-        // L1 命中时不应查询 L2。
+        // L2 should not be queried on an L1 hit.
         assert_eq!(db.gets.load(Ordering::Relaxed), 0);
     }
 
@@ -283,7 +285,7 @@ mod tests {
 
         assert!(result.is_some());
         assert_eq!(db.gets.load(Ordering::Relaxed), 1);
-        // L1 应被回填。
+        // L1 should be backfilled.
         assert_eq!(redis.sets.load(Ordering::Relaxed), 1);
     }
 

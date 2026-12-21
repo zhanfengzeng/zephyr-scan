@@ -1,74 +1,74 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan 报表配置                                 ║
+# ║                     ZephyrScan Reporting Configuration                     ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
-# ║ 通过主配置文件的 include 键引入：                                        ║
-# ║   include = ["report.toml"]                                             ║
+# ║ Include from main config:                                                ║
+# ║   include = ["report.toml"]                                              ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  报表 —— 扫描统计与查询
+#  Reporting — Scan Statistics and Queries
 # ═══════════════════════════════════════════════════════════════════════════
 #
-# 报表功能记录每次扫描的元数据（不含载荷内容），支持：
-#   1. 命令行查询: zephyr-scan report
-#   2. HTTP API:   GET /api/v1/report/*（需 api_enabled = true）
+# Reporting records scan metadata (never payload content) and supports:
+#   1. CLI:      zephyr-scan report
+#   2. HTTP API: GET /api/v1/report/* (requires api_enabled = true)
 #
-# 报表复用 cache.persistence 的数据库连接 —— 无需额外配置存储。
-# 需要先配置 cache.persistence（PostgreSQL 或 MySQL）才能使用报表功能。
+# Reporting reuses the cache.persistence database connection — no extra
+# storage configuration needed. Requires cache.persistence (PostgreSQL
+# or MySQL) to be configured first.
 
 [report]
 
-# 是否暴露报表 HTTP API
-#   类型: 布尔值
-#   可选值:
-#     true   —— 暴露 /api/v1/report/* 端点
-#     false  —— 不暴露，仅命令行可用（默认）
-#   默认值: false
-#   说明: 开启后可通过 HTTP 查询扫描统计
-#        命令行模式不受此开关影响，始终可用
+# Expose reporting HTTP API
+#   Type:    Boolean
+#   Values:
+#     true   — Expose /api/v1/report/* endpoints
+#     false  — CLI only, no HTTP endpoints (default)
+#   Default: false
+#   Note:    CLI mode is unaffected by this switch
 api_enabled = false
 
-# 数据保留天数
-#   类型: 整数
-#   单位: 天
-#   范围: 0 ~ 无上限（0 表示永久保留）
-#   默认值: 90
-#   说明: 超过保留天数的记录会被自动清理
-#   推荐:
-#     合规要求:   按法规要求设置（如等保 2.0 要求 6 个月 = 180 天）
-#     一般场景:   90 天
-#     调试环境:   7 天
+# Data retention days
+#   Type:    Integer
+#   Unit:    Days
+#   Range:   0 ~ unlimited (0 = keep forever)
+#   Default: 90
+#   Note:    Records older than this are automatically cleaned up
+#   Recommend:
+#     Compliance:  per regulations (e.g. 180 days for some standards)
+#     General:     90 days
+#     Dev:         7 days
 retention_days = 90
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  命令行使用示例
+#  CLI Usage Examples
 # ═══════════════════════════════════════════════════════════════════════════
 
-# 查看最近 24 小时统计（默认）
+# View last 24 hours statistics (default)
 #   zephyr-scan report
 #
-# 查看指定时间范围
+# View specific time range
 #   zephyr-scan report --from 2026-01-01T00:00:00Z --to 2026-12-31T23:59:59Z
 #
-# 查看最近 50 条扫描记录
+# View last 50 scan records
 #   zephyr-scan report --recent 50
 #
-# JSON 格式输出（适合脚本处理）
+# JSON output (for scripts)
 #   zephyr-scan report --json
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  HTTP API 使用示例（需 api_enabled = true）
+#  HTTP API Usage Examples (requires api_enabled = true)
 # ═══════════════════════════════════════════════════════════════════════════
 
-# 扫描汇总统计
+# Scan summary statistics
 #   curl http://localhost:8080/api/v1/report/summary
 #   curl http://localhost:8080/api/v1/report/summary?from=2026-01-01T00:00:00Z&to=2026-12-31T23:59:59Z
 #
-# 最近扫描记录
+# Recent scan records
 #   curl http://localhost:8080/api/v1/report/recent?limit=50
 #
-# 趋势数据（按小时）
+# Hourly trend data
 #   curl http://localhost:8080/api/v1/report/trend
 #   curl http://localhost:8080/api/v1/report/trend?from=2026-01-01T00:00:00Z

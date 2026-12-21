@@ -1,17 +1,18 @@
-//! 结构化日志设置。
+//! Structured logging setup.
 //!
-//! 支持两种格式：JSON 用于生产环境采集，紧凑的 pretty 格式用于本地开发。
-//! 支持三种输出目标：stdout（容器）、file（传统部署）、both。
+//! Two formats: JSON for production log ingestion, compact pretty format for
+//! local development. Three output targets: stdout (containers), file
+//! (traditional), both.
 //!
-//! # 日志轮转
+//! # Log rotation
 //!
-//! 文件输出支持按天、按小时、按大小轮转。历史日志可配置保留数量、
-//! 保留天数和 gzip 压缩。
+//! File output supports rotation by day, hour, or size. Historical logs
+//! support configurable retention count, retention days, and gzip compression.
 //!
-//! # 脱敏
+//! # Redaction
 //!
-//! 载荷字节绝不能进入日志。记录标识符、大小、判定和规则 ID ——
-//! 绝不记录内容。参见 `docs/architecture.md`。
+//! Payload bytes must never reach the log. Log identifiers, sizes, verdicts,
+//! and rule IDs — never content. See `docs/architecture.md`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -20,19 +21,20 @@ use std::sync::Mutex;
 
 use crate::config::{LogFormat, LogOutput, LoggingConfig, RotationPolicy};
 
-/// 安装全局 `tracing` 订阅器。
+/// Install the global `tracing` subscriber.
 ///
-/// 可安全调用一次；后续调用被忽略，让测试可以在同一进程中运行。
+/// Safe to call once; subsequent calls are ignored so tests can run in the
+/// same process.
 pub fn init(cfg: &LoggingConfig) {
     let filter = tracing_subscriber::EnvFilter::try_new(&cfg.level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    // 构建文件写入器（如果需要）。
+    // Build file writer (if needed).
     let file_writer: Option<FileWriter> = match cfg.output {
         LogOutput::File | LogOutput::Both => match FileWriter::new(&cfg.file) {
             Ok(w) => Some(w),
             Err(err) => {
-                eprintln!("警告：日志文件初始化失败，回退到 stdout：{err}");
+                eprintln!("warning: log file init failed, falling back to stdout: {err}");
                 None
             }
         },
@@ -44,7 +46,7 @@ pub fn init(cfg: &LoggingConfig) {
 
     let result = match (cfg.format, use_stdout, use_file) {
         (LogFormat::Json, true, true) => {
-            // stdout + file，JSON 格式
+            // stdout + file, JSON format
             let writer = file_writer.unwrap();
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -55,7 +57,7 @@ pub fn init(cfg: &LoggingConfig) {
                 .try_init()
         }
         (LogFormat::Json, false, true) => {
-            // 仅 file，JSON 格式
+            // file only, JSON format
             let writer = file_writer.unwrap();
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -66,7 +68,7 @@ pub fn init(cfg: &LoggingConfig) {
                 .try_init()
         }
         (LogFormat::Json, _, _) => {
-            // 仅 stdout，JSON 格式
+            // stdout only, JSON format
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .json()
@@ -75,7 +77,7 @@ pub fn init(cfg: &LoggingConfig) {
                 .try_init()
         }
         (LogFormat::Pretty, true, true) => {
-            // stdout + file，pretty 格式
+            // stdout + file, pretty format
             let writer = file_writer.unwrap();
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -84,7 +86,7 @@ pub fn init(cfg: &LoggingConfig) {
                 .try_init()
         }
         (LogFormat::Pretty, false, true) => {
-            // 仅 file，pretty 格式
+            // file only, pretty format
             let writer = file_writer.unwrap();
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -93,7 +95,7 @@ pub fn init(cfg: &LoggingConfig) {
                 .try_init()
         }
         (LogFormat::Pretty, _, _) => {
-            // 仅 stdout，pretty 格式
+            // stdout only, pretty format
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_target(true)
@@ -101,11 +103,11 @@ pub fn init(cfg: &LoggingConfig) {
         }
     };
 
-    // 已被之前的调用初始化 —— 不是错误。
+    // Already initialized by a previous call — not an error.
     let _ = result;
 }
 
-/// 同时写入 stdout 和文件的 writer。
+/// Writer that writes to both stdout and a file.
 struct MultiWriter {
     file: FileWriter,
 }
@@ -122,7 +124,7 @@ impl Write for MultiWriter {
     }
 }
 
-/// 带轮转能力的文件写入器。
+/// File writer with rotation capability.
 #[derive(Clone)]
 pub struct FileWriter {
     inner: std::sync::Arc<Mutex<FileWriterInner>>,
@@ -141,7 +143,7 @@ struct FileWriterInner {
 }
 
 impl FileWriter {
-    /// 创建文件写入器。自动创建目录。
+    /// Create a file writer. Creates directories automatically.
     fn new(cfg: &crate::config::LogFileConfig) -> std::io::Result<Self> {
         if let Some(parent) = cfg.path.parent() {
             fs::create_dir_all(parent)?;
@@ -169,40 +171,40 @@ impl FileWriter {
         })
     }
 
-    /// 执行日志轮转。
+    /// Perform log rotation.
     fn rotate(&self) -> std::io::Result<()> {
         let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "日志文件锁中毒")
+            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
         })?;
 
-        // 关闭当前文件并重命名。
+        // Close current file and rename it.
         let rotated_path = rotated_filename(&inner.path, &inner.policy);
 
-        // 如果目标已存在，先删除。
+        // Delete target if it already exists.
         if rotated_path.exists() {
             fs::remove_file(&rotated_path)?;
         }
 
-        // 重命名当前日志文件。
+        // Rename current log file.
         if inner.path.exists() {
             fs::rename(&inner.path, &rotated_path)?;
         }
 
-        // 压缩历史日志（如果启用）。
+        // Compress historical log (if enabled).
         if inner.compress {
             if let Err(err) = compress_file(&rotated_path) {
-                eprintln!("警告：压缩日志失败：{err}");
+                eprintln!("warning: log compression failed: {err}");
             }
         }
 
-        // 重新打开日志文件。
+        // Reopen log file.
         inner.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&inner.path)?;
         inner.written = 0;
 
-        // 清理过期日志。
+        // Clean up expired logs.
         cleanup_old_logs(&inner.path, inner.max_files, inner.max_age_days);
 
         Ok(())
@@ -212,14 +214,14 @@ impl FileWriter {
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "日志文件锁中毒")
+            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
         })?;
 
         let n = inner.file.write(buf)?;
         inner.written += n as u64;
 
-        // 按大小轮转时，检查是否需要轮转。
-        // 轮转开关关闭时永不轮转。
+        // Size-based rotation: check if rotation is needed.
+        // When rotation switch is off, never rotate.
         if inner.rotation_enabled
             && inner.policy == RotationPolicy::Size
             && inner.written >= inner.max_size
@@ -233,13 +235,13 @@ impl Write for FileWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "日志文件锁中毒")
+            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
         })?;
         inner.file.flush()
     }
 }
 
-/// 生成轮转后的文件名。
+/// Generate a rotated filename.
 fn rotated_filename(path: &Path, policy: &RotationPolicy) -> PathBuf {
     let timestamp = chrono::Utc::now();
     let suffix = match policy {
@@ -260,7 +262,7 @@ fn rotated_filename(path: &Path, policy: &RotationPolicy) -> PathBuf {
     path.with_file_name(format!("{stem}.{suffix}.{ext}"))
 }
 
-/// 用 gzip 压缩文件。
+/// Compress a file with gzip.
 fn compress_file(path: &Path) -> std::io::Result<()> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -276,13 +278,13 @@ fn compress_file(path: &Path) -> std::io::Result<()> {
     encoder.write_all(&input)?;
     encoder.finish()?;
 
-    // 压缩成功后删除原文件。
+    // Delete original after successful compression.
     fs::remove_file(path)?;
 
     Ok(())
 }
 
-/// 清理过期的历史日志文件。
+/// Clean up expired historical log files.
 fn cleanup_old_logs(base_path: &Path, max_files: u32, max_age_days: u32) {
     let Some(parent) = base_path.parent() else {
         return;
@@ -296,7 +298,7 @@ fn cleanup_old_logs(base_path: &Path, max_files: u32, max_age_days: u32) {
 
     let prefix = format!("{stem}.");
 
-    // 收集所有历史日志文件。
+    // Collect all historical log files.
     let mut log_files: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
@@ -312,14 +314,14 @@ fn cleanup_old_logs(base_path: &Path, max_files: u32, max_age_days: u32) {
         }
     }
 
-    // 按修改时间排序（最旧的在前）。
+    // Sort by modification time (oldest first).
     log_files.sort_by_key(|p| {
         fs::metadata(p)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
     });
 
-    // 按数量清理。
+    // Clean up by count.
     if max_files > 0 && log_files.len() > max_files as usize {
         let to_remove = log_files.len() - max_files as usize;
         for path in &log_files[..to_remove] {
@@ -327,7 +329,7 @@ fn cleanup_old_logs(base_path: &Path, max_files: u32, max_age_days: u32) {
         }
     }
 
-    // 按天数清理。
+    // Clean up by age.
     if max_age_days > 0 {
         let cutoff = std::time::SystemTime::now()
             - std::time::Duration::from_secs(max_age_days as u64 * 86400);
@@ -371,7 +373,7 @@ mod tests {
         let name = rotated.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("zephyr-scan."));
         assert!(name.ends_with(".log"));
-        // 日期格式 YYYY-MM-DD
+        // Date format YYYY-MM-DD
         assert!(name.len() > "zephyr-scan.2026-01-01.log".len() - 10);
     }
 
@@ -380,7 +382,7 @@ mod tests {
         let path = Path::new("/var/log/zephyr-scan/zephyr-scan.log");
         let rotated = rotated_filename(path, &RotationPolicy::Hourly);
         let name = rotated.file_name().unwrap().to_str().unwrap();
-        // 应包含小时
+        // Should include hour
         assert!(name.contains("-"));
     }
 
@@ -396,7 +398,7 @@ mod tests {
         let writer = FileWriter::new(&cfg).unwrap();
         assert!(path.exists());
 
-        // 写入一行
+        // Write a line
         let mut w = writer;
         w.write_all(b"test log line\n").unwrap();
         w.flush().unwrap();
@@ -416,9 +418,9 @@ mod tests {
 
         compress_file(&path).unwrap();
 
-        // 原文件应被删除
+        // Original should be deleted
         assert!(!path.exists());
-        // .gz 文件应存在
+        // .gz file should exist
         let gz_path = dir.join("test.log.gz");
         assert!(gz_path.exists());
 

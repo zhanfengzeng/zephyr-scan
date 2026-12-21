@@ -1,251 +1,261 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan 扫描配置                                 ║
+# ║                     ZephyrScan Scan Configuration                         ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
-# ║ 通过主配置文件的 include 键引入：                                        ║
-# ║   include = ["scan.toml"]                                               ║
+# ║ Include from main config:                                                ║
+# ║   include = ["scan.toml"]                                                ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
 
 [scan]
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  大小限制                                                              │
+# │  Size Limits                                                            │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 载荷大小硬上限
-#   类型: 整数
-#   单位: 字节
-#   范围: 1 ~ 无上限
-#   默认值: 33554432 (32 MiB)
-#   说明: 超过此值的载荷在解析前即被拒绝。防资源耗尽的第一道防线，
-#        即使预检关闭也必须生效
-#   推荐:
-#     小文档场景:   1048576  (1 MiB)
-#     一般场景:     33554432 (32 MiB)
-#     大文件场景:   134217728 (128 MiB)
+# Payload size hard cap
+#   Type:    Integer
+#   Unit:    Bytes
+#   Range:   1 ~ unlimited
+#   Default: 33554432 (32 MiB)
+#   Note:    Payloads exceeding this are rejected before parsing. First line
+#            of defense against resource exhaustion; enforced even when
+#            precheck is disabled
+#   Recommend:
+#     Small documents:  1048576  (1 MiB)
+#     General:          33554432 (32 MiB)
+#     Large files:      134217728 (128 MiB)
 max_body_bytes = 33554432        # 32 MiB
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  预检 —— 解析前的轻量防护                                              │
+# │  Pre-check — Lightweight Guards Before Parsing                          │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 预检总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启所有预检（推荐）
-#     false  —— 跳过预检，载荷直接进入解析（大小限制仍生效）
-#   默认值: true
+# Pre-check master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable all pre-checks (recommended)
+#     false  — Skip pre-check, payload goes directly to parsing (size limit still enforced)
+#   Default: true
 precheck_enabled = true
 
-# 类型嗅探
-#   类型: 布尔值
-#   可选值:
-#     true   —— 拒绝声明类型与实际类型矛盾的载荷（如声明 XML 实为 ZIP）
-#     false  —— 不检查类型一致性
-#   默认值: true
+# Type sniffing
+#   Type:    Boolean
+#   Values:
+#     true   — Reject payloads where declared type contradicts actual type
+#              (e.g. declared XML but sniffed as ZIP)
+#     false  — Skip type consistency check
+#   Default: true
 precheck_type_sniff = true
 
-# XML 炸弹防护
-#   类型: 布尔值
-#   可选值:
-#     true   —— 拒绝携带 DTD 实体声明的文档
-#     false  —— 不检查 DTD 实体
-#   默认值: true
+# XML bomb guard
+#   Type:    Boolean
+#   Values:
+#     true   — Reject documents with DTD entity declarations
+#     false  — Skip DTD entity check
+#   Default: true
 precheck_bomb_guard = true
 
-# 类型白名单
-#   类型: 字符串数组
-#   可选值: "xml" / "hl7" / "json"
-#   默认值: []（空数组，不限制）
-#   说明: 仅允许列表中的格式通过预检，其他格式直接拒绝
-#   示例:
-#     仅允许 XML:          ["xml"]
-#     允许 XML 和 JSON:    ["xml", "json"]
-#     允许全部:            [] 或 ["xml", "hl7", "json"]
+# Type allowlist
+#   Type:    String array
+#   Values:  "xml" / "hl7" / "json"
+#   Default: [] (empty array, no restriction)
+#   Note:    Only formats in the list pass pre-check; others are rejected
+#   Examples:
+#     XML only:           ["xml"]
+#     XML and JSON:       ["xml", "json"]
+#     All formats:        [] or ["xml", "hl7", "json"]
 precheck_allowed_types = []
 
-# 预检超时预算
-#   类型: 整数
-#   单位: 毫秒
-#   范围: 0 ~ 无上限（0 表示不限时）
-#   默认值: 5000
-#   说明: 超时跳过剩余预检，放行给引擎（不拦截）。超时不是拒绝条件
-#   推荐:
-#     快速扫描:   1000  (1 秒)
-#     一般场景:   5000  (5 秒)
-#     大文件:     30000 (30 秒)
+# Pre-check timeout budget
+#   Type:    Integer
+#   Unit:    Milliseconds
+#   Range:   0 ~ unlimited (0 = no timeout)
+#   Default: 5000
+#   Note:    On timeout, remaining checks are skipped and payload passes
+#            to the engine (no rejection). Timeout is not a rejection condition
+#   Recommend:
+#     Fast scan:     1000  (1 second)
+#     General:       5000  (5 seconds)
+#     Large files:   30000 (30 seconds)
 precheck_timeout_ms = 5000
 
-# 预检出错策略
-#   类型: 字符串
-#   可选值:
-#     "skip"    —— 预检自身出错时放行给引擎裁决（推荐）
-#     "reject"  —— 预检自身出错时直接拒绝（严格 fail-closed）
-#   默认值: "skip"
-#   说明: 仅当预检阶段内部出错（非策略命中）时生效
+# Pre-check error policy
+#   Type:    String
+#   Values:
+#     "skip"    — On internal pre-check error, pass to engine (recommended)
+#     "reject"  — On internal pre-check error, reject immediately (strict fail-closed)
+#   Default: "skip"
+#   Note:    Only applies when the pre-check stage itself errors (not policy hits)
 precheck_on_error = "skip"
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  L1 —— 特征 / 规则匹配                                                 │
+# │  L1 — Signature / Rule Matching                                         │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 规则引擎总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启 L1 规则匹配（推荐）
-#     false  —— 跳过 L1，仅依赖 L2/L3
-#   默认值: true
+# Rule engine master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable L1 rule matching (recommended)
+#     false  — Skip L1, rely only on L2/L3
+#   Default: true
 rules_enabled = true
 
-# 规则文件目录
-#   类型: 字符串（路径）
-#   格式: 相对路径或绝对路径
-#   默认值: "rules"
-#   说明: yara-x 后端在启动时编译该目录下所有 *.yar 文件
-#        支持热重载: POST /api/v1/rules/reload
-#   示例:
-#     项目目录:     "rules"
-#     系统目录:     "/etc/zephyr-scan/rules"
-#     自定义目录:   "/opt/security/yara-rules"
+# Rules directory
+#   Type:    String (path)
+#   Format:  Relative or absolute path
+#   Default: "rules"
+#   Note:    yara-x backend compiles all *.yar files in this directory at startup
+#            Supports hot reload: POST /api/v1/rules/reload
+#   Examples:
+#     Project directory:  "rules"
+#     System directory:   "/etc/zephyr-scan/rules"
+#     Custom directory:   "/opt/security/yara-rules"
 rules_dir = "rules"
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  L1.5 —— 启发式分析                                                    │
+# │  L1.5 — Heuristic Analysis                                              │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 启发式分析总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启启发式分析（推荐，可检测未知威胁）
-#     false  —— 跳过启发式分析，仅依赖规则匹配和 AI 推理
-#   默认值: true
-#   说明: 不依赖已知特征码，通过分析结构异常和内容异常识别未知威胁
+# Heuristic analysis master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable heuristic analysis (recommended, detects unknown threats)
+#     false  — Skip heuristics, rely only on rules and AI
+#   Default: true
+#   Note:    Does not rely on known signatures; detects unknown threats
+#            through structural and content anomalies
 heuristic_enabled = true
 
-# 最大允许嵌套深度
-#   类型: 整数
-#   范围: 1 ~ 无上限
-#   默认值: 20
-#   说明: 文档嵌套层数超过此值时告警。正常临床文档通常不超过 10 层
-#   推荐:
-#     简单文档:   10
-#     一般场景:   20
-#     复杂文档:   50
+# Maximum allowed nesting depth
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 20
+#   Note:    Warn when document nesting exceeds this. Normal clinical documents
+#            rarely exceed 10 levels
+#   Recommend:
+#     Simple documents:  10
+#     General:           20
+#     Complex:           50
 heuristic_max_depth = 20
 
-# 最大允许节点数
-#   类型: 整数
-#   范围: 1 ~ 无上限
-#   默认值: 100000
-#   说明: 文档节点数超过此值时告警。防资源耗尽
-#   推荐:
-#     小文档:     10000
-#     一般场景:   100000
-#     大文档:     200000
+# Maximum allowed node count
+#   Type:    Integer
+#   Range:   1 ~ unlimited
+#   Default: 100000
+#   Note:    Warn when node count exceeds this. Resource exhaustion protection
+#   Recommend:
+#     Small documents:   10000
+#     General:           100000
+#     Large:             200000
 heuristic_max_nodes = 100000
 
-# 字段值熵值阈值
-#   类型: 浮点数
-#   范围: 0.0 ~ 8.0
-#   默认值: 4.5
-#   说明: 字段值香农熵超过此值时告警（高熵 = 可能编码/混淆内容）
-#        正常英文文本熵约 3.5-4.0，随机数据熵约 7.5-8.0
-#   推荐:
-#     严格模式（更多告警）: 4.0
-#     平衡模式:             4.5
-#     宽松模式（减少误报）: 5.0
+# Field value entropy threshold
+#   Type:    Float
+#   Range:   0.0 ~ 8.0
+#   Default: 4.5
+#   Note:    Warn when Shannon entropy exceeds this (high entropy = possibly
+#            encoded/obfuscated content). Normal English text is 3.5-4.0;
+#            random data is 7.5-8.0
+#   Recommend:
+#     Strict (more alerts):    4.0
+#     Balanced:                4.5
+#     Lenient (fewer FPs):     5.0
 heuristic_entropy_threshold = 4.5
 
-# 最大允许字段值长度
-#   类型: 整数
-#   单位: 字节
-#   范围: 1 ~ 无上限
-#   默认值: 4096
-#   说明: 单个字段值长度超过此值时告警。超长字段可能是数据填充攻击
-#   推荐:
-#     短字段场景:  1024
-#     一般场景:    4096
-#     长字段场景:  16384
+# Maximum allowed field value length
+#   Type:    Integer
+#   Unit:    Bytes
+#   Range:   1 ~ unlimited
+#   Default: 4096
+#   Note:    Warn when a field value exceeds this length. Long fields may
+#            indicate data stuffing attacks
+#   Recommend:
+#     Short fields:  1024
+#     General:       4096
+#     Long fields:   16384
 heuristic_max_field_len = 4096
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  流式接收 —— 边收边扫                                                  │
+# │  Streaming Reception — Scan While Receiving                             │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 首次判定窗口大小
-#   类型: 整数
-#   单位: KB
-#   范围: 1 ~ 无上限
-#   默认值: 64
-#   说明: 收到此大小的数据后尝试早期判定，命中即返回，不等待完整文件。
-#        窗口越大判定越准确，但早期拦截延迟越高
-#   推荐:
-#     快速拦截:   16   (16 KB)
-#     一般场景:   64   (64 KB)
-#     精确判定:   256  (256 KB)
+# Early verdict window size
+#   Type:    Integer
+#   Unit:    KB
+#   Range:   1 ~ unlimited
+#   Default: 64
+#   Note:    Attempt verdict after receiving this much data; return early
+#            on hit without waiting for the full file. Larger window = more
+#            accurate but higher latency
+#   Recommend:
+#     Fast intercept:  16   (16 KB)
+#     General:         64   (64 KB)
+#     Precise:         256  (256 KB)
 stream_window_kb = 64
 
-# 是否允许早期判定
-#   类型: 布尔值
-#   可选值:
-#     true   —— 收到足够数据就判定，命中即返回（推荐，低延迟）
-#     false  —— 始终等待完整文件，确保不遗漏尾部威胁（高安全）
-#   默认值: true
-#   说明: 关闭后所有扫描都是完整文件模式，适合对完整性要求极高的场景
+# Allow early verdict
+#   Type:    Boolean
+#   Values:
+#     true   — Verdict as soon as enough data arrives; return on hit
+#              (recommended, low latency)
+#     false  — Always wait for the full file, ensuring no tail threats
+#              are missed (high security)
+#   Default: true
+#   Note:    When disabled, all scans use full-file mode
 stream_early_verdict = true
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  L2 —— AI 推理                                                         │
+# │  L2 — AI Inference                                                      │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# AI 分析总开关
-#   类型: 布尔值
-#   可选值:
-#     true   —— 开启 L2 AI 推理（需要已加载模型）
-#     false  —— 跳过 L2，仅 L1 规则匹配
-#   默认值: false
+# AI analysis master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Enable L2 AI inference (requires a loaded model)
+#     false  — Skip L2, rely only on L1 rules
+#   Default: false
 ai_enabled = false
 
-# ONNX 模型路径
-#   类型: 字符串（路径）
-#   格式: 相对路径或绝对路径
-#   默认值: "models/zephyrscan-v1.onnx"
-#   说明: 模型必须符合固定契约，见 models/README.md
-#        input_ids: int64 [batch, 512] -> malicious_prob: float32 [batch, 1]
-#   示例:
-#     项目目录:     "models/zephyrscan-v1.onnx"
-#     系统目录:     "/etc/zephyr-scan/model.onnx"
+# ONNX model path
+#   Type:    String (path)
+#   Format:  Relative or absolute path
+#   Default: "models/zephyrscan-v1.onnx"
+#   Note:    Model must match the fixed contract, see models/README.md
+#            input_ids: int64 [batch, 512] -> malicious_prob: float32 [batch, 1]
+#   Examples:
+#     Project directory:  "models/zephyrscan-v1.onnx"
+#     System directory:   "/etc/zephyr-scan/model.onnx"
 model_path = "models/zephyrscan-v1.onnx"
 
-# AI 恶意概率阈值
-#   类型: 浮点数
-#   范围: 0.0 ~ 1.0
-#   默认值: 0.5
-#   说明: 达到或超过此值时 AI 层标记载荷为 critical
-#   推荐:
-#     高检出率（更多误报）: 0.3 ~ 0.4
-#     平衡模式:             0.5
-#     低误报率（可能漏检）: 0.7 ~ 0.8
+# AI malicious probability threshold
+#   Type:    Float
+#   Range:   0.0 ~ 1.0
+#   Default: 0.5
+#   Note:    At or above this value the AI layer flags payload as critical
+#   Recommend:
+#     High detection (more FPs):  0.3 ~ 0.4
+#     Balanced:                   0.5
+#     Low FPs (may miss):         0.7 ~ 0.8
 ai_threshold = 0.5
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
-# │  判定阈值                                                              │
+# │  Verdict Thresholds                                                     │
 # └─────────────────────────────────────────────────────────────────────────┘
 
-# 拦截阈值
-#   类型: 浮点数
-#   范围: 0.0 ~ 1.0，且必须 >= suspect_threshold
-#   默认值: 0.8
-#   说明: 判定分数 >= 此值时判定为 malicious（拦截）
-#   评分规则:
-#     info 权重 0.1, warn 权重 0.4, critical 权重 1.0
-#     单个 critical 直接判定 malicious，不受此阈值影响
+# Block threshold
+#   Type:    Float
+#   Range:   0.0 ~ 1.0, must be >= suspect_threshold
+#   Default: 0.8
+#   Note:    Score >= this value is judged malicious (blocked)
+#   Scoring:
+#     info weight 0.1, warn weight 0.4, critical weight 1.0
+#     A single critical forces malicious regardless of this threshold
 block_threshold = 0.8
 
-# 可疑阈值
-#   类型: 浮点数
-#   范围: 0.0 ~ 1.0，且必须 <= block_threshold
-#   默认值: 0.3
-#   说明: 判定分数 >= 此值时判定为 suspicious（拦截）
-#   注意: 此值不得超过 block_threshold，否则配置加载失败
+# Suspect threshold
+#   Type:    Float
+#   Range:   0.0 ~ 1.0, must be <= block_threshold
+#   Default: 0.3
+#   Note:    Score >= this value is judged suspicious (blocked)
+#   WARNING: Must not exceed block_threshold, or config loading fails
 suspect_threshold = 0.3

@@ -1,73 +1,73 @@
 ---
 name: zephyr-dev
-description: 构建、测试、静态检查和运行 ZephyrScan Rust 项目。适用于编译、运行测试、修复 clippy 警告、格式化代码、本地启动服务，或排查本机 Rust 工具链问题。
+description: Build, test, lint, and run the ZephyrScan Rust project. Use when compiling, running tests, fixing clippy warnings, formatting code, starting the server locally, or troubleshooting the Rust toolchain on this machine.
 version: 2.0.0
 ---
 
-# ZephyrScan 开发工作流
+# ZephyrScan Development Workflow
 
-## 工具链设置（每个 shell 都需要）
+## Toolchain setup (required every shell)
 
-本机上 Rust **不在**默认 PATH 中。每个 cargo 命令前都要加上：
-
-```bash
-export PATH="/c/Users/admin/.cargo/bin:$PATH"
-```
-
-`$USERPROFILE` 展开为 Windows 风格的 `C:\Users\admin`，bash 无法在 `PATH` 中解析它。始终使用上面的 POSIX 形式。
-
-工具链：`stable-x86_64-pc-windows-msvc`（rustc 1.100.1），含 clippy 和 rustfmt。
-VS Build Tools 2022 17.14 提供 MSVC 链接器。
-
-## 常用命令
+Rust is **not** on the default PATH on this machine. Prefix every cargo command:
 
 ```bash
 export PATH="/c/Users/admin/.cargo/bin:$PATH"
-
-cargo build                    # debug 构建
-cargo build --release          # release 构建
-cargo test                     # 所有测试（单元 + 集成）
-cargo test test_parser         # 单个集成测试文件
-cargo clippy --all-targets --all-features   # 静态检查 —— 必须干净
-cargo fmt --all                # 格式化
-cargo fmt --all -- --check     # 验证格式化（CI 会执行）
 ```
 
-## 提交前
+`$USERPROFILE` expands to the Windows-style `C:\Users\admin`, which bash does not resolve in `PATH`. Always use the POSIX form above.
 
-三项都必须通过 —— CI 使用 `RUSTFLAGS: -D warnings` 运行它们：
+Toolchain: `stable-x86_64-pc-windows-msvc` (rustc 1.100.1), with clippy and rustfmt.
+VS Build Tools 2022 17.14 provides the MSVC linker.
+
+## Common commands
 
 ```bash
-cargo fmt --all -- --check     # 格式化检查（等同 Prettier）
-cargo clippy --all-targets --all-features   # 静态检查（等同 ESLint）
-cargo test                     # 测试
+export PATH="/c/Users/admin/.cargo/bin:$PATH"
+
+cargo build                    # debug build
+cargo build --release          # release build
+cargo test                     # all tests (unit + integration)
+cargo test test_parser         # one integration test file
+cargo clippy --all-targets --all-features   # lint — must be clean
+cargo fmt --all                # format
+cargo fmt --all -- --check     # verify formatting (CI does this)
 ```
 
-### Rust 工具链与 Node.js 对照
+## Before committing
 
-| Rust | Node.js | 说明 |
+All three must pass — CI runs them with `RUSTFLAGS: -D warnings`:
+
+```bash
+cargo fmt --all -- --check     # format check (equivalent to Prettier)
+cargo clippy --all-targets --all-features   # lint (equivalent to ESLint)
+cargo test                     # tests
+```
+
+### Rust toolchain vs Node.js
+
+| Rust | Node.js | Purpose |
 |---|---|---|
-| `cargo clippy` | ESLint | 静态分析、代码规范检查 |
-| `cargo fmt` | Prettier | 代码格式化 |
-| `cargo check` | TypeScript `tsc --noEmit` | 类型检查（不生成产物） |
-| `cargo test` | Jest / Mocha | 单元测试 |
-| `cargo build` | webpack / vite | 构建 |
-| `cargo doc` | TypeDoc | 文档生成 |
+| `cargo clippy` | ESLint | Static analysis, code quality |
+| `cargo fmt` | Prettier | Code formatting |
+| `cargo check` | TypeScript `tsc --noEmit` | Type checking (no output) |
+| `cargo test` | Jest / Mocha | Unit tests |
+| `cargo build` | webpack / vite | Build |
+| `cargo doc` | TypeDoc | Documentation generation |
 
-**`cargo clippy` 是 Rust 的 ESLint** —— 检查代码质量、潜在 bug、不规范写法。`--all-targets` 包含测试代码，`--all-features` 包含所有 feature 组合。`RUSTFLAGS: -D warnings` 将警告视为错误。
+**`cargo clippy` is Rust's ESLint** — checks code quality, potential bugs, and non-idiomatic code. `--all-targets` includes test code; `--all-features` includes all feature combinations. `RUSTFLAGS: -D warnings` treats warnings as errors.
 
-## 本地运行
+## Running locally
 
 ```bash
 cargo build
-# 复制配置文件（首次）
+# Copy config files (first time)
 cp conf/zephyrscan.toml.example conf/zephyrscan.toml
-cp conf/*.toml.example conf/  # 然后重命名去掉 .example
+cp conf/*.toml.example conf/  # then rename to remove .example
 
 ./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml
 ```
 
-### 扫描测试
+### Scan test
 
 ```bash
 curl -sS http://localhost:8080/health
@@ -77,7 +77,7 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   --data-binary @tests/test_samples/clean/cda_summary.xml
 ```
 
-### ICAP 测试
+### ICAP test
 
 ```python
 import socket
@@ -86,66 +86,68 @@ s.sendall(b'OPTIONS icap://localhost/respmod ICAP/1.0\r\nHost: localhost\r\n\r\n
 print(s.recv(4096).decode())
 ```
 
-### 报表测试
+### Report test
 
 ```bash
-# 命令行报表
+# CLI reporting
 ./target/debug/zephyr-scan.exe report
 ./target/debug/zephyr-scan.exe report --recent 50
 ./target/debug/zephyr-scan.exe report --json
 
-# HTTP 报表（需 report.api_enabled = true）
+# HTTP reporting (requires report.api_enabled = true)
 curl http://localhost:8080/api/v1/report/summary
 curl http://localhost:8080/api/v1/report/recent?limit=20
 ```
 
-### 规则导入
+### Rule import
 
 ```bash
 python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 
-## 环境约束
+## Environment constraints
 
-- **无管理员权限。** 需要提权的安装需要用户批准 UAC 提示。优先使用用户级安装。
-- **Git 凭据助手损坏。** 每次 `git push` 都会打印
-  `git-credential-manager.exe: No such file or directory`。推送仍然成功 —— 这是外观问题，不是失败。
-- **未安装 Docker。** Dockerfile 和 docker-compose.yml 存在，但无法在本地构建或运行。
+- **No administrator rights.** Installs needing elevation require the user to approve a UAC prompt. Prefer user-scoped installs.
+- **Git credential helper is broken.** Every `git push` prints
+  `git-credential-manager.exe: No such file or directory`. The push still
+  succeeds — this is cosmetic, not a failure.
+- **Docker is not installed.** The Dockerfile and docker-compose.yml exist but
+  cannot be built or run locally.
 
-## 测试布局
+## Test layout
 
-| 路径 | 内容 |
+| Path | Contents |
 |---|---|
-| `src/**/*.rs` `#[cfg(test)]` | 单元测试，与代码同处 |
-| `tests/test_parser.rs` | 集成：解析 + 端到端管线 + 启发式 + 预检 + 流式 |
-| `tests/test_rules.rs` | 集成：规则引擎 + 判定融合 |
-| `tests/test_samples/clean/` | 良性 XML/HL7/JSON 样本 |
-| `tests/test_samples/malicious/` | XXE、XSLT、脚本注入、EICAR、炸弹样本 |
+| `src/**/*.rs` `#[cfg(test)]` | Unit tests, colocated with the code |
+| `tests/test_parser.rs` | Integration: parsing + end-to-end pipeline + heuristics + precheck + streaming |
+| `tests/test_rules.rs` | Integration: rule engine + verdict fusion |
+| `tests/test_samples/clean/` | Benign XML/HL7/JSON samples |
+| `tests/test_samples/malicious/` | XXE, XSLT, script-injection, EICAR, bomb samples |
 
-集成测试调用**公开**管线入口（`pipeline::run`），而非内部实现 —— 因此它们能在解析器实现变更后继续工作。
+Integration tests exercise the **public** pipeline entry point (`pipeline::run`), not internals — so they survive parser implementation changes.
 
-完整测试文档见 `docs/testing.md`。
+Full testing documentation: `docs/testing.md`.
 
-## 代码变更时的测试更新要求
+## Code change testing requirements
 
-**修改代码后必须同步更新测试和文档。** 具体要求：
+**Code changes must be accompanied by test and documentation updates.**
 
-1. **新增功能** —— 添加单元测试 + 集成测试 + 测试样本（如需要）
-2. **修改功能** —— 更新对应的单元测试和集成测试
-3. **修复 Bug** —— 添加回归测试（先写失败的测试，再修复）
-4. **删除功能** —— 删除对应的测试和样本
-5. **更新 `docs/testing.md`** —— 测试数量、覆盖范围、样本说明
+1. **New feature** — Add unit tests + integration tests + test samples (if needed)
+2. **Modified feature** — Update corresponding unit and integration tests
+3. **Bug fix** — Add regression test (write failing test first, then fix)
+4. **Removed feature** — Delete corresponding tests and samples
+5. **Update `docs/testing.md`** — Test counts, coverage, sample descriptions
 
-每个新增功能至少需要：
+Every new feature needs at least:
 
-| 测试类型 | 数量 | 说明 |
+| Test Type | Count | Purpose |
 |---|---|---|
-| 正向测试 | ≥1 | 验证功能按预期工作 |
-| 负向测试 | ≥1 | 验证不误报 |
-| 开关测试 | ≥1 | 验证开关关闭时的行为 |
-| 边界测试 | ≥1 | 空输入、超大输入等 |
+| Positive | ≥1 | Verify feature works as expected |
+| Negative | ≥1 | Verify no false positives |
+| Switch | ≥1 | Verify behavior when disabled |
+| Boundary | ≥1 | Empty input, oversized input, etc. |
 
-## 添加依赖
+## Adding a dependency
 
-项目简介禁止不必要的依赖。添加前先检查标准库或现有依赖是否已覆盖。`tower-http` 正是因此被移除的。
+The brief forbids unnecessary dependencies. Before adding one, check whether the standard library or an existing dependency covers it. `tower-http` was removed for exactly this reason.

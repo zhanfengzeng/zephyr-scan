@@ -1,10 +1,11 @@
-//! 阶段 2 —— 结构化解析。
+//! Stage 2 — Structural parsing.
 //!
-//! 提取载荷的规范化视图，让后续阶段可以基于字段而非原始字节进行推理。
-//! 支持 XML、HL7 v2 和 JSON。
+//! Extracts a normalized view of the payload so later stages can reason about
+//! fields rather than raw bytes. Supports XML, HL7 v2, and JSON.
 //!
-//! 解析器刻意采用**非验证**模式：绝不解析外部实体，绝不获取远程 schema。
-//! 任何需要这两者的构造都会被报告为 [`Finding`]。
+//! The parser is deliberately **non-validating**: it never resolves external
+//! entities and never fetches remote schemas. Any construct that would require
+//! either is reported as a [`Finding`].
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -12,7 +13,7 @@ use quick_xml::Reader;
 use crate::pipeline::{Engine, Finding, ScanRequest, Severity};
 use crate::Error;
 
-/// 载荷所属的结构族。
+/// The structural family the payload belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Xml,
@@ -21,45 +22,45 @@ pub enum Format {
     Unknown,
 }
 
-/// 单个提取的字段：文档中的路径及其文本值。
+/// A single extracted field: its path in the document and its text value.
 ///
-/// 路径用点分隔，格式相关：
+/// Paths are dot-separated and format-specific:
 ///
-/// | 格式 | 示例 |
+/// | Format | Example |
 /// |---|---|
 /// | XML | `clinicalDocument.recordTarget.patientRole.patient.name.given` |
-/// | HL7 | `MSH.3`、`PID.5.1` |
+/// | HL7 | `MSH.3`, `PID.5.1` |
 /// | JSON | `patient.name.given` |
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldValue {
-    /// 从文档根开始的点分隔路径。
+    /// Dot-separated path from the document root.
     pub path: String,
-    /// 本地字段名（路径的最后一段）。
+    /// Local field name (last segment of the path).
     pub name: String,
-    /// 文本内容，已修剪并限制长度。
+    /// Text content, trimmed and length-limited.
     pub value: String,
 }
 
-/// 载荷的规范化、引擎无关视图。
+/// Normalized, engine-independent view of the payload.
 #[derive(Debug, Clone)]
 pub struct Parsed {
     pub format: Format,
-    /// 遇到的元素 / 字段名，按文档顺序。
+    /// Element / field names encountered, in document order.
     pub fields: Vec<String>,
-    /// 访问的节点总数。用于检测病态嵌套。
+    /// Total nodes visited. Used to detect pathological nesting.
     pub node_count: usize,
-    /// 观测到的最大嵌套深度。
+    /// Maximum nesting depth observed.
     pub max_depth: usize,
-    /// 解析过程中产生的发现。
+    /// Findings raised during parsing.
     pub findings: Vec<Finding>,
-    /// 拼接的文本内容，供 AI 分词。已限制长度。
+    /// Concatenated text content for AI tokenization. Length-limited.
     pub text: String,
-    /// 结构化字段值，按文档顺序。
+    /// Structured field values in document order.
     pub values: Vec<FieldValue>,
 }
 
 impl Parsed {
-    /// 无法识别格式时的空结果。
+    /// Empty result when format is unrecognizable.
     fn empty(format: Format) -> Self {
         Self {
             format,
@@ -73,21 +74,22 @@ impl Parsed {
     }
 }
 
-/// 访问节点数的硬上限，与字节大小无关。防护那些在线上很小但会
-/// 膨胀成巨大节点数的载荷。
+/// Hard cap on visited nodes, independent of byte size. Protects against
+/// payloads that are small on the wire but explode into huge node counts.
 const MAX_NODES: usize = 200_000;
 
-/// 嵌套深度的硬上限。
+/// Hard cap on nesting depth.
 const MAX_DEPTH: usize = 128;
 
-/// 提取文本的硬上限（字节）。当文档主要是文本而非结构时限制内存。
+/// Hard cap on extracted text (bytes). Limits memory when a document is
+/// mostly text rather than structure.
 const MAX_TEXT: usize = 4 * 1024 * 1024;
 
-/// 单个字段值的硬上限（字节）。超大值会被截断，而不是允许其
-/// 耗尽文本预算。
+/// Hard cap on a single field value (bytes). Oversized values are truncated
+/// rather than allowed to exhaust the text budget.
 const MAX_VALUE: usize = 8 * 1024;
 
-/// 将请求体解析为 [`Parsed`] 视图。
+/// Parse the request body into a [`Parsed`] view.
 pub fn parse(req: &ScanRequest) -> Result<Parsed, Error> {
     let format = detect_format(req);
     match format {
@@ -98,7 +100,7 @@ pub fn parse(req: &ScanRequest) -> Result<Parsed, Error> {
     }
 }
 
-/// 根据声明的 content-type 判断格式，回退到嗅探。
+/// Determine format from the declared content-type, falling back to sniffing.
 fn detect_format(req: &ScanRequest) -> Format {
     if let Some(ct) = &req.content_type {
         let ct = ct.to_ascii_lowercase();
@@ -142,7 +144,7 @@ fn detect_format(req: &ScanRequest) -> Format {
 
 fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
     let text =
-        std::str::from_utf8(body).map_err(|e| Error::Parse(format!("无效的 UTF-8：{e}")))?;
+        std::str::from_utf8(body).map_err(|e| Error::Parse(format!("invalid UTF-8: {e}")))?;
 
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
@@ -154,7 +156,7 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
     let mut node_count: usize = 0;
     let mut buf = Vec::new();
 
-    // 元素名栈，用于为每个提取的值构建路径。
+    // Element name stack, used to build paths for extracted values.
     let mut stack: Vec<String> = Vec::new();
     let mut values: Vec<FieldValue> = Vec::new();
     let mut extracted = String::new();
@@ -162,14 +164,14 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
     loop {
         let event = reader.read_event_into(&mut buf).map_err(|e| {
             Error::Parse(format!(
-                "XML 格式错误，位置 {}：{e}",
+                "malformed XML at position {}: {e}",
                 reader.buffer_position()
             ))
         })?;
 
         node_count += 1;
         if node_count > MAX_NODES {
-            return Err(Error::Parse(format!("文档超过 {MAX_NODES} 个节点")));
+            return Err(Error::Parse(format!("document exceeds {MAX_NODES} nodes")));
         }
 
         match event {
@@ -177,7 +179,7 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 depth += 1;
                 max_depth = max_depth.max(depth);
                 if depth > MAX_DEPTH {
-                    return Err(Error::Parse(format!("嵌套深度超过 {MAX_DEPTH}")));
+                    return Err(Error::Parse(format!("nesting depth exceeds {MAX_DEPTH}")));
                 }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 check_element(&name, &mut findings);
@@ -188,7 +190,8 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 check_element(&name, &mut findings);
                 fields.push(name.clone());
-                // 自闭合元素没有文本，但其存在本身值得记录为空字段。
+                // Self-closing elements have no text but their presence is
+                // worth recording as an empty field.
                 let path = join_path(&stack, &name);
                 values.push(FieldValue {
                     path,
@@ -228,8 +231,8 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 }
             }
             Event::DocType(ref e) => {
-                // DOCTYPE 本身不恶意，但它是 XXE 和实体扩展攻击的载体，
-                // 所以始终上报。
+                // DOCTYPE is not inherently malicious, but it is the vehicle
+                // for XXE and entity-expansion attacks, so always report it.
                 let raw = String::from_utf8_lossy(e.as_ref()).to_ascii_lowercase();
                 let severity = if raw.contains("system") || raw.contains("public") {
                     Severity::Critical
@@ -240,7 +243,7 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                     Engine::Parser,
                     "xml.doctype",
                     severity,
-                    "文档包含 DOCTYPE 声明",
+                    "document contains DOCTYPE declaration",
                 ));
             }
             Event::Eof => break,
@@ -261,7 +264,7 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
     })
 }
 
-/// 从当前栈和叶子名构建点分隔路径。
+/// Build a dot-separated path from the current stack and leaf name.
 fn join_path(stack: &[String], leaf: &str) -> String {
     if stack.is_empty() {
         leaf.to_owned()
@@ -270,7 +273,7 @@ fn join_path(stack: &[String], leaf: &str) -> String {
     }
 }
 
-/// 将文本追加到提取缓冲区，遵守 [`MAX_TEXT`] 限制。
+/// Append text to the extraction buffer, respecting [`MAX_TEXT`].
 fn append_text(buf: &mut String, content: &str) {
     if buf.len() >= MAX_TEXT {
         return;
@@ -282,7 +285,7 @@ fn append_text(buf: &mut String, content: &str) {
     if content.len() <= remaining {
         buf.push_str(content);
     } else {
-        // 在字符边界处截断。
+        // Truncate at a character boundary.
         let mut end = remaining;
         while end > 0 && !content.is_char_boundary(end) {
             end -= 1;
@@ -291,7 +294,7 @@ fn append_text(buf: &mut String, content: &str) {
     }
 }
 
-/// 将字符串截断到最多 `max` 字节，在字符边界处截断。
+/// Truncate a string to at most `max` bytes, cutting at a character boundary.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -303,40 +306,40 @@ fn truncate(s: &str, max: usize) -> String {
     s[..end].to_owned()
 }
 
-/// 标记在医疗/文档场景中危险的元素名。
+/// Flag element names that are dangerous in a medical/document context.
 fn check_element(name: &str, findings: &mut Vec<Finding>) {
     let local = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
 
     match local.as_str() {
-        // XSLT 可执行任意转换并读取本地文件。
+        // XSLT can execute arbitrary transforms and read local files.
         "stylesheet" | "transform" => findings.push(Finding::new(
             Engine::Parser,
             "xml.xslt.stylesheet",
             Severity::Critical,
-            "内嵌 XSLT 样式表可执行转换",
+            "embedded XSLT stylesheet can execute transforms",
         )),
-        // XInclude 在解析时拉取外部资源。
+        // XInclude fetches external resources at parse time.
         "include" => findings.push(Finding::new(
             Engine::Parser,
             "xml.xinclude",
             Severity::Warn,
-            "xi:include 元素可能引用外部资源",
+            "xi:include element may reference external resources",
         )),
-        // HL7 CDA 允许嵌入对象。
+        // HL7 CDA allows embedded objects.
         "object" | "embed" | "script" => findings.push(Finding::new(
             Engine::Parser,
             "xml.active_content",
             Severity::Critical,
-            format!("活动内容元素 <{local}>"),
+            format!("active content element <{local}>"),
         )),
         _ => {}
     }
 }
 
-/// HL7 v2 是管道符分隔的段格式：`SEG|f1|f2|...`。
+/// HL7 v2 is a pipe-delimited segment format: `SEG|f1|f2|...`.
 fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
     let text =
-        std::str::from_utf8(body).map_err(|e| Error::Parse(format!("无效的 UTF-8：{e}")))?;
+        std::str::from_utf8(body).map_err(|e| Error::Parse(format!("invalid UTF-8: {e}")))?;
 
     let mut fields = Vec::new();
     let mut findings = Vec::new();
@@ -352,7 +355,7 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
         node_count += 1;
         if node_count > MAX_NODES {
             return Err(Error::Parse(format!(
-                "消息超过 {MAX_NODES} 个段"
+                "message exceeds {MAX_NODES} segments"
             )));
         }
 
@@ -363,15 +366,15 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
                 Engine::Parser,
                 "hl7.bad_segment_id",
                 Severity::Warn,
-                "段标识符不是 3 字符代码",
+                "segment identifier is not a 3-character code",
             ));
         }
         fields.push(seg.to_owned());
 
-        // HL7 字段编号从 1 开始，且因段而异：
-        //   MSH-1 是字段分隔符本身，所以 "MSH" 之后的第一个分割部分
-        //   是 MSH-2。
-        //   其他段从 SEG-1 开始。
+        // HL7 fields are 1-based, and the numbering is segment-dependent:
+        //   MSH-1 is the field separator itself, so the first split part
+        //   after "MSH" is MSH-2.
+        //   Other segments start at SEG-1.
         let is_msh = seg == "MSH";
         let first_field = if is_msh { 2 } else { 1 };
 
@@ -404,7 +407,7 @@ fn parse_hl7(body: &[u8]) -> Result<Parsed, Error> {
 
 fn parse_json(body: &[u8]) -> Result<Parsed, Error> {
     let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| Error::Parse(format!("JSON 格式错误：{e}")))?;
+        serde_json::from_slice(body).map_err(|e| Error::Parse(format!("malformed JSON: {e}")))?;
 
     let mut fields = Vec::new();
     let mut node_count = 0usize;
@@ -444,10 +447,10 @@ fn walk_json(
 ) -> Result<usize, Error> {
     *node_count += 1;
     if *node_count > MAX_NODES {
-        return Err(Error::Parse(format!("文档超过 {MAX_NODES} 个节点")));
+        return Err(Error::Parse(format!("document exceeds {MAX_NODES} nodes")));
     }
     if depth > MAX_DEPTH {
-        return Err(Error::Parse(format!("嵌套深度超过 {MAX_DEPTH}")));
+        return Err(Error::Parse(format!("nesting depth exceeds {MAX_DEPTH}")));
     }
 
     let mut deepest = depth;
@@ -483,7 +486,7 @@ fn walk_json(
                 path.pop();
             }
         }
-        // 标量是可提取的值。
+        // Scalars are extractable values.
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -595,7 +598,7 @@ mod tests {
         assert!(parse(&req(Some("application/xml"), "<a><b></a>")).is_err());
     }
 
-    // --- 字段值提取 -------------------------------------------
+    // --- Field value extraction -------------------------------------------
 
     #[test]
     fn xml_extracts_values_with_paths() {
@@ -650,7 +653,7 @@ mod tests {
         let msg = "MSH|^~\\&|SEND|FAC|RECV|FAC|20240101||ADT^A01|1|P|2.4\rPID|1||12345||DOE^JOHN";
         let parsed = parse(&req(Some("application/hl7-v2"), msg)).unwrap();
 
-        // MSH-1 是字段分隔符，所以第一个分割部分是 MSH-2。
+        // MSH-1 is the field separator, so the first split part is MSH-2.
         let msh3 = parsed
             .values
             .iter()
@@ -732,7 +735,7 @@ mod tests {
 
     #[test]
     fn text_budget_is_enforced() {
-        // 多个中等值，总量超过 MAX_TEXT。
+        // Many medium values, total exceeds MAX_TEXT.
         let mut doc = String::from("<doc>");
         let chunk = "y".repeat(1000);
         for _ in 0..(MAX_TEXT / 1000 + 100) {

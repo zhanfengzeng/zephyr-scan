@@ -1,12 +1,13 @@
-//! 报表收集器 —— 从扫描结果提取元数据。
+//! Report collector — extracts metadata from scan results.
 //!
-//! 在管线完成后调用，将扫描元数据写入报表存储。
-//! **载荷内容绝不存储** —— 仅记录格式、判定、发现数等元数据。
+//! Called after the pipeline completes, writing scan metadata to the report store.
+//! **Payload content is never stored** — only metadata such as format,
+//! verdict, and finding count is recorded.
 
 use crate::pipeline::{Finding, ScanReport, Source};
 use crate::report::ScanRecord;
 
-/// 从扫描结果构建报表记录。
+/// Build a report record from a scan result.
 pub fn from_report(
     report: &ScanReport,
     source: Source,
@@ -45,7 +46,7 @@ pub fn from_report(
     }
 }
 
-/// 从发现列表提取格式字符串。
+/// Extract a format string from a content type.
 pub fn format_from_content_type(content_type: Option<&str>) -> String {
     match content_type {
         Some(ct) => {
@@ -73,7 +74,7 @@ fn verdict_str(verdict: crate::pipeline::Verdict) -> &'static str {
     }
 }
 
-/// 引擎类型字符串。
+/// Engine type string.
 pub fn engine_str(finding: &Finding) -> &'static str {
     match finding.engine {
         crate::pipeline::Engine::Precheck => "precheck",

@@ -1,31 +1,34 @@
-//! ICAP 服务器（RFC 3507）。
+//! ICAP server (RFC 3507).
 //!
-//! 实现坐在 HTTP 代理前面所需的子集：
+//! Implements the subset needed to sit in front of an HTTP proxy:
 //!
-//! * `OPTIONS` —— 能力通告。
-//! * `RESPMOD` —— 扫描 HTTP 响应体。
-//! * `REQMOD` —— 扫描 HTTP 请求体。
+//! * `OPTIONS` — capability advertisement.
+//! * `RESPMOD` — scan HTTP response bodies.
+//! * `REQMOD` — scan HTTP request bodies.
 //!
-//! # 流式支持
+//! # Streaming support
 //!
-//! 调用方通过 `Preview` 头自行决定是否启用预览模式：
+//! The caller decides whether to enable preview mode via the `Preview` header:
 //!
-//! - **无 `Preview`**：服务端读完完整封装体后扫描。
-//! - **`Preview: N`**：服务端读 N 字节后尝试早期判定，命中则
-//!   直接返回 204/403（不读完剩余）；未命中则回 `100 Continue`
-//!   继续接收完整内容。
+//! - **No `Preview`**: the server reads the complete encapsulated body,
+//!   then scans.
+//! - **`Preview: N`**: the server reads N bytes, attempts an early verdict;
+//!   on a hit, returns 204/403 directly (without reading the rest); on a
+//!   miss, responds with `100 Continue` and continues receiving the
+//!   complete content.
 //!
-//! # 合规性
+//! # Compliance
 //!
-//! - OPTIONS 通告 `Allow: 204`
-//! - 204 响应带 `Encapsulated: null-body=0`
-//! - 403 响应带 `X-Infection-Found` 头和说明体
-//! - 响应使用 `Transfer-Encoding: chunked`
-//! - 支持 `Connection: close`
+//! - OPTIONS advertises `Allow: 204`
+//! - 204 responses include `Encapsulated: null-body=0`
+//! - 403 responses include `X-Infection-Found` header and an explanation body
+//! - Responses use `Transfer-Encoding: chunked`
+//! - Supports `Connection: close`
 //!
-//! # 隐私
+//! # Privacy
 //!
-//! 封装的 HTTP 消息只解析到足以定位请求体。载荷内容绝不进入日志。
+//! The encapsulated HTTP message is parsed only enough to locate the
+//! request body. Payload content never enters logs.
 
 use std::time::Instant;
 
@@ -36,19 +39,20 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::pipeline::{self, ScanRequest, Source};
 use crate::server::AppState;
 
-/// ICAP 头块的最大大小，在请求体限制生效之前先限制内存。
+/// Maximum size of the ICAP header block, capping memory before the
+/// body limit kicks in.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
-/// 绑定并服务 ICAP，直到进程被要求停止。
+/// Bind and serve ICAP until the process is asked to stop.
 pub async fn serve(addr: &str, state: AppState) -> crate::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(addr = %addr, "ICAP 监听器已绑定");
+    tracing::info!(addr = %addr, "ICAP listener bound");
 
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
-                tracing::warn!(error = %err, "ICAP accept 失败");
+                tracing::warn!(error = %err, "ICAP accept failed");
                 continue;
             }
         };
@@ -56,30 +60,30 @@ pub async fn serve(addr: &str, state: AppState) -> crate::Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_connection(stream, state).await {
-                tracing::warn!(peer = %peer, error = %err, "ICAP 连接失败");
+                tracing::warn!(peer = %peer, error = %err, "ICAP connection failed");
             }
         });
     }
 }
 
-/// ICAP 请求解析结果。
+/// Parsed ICAP request.
 struct IcapRequest {
     method: String,
     encapsulated: Option<String>,
-    /// 调用方声明的预览大小（`Preview: N` 头）。
+    /// Preview size declared by the caller (`Preview: N` header).
     preview_size: Option<usize>,
-    /// 是否要求关闭连接（`Connection: close`）。
+    /// Whether the caller requested connection close (`Connection: close`).
     close_connection: bool,
 }
 
 async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<()> {
     let mut reader = BufReader::new(stream);
 
-    // 循环处理同一连接上的多个请求（keep-alive）。
+    // Loop to handle multiple requests on the same connection (keep-alive).
     loop {
         let req = match parse_request(&mut reader).await? {
             Some(r) => r,
-            None => return Ok(()), // 连接关闭
+            None => return Ok(()), // Connection closed
         };
 
         let close = req.close_connection;
@@ -88,8 +92,8 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
         match result {
             Ok(()) => {}
             Err(err) => {
-                tracing::warn!(error = %err, "ICAP 请求处理失败");
-                // 尝试返回错误响应
+                tracing::warn!(error = %err, "ICAP request handling failed");
+                // Attempt to return an error response
                 let _ = write_error_response(reader.get_mut(), 500, "Internal Server Error").await;
                 return Ok(());
             }
@@ -101,7 +105,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
     }
 }
 
-/// 解析 ICAP 请求行和头部。
+/// Parse the ICAP request line and headers.
 async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Option<IcapRequest>> {
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line).await?;
@@ -126,7 +130,7 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
         }
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
-            return Err(crate::Error::Rejected("ICAP 头块超过限制".into()));
+            return Err(crate::Error::Rejected("ICAP header block exceeds limit".into()));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -158,7 +162,7 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
     }))
 }
 
-/// 根据方法分派请求。
+/// Dispatch the request by method.
 async fn dispatch_request(
     reader: &mut BufReader<TcpStream>,
     req: &IcapRequest,
@@ -179,7 +183,7 @@ async fn dispatch_request(
     }
 }
 
-/// OPTIONS —— 能力通告。
+/// OPTIONS — capability advertisement.
 async fn handle_options(reader: &mut BufReader<TcpStream>) -> crate::Result<()> {
     let headers = "\
         Methods: RESPMOD, REQMOD\r\n\
@@ -193,7 +197,7 @@ async fn handle_options(reader: &mut BufReader<TcpStream>) -> crate::Result<()> 
     write_simple_response(reader.get_mut(), 200, "OK", headers).await
 }
 
-/// RESPMOD / REQMOD —— 扫描封装体。
+/// RESPMOD / REQMOD — scan the encapsulated body.
 async fn handle_scan(
     reader: &mut BufReader<TcpStream>,
     req: &IcapRequest,
@@ -201,19 +205,19 @@ async fn handle_scan(
 ) -> crate::Result<()> {
     let started = Instant::now();
 
-    // 跳过封装头，定位请求体。
+    // Skip the encapsulated headers and locate the request body.
     let body_offset = parse_body_offset(req.encapsulated.as_deref());
     if body_offset > 0 {
         let mut discard = vec![0u8; body_offset];
         reader.read_exact(&mut discard).await?;
     }
 
-    // 如果调用方声明了 Preview，尝试早期判定。
+    // If the caller declared Preview, attempt an early verdict.
     if let Some(preview_size) = req.preview_size {
         return handle_preview(reader, req, state, preview_size, started).await;
     }
 
-    // 无 Preview —— 读完完整封装体后扫描。
+    // No Preview — read the complete encapsulated body, then scan.
     let body = read_chunked(reader, state.settings.scan.max_body_bytes).await?;
     let report = scan_body(&body, req, state);
 
@@ -224,16 +228,16 @@ async fn handle_scan(
         findings = report.findings.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         bytes = body.len(),
-        "ICAP 扫描完成"
+        "ICAP scan completed"
     );
 
     write_scan_response(reader.get_mut(), &report, &body).await
 }
 
-/// Preview 模式 —— 读 N 字节后尝试早期判定。
+/// Preview mode — read N bytes and attempt an early verdict.
 ///
-/// 命中 → 直接返回 204/403（不读完剩余）。
-/// 未命中 → 回 `100 Continue`，继续接收完整内容。
+/// Hit → return 204/403 directly (without reading the rest).
+/// Miss → respond with `100 Continue`, continue receiving the complete content.
 async fn handle_preview(
     reader: &mut BufReader<TcpStream>,
     req: &IcapRequest,
@@ -243,48 +247,48 @@ async fn handle_preview(
 ) -> crate::Result<()> {
     let preview_size = preview_size.min(state.settings.scan.max_body_bytes);
 
-    // 读取预览大小的分块数据。
+    // Read preview-sized chunks of data.
     let mut preview_body = Vec::with_capacity(preview_size);
     let mut remaining = preview_size;
 
     while remaining > 0 {
         let chunk = read_one_chunk(reader, remaining).await?;
         if chunk.is_empty() {
-            break; // 流结束
+            break; // Stream ended
         }
         preview_body.extend_from_slice(&chunk);
         remaining = remaining.saturating_sub(chunk.len());
     }
 
-    // 早期判定：复用预检 + 规则匹配。
+    // Early verdict: reuse precheck + rule matching.
     let early_report = scan_body(&preview_body, req, state);
 
     if early_report.is_blocking() {
-        // 命中 —— 直接返回，不读完剩余。
+        // Hit — return directly without reading the rest.
         tracing::info!(
             id = %early_report.id,
             method = %req.method,
             verdict = ?early_report.verdict,
             elapsed_ms = started.elapsed().as_millis() as u64,
             preview_bytes = preview_body.len(),
-            "ICAP 预览命中，早期拦截"
+            "ICAP preview hit, early block"
         );
 
-        // 消耗剩余数据（最多跳过 64KB，避免阻塞）。
+        // Drain remaining data (skip up to 64KB to avoid blocking).
         let _ = drain_remaining(reader, 64 * 1024).await;
 
         return write_scan_response(reader.get_mut(), &early_report, &preview_body).await;
     }
 
-    // 未命中 —— 回 100 Continue，继续接收完整内容。
+    // Miss — respond with 100 Continue, continue receiving complete content.
     write_continue(reader.get_mut()).await?;
 
-    // 继续读取完整封装体。
+    // Continue reading the complete encapsulated body.
     let mut full_body = preview_body;
     let rest = read_chunked(reader, state.settings.scan.max_body_bytes - full_body.len()).await?;
     full_body.extend_from_slice(&rest);
 
-    // 完整扫描。
+    // Full scan.
     let report = scan_body(&full_body, req, state);
 
     tracing::info!(
@@ -294,19 +298,19 @@ async fn handle_preview(
         findings = report.findings.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         bytes = full_body.len(),
-        "ICAP 完整扫描完成（预览未命中）"
+        "ICAP full scan completed (preview miss)"
     );
 
     write_scan_response(reader.get_mut(), &report, &full_body).await
 }
 
-/// 扫描请求体。
+/// Scan the request body.
 fn scan_body(body: &[u8], req: &IcapRequest, state: &AppState) -> pipeline::ScanReport {
     let scan_req = ScanRequest::new(Source::Icap, None, Bytes::copy_from_slice(body));
     pipeline::run(&scan_req, &state.settings.scan)
 }
 
-/// 解析 `Encapsulated` 头中的请求体偏移。
+/// Parse the body offset from the `Encapsulated` header.
 fn parse_body_offset(encapsulated: Option<&str>) -> usize {
     let Some(enc) = encapsulated else {
         return 0;
@@ -326,7 +330,7 @@ fn parse_body_offset(encapsulated: Option<&str>) -> usize {
     0
 }
 
-/// 读取一个分块。
+/// Read a single chunk.
 async fn read_one_chunk(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
@@ -344,7 +348,7 @@ async fn read_one_chunk(
     };
 
     if size == 0 {
-        // 终止分块
+        // Terminating chunk
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf).await;
         return Ok(Vec::new());
@@ -354,14 +358,14 @@ async fn read_one_chunk(
     let mut chunk = vec![0u8; size];
     reader.read_exact(&mut chunk).await?;
 
-    // 消耗终止分块的 CRLF
+    // Consume the CRLF after the terminating chunk
     let mut crlf = String::new();
     let _ = reader.read_line(&mut crlf).await;
 
     Ok(chunk)
 }
 
-/// 读取所有分块直到终止分块。
+/// Read all chunks until the terminating chunk.
 async fn read_chunked(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
@@ -382,7 +386,7 @@ async fn read_chunked(
     Ok(body)
 }
 
-/// 消耗剩余数据（最多 max_bytes）。
+/// Drain remaining data (up to max_bytes).
 async fn drain_remaining(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
@@ -398,9 +402,9 @@ async fn drain_remaining(
     Ok(())
 }
 
-// ─── 响应写入 ─────────────────────────────────────────────────────────
+// ─── Response writers ─────────────────────────────────────────────────
 
-/// 写入简单响应（无体）。
+/// Write a simple response (no body).
 async fn write_simple_response(
     stream: &mut TcpStream,
     code: u16,
@@ -413,14 +417,14 @@ async fn write_simple_response(
     Ok(())
 }
 
-/// 写入 `100 Continue` 响应。
+/// Write a `100 Continue` response.
 async fn write_continue(stream: &mut TcpStream) -> crate::Result<()> {
     stream.write_all(b"ICAP/1.0 100 Continue\r\n\r\n").await?;
     stream.flush().await?;
     Ok(())
 }
 
-/// 写入错误响应。
+/// Write an error response.
 async fn write_error_response(
     stream: &mut TcpStream,
     code: u16,
@@ -438,10 +442,10 @@ async fn write_error_response(
     write_simple_response(stream, code, reason, &headers).await
 }
 
-/// 写入扫描结果响应。
+/// Write a scan result response.
 ///
-/// - 干净：204 + `Encapsulated: null-body=0`
-/// - 拦截：403 + `X-Infection-Found` + 说明体
+/// - Clean: 204 + `Encapsulated: null-body=0`
+/// - Blocked: 403 + `X-Infection-Found` + explanation body
 async fn write_scan_response(
     stream: &mut TcpStream,
     report: &pipeline::ScanReport,
@@ -454,7 +458,7 @@ async fn write_scan_response(
     }
 }
 
-/// 写入 `204 No Modifications` 响应。
+/// Write a `204 No Modifications` response.
 async fn write_no_modification_response(
     stream: &mut TcpStream,
     report: &pipeline::ScanReport,
@@ -474,12 +478,12 @@ async fn write_no_modification_response(
     Ok(())
 }
 
-/// 写入 `403 Forbidden` 响应（拦截）。
+/// Write a `403 Forbidden` response (blocked).
 async fn write_blocked_response(
     stream: &mut TcpStream,
     report: &pipeline::ScanReport,
 ) -> crate::Result<()> {
-    // 构建威胁摘要
+    // Build threat summary
     let threat_names: Vec<&str> = report
         .findings
         .iter()
@@ -547,7 +551,7 @@ mod tests {
 
     #[test]
     fn parses_preview_size() {
-        // 模拟解析 Preview 头
+        // Simulate parsing the Preview header
         let header = "Preview: 1024";
         let value = header.strip_prefix("Preview:").unwrap().trim();
         assert_eq!(value.parse::<usize>().unwrap(), 1024);
@@ -555,7 +559,7 @@ mod tests {
 
     #[test]
     fn options_advertises_204_and_preview() {
-        // OPTIONS 响应应包含 Allow: 204 和 Preview
+        // OPTIONS response should include Allow: 204 and Preview
         let headers = "\
             Methods: RESPMOD, REQMOD\r\n\
             Allow: 204\r\n\

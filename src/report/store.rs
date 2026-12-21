@@ -1,7 +1,9 @@
-//! 报表存储 —— 复用现有关系型数据库后端（PostgreSQL/MySQL）。
+//! Report store — reuses the existing relational database backend
+//! (PostgreSQL/MySQL).
 //!
-//! 首次使用时自动创建 `scan_records` 表。载荷内容绝不存储 ——
-//! 仅记录元数据（格式、判定、发现数、耗时等）。
+//! Automatically creates the `scan_records` table on first use. Payload
+//! content is never stored — only metadata (format, verdict, finding count,
+//! latency, etc.).
 
 use sqlx::{AnyPool, Row};
 
@@ -11,20 +13,20 @@ use crate::report::{
 };
 use crate::Result;
 
-/// 关系型数据库报表存储（PostgreSQL / MySQL）。
+/// Relational database report store (PostgreSQL / MySQL).
 pub struct ReportStore {
     pool: AnyPool,
 }
 
 impl ReportStore {
-    /// 连接数据库并初始化表结构。
+    /// Connect to the database and initialize the schema.
     pub async fn connect(url: &str) -> Result<Self> {
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(4)
             .connect(url)
             .await
             .map_err(|e| {
-                crate::Error::Other(anyhow::anyhow!("连接报表数据库失败：{e}"))
+                crate::Error::Other(anyhow::anyhow!("failed to connect to report database: {e}"))
             })?;
 
         let store = Self { pool };
@@ -32,7 +34,7 @@ impl ReportStore {
         Ok(store)
     }
 
-    /// 创建表结构和索引。
+    /// Create the schema and indexes.
     async fn init_schema(&self) -> Result<()> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS scan_records (
@@ -52,9 +54,9 @@ impl ReportStore {
         )
         .execute(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("创建报表表失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to create report table: {e}")))?;
 
-        // 索引（已存在时忽略错误）
+        // Indexes (ignore errors if they already exist)
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_scan_ts ON scan_records (timestamp)")
             .execute(&self.pool)
             .await
@@ -67,7 +69,7 @@ impl ReportStore {
         Ok(())
     }
 
-    /// 插入一条扫描记录。
+    /// Insert a single scan record.
     pub async fn insert(&self, record: &ScanRecord) -> Result<()> {
         sqlx::query(
             "INSERT INTO scan_records
@@ -89,12 +91,12 @@ impl ReportStore {
         .bind(record.body_size as i64)
         .execute(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("插入报表记录失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to insert report record: {e}")))?;
 
         Ok(())
     }
 
-    /// 查询汇总统计。
+    /// Query summary statistics.
     pub async fn summary(&self, from: &str, to: &str) -> Result<ReportSummary> {
         let row = sqlx::query(
             "SELECT
@@ -121,7 +123,7 @@ impl ReportStore {
         .bind(to)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询汇总统计失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query summary stats: {e}")))?;
 
         let total: i64 = row.get("total");
         let cache_hits: i64 = row.get("cache_hits");
@@ -162,7 +164,7 @@ impl ReportStore {
         })
     }
 
-    /// 查询触发最多的规则。
+    /// Query the most-triggered rules.
     async fn top_rules(&self, from: &str, to: &str, limit: usize) -> Result<Vec<RuleCount>> {
         let rows = sqlx::query(
             "SELECT rule_ids FROM scan_records
@@ -172,7 +174,7 @@ impl ReportStore {
         .bind(to)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询规则统计失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query rule stats: {e}")))?;
 
         let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for row in rows {
@@ -195,7 +197,7 @@ impl ReportStore {
         Ok(sorted)
     }
 
-    /// 查询各引擎触发计数。
+    /// Query engine trigger counts.
     async fn engine_counts(&self, from: &str, to: &str) -> Result<EngineCounts> {
         let rows = sqlx::query(
             "SELECT rule_ids FROM scan_records
@@ -205,7 +207,7 @@ impl ReportStore {
         .bind(to)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询引擎统计失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query engine stats: {e}")))?;
 
         let mut counts = EngineCounts::default();
         for row in rows {
@@ -232,7 +234,7 @@ impl ReportStore {
         Ok(counts)
     }
 
-    /// 查询耗时百分位。
+    /// Query latency percentiles.
     async fn latency_stats(&self, from: &str, to: &str) -> Result<LatencyStats> {
         let rows = sqlx::query(
             "SELECT elapsed_ms FROM scan_records
@@ -243,7 +245,7 @@ impl ReportStore {
         .bind(to)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询耗时统计失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query latency stats: {e}")))?;
 
         let values: Vec<i64> = rows.iter().map(|r| r.get("elapsed_ms")).collect();
         if values.is_empty() {
@@ -266,7 +268,7 @@ impl ReportStore {
         })
     }
 
-    /// 查询趋势数据（按小时）。
+    /// Query trend data (hourly).
     pub async fn hourly_trend(&self, from: &str, to: &str) -> Result<Vec<TrendPoint>> {
         let rows = sqlx::query(
             "SELECT
@@ -284,7 +286,7 @@ impl ReportStore {
         .bind(to)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询趋势数据失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query trend data: {e}")))?;
 
         let mut points = Vec::new();
         for row in rows {
@@ -300,7 +302,7 @@ impl ReportStore {
         Ok(points)
     }
 
-    /// 查询最近扫描记录。
+    /// Query recent scan records.
     pub async fn recent_scans(&self, limit: usize) -> Result<Vec<ScanRecord>> {
         let rows = sqlx::query(
             "SELECT * FROM scan_records ORDER BY timestamp DESC LIMIT ?",
@@ -308,7 +310,7 @@ impl ReportStore {
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| crate::Error::Other(anyhow::anyhow!("查询最近记录失败：{e}")))?;
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query recent records: {e}")))?;
 
         let mut records = Vec::new();
         for row in rows {
@@ -331,7 +333,7 @@ impl ReportStore {
         Ok(records)
     }
 
-    /// 清理过期记录。
+    /// Clean up expired records.
     pub async fn cleanup(&self, retention_days: u32) -> Result<u64> {
         if retention_days == 0 {
             return Ok(0);
@@ -344,7 +346,7 @@ impl ReportStore {
             .bind(&cutoff_str)
             .execute(&self.pool)
             .await
-            .map_err(|e| crate::Error::Other(anyhow::anyhow!("清理过期记录失败：{e}")))?;
+            .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to clean up expired records: {e}")))?;
 
         Ok(result.rows_affected())
     }

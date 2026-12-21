@@ -1,23 +1,23 @@
-//! 阶段 1 —— 预检。
+//! Stage 1 — Pre-check.
 //!
-//! 在解析之前执行的轻量、低开销防护。职责是拒绝那些分析起来危险或
-//! 浪费资源的输入。
+//! Lightweight, low-cost guards that run before any parsing. Their job is to
+//! reject inputs that are dangerous to analyze or waste resources.
 //!
-//! # 防护列表
+//! # Guard list
 //!
-//! | # | 防护 | 配置键 | 说明 |
+//! | # | Guard | Config key | Description |
 //! |---|---|---|---|
-//! | 1 | 大小限制 | `max_body_bytes` | 始终生效，防资源耗尽 |
-//! | 2 | 类型白名单 | `precheck_allowed_types` | 拒绝不在白名单内的格式 |
-//! | 3 | 类型嗅探 | `precheck_type_sniff` | 声明类型与实际类型矛盾时拒绝 |
-//! | 4 | XML 炸弹防护 | `precheck_bomb_guard` | 字节级检测 DTD 实体声明 |
-//! | 5 | 超时预算 | `precheck_timeout_ms` | 超时跳过剩余检查，不拦截 |
+//! | 1 | Size limit | `max_body_bytes` | Always on, prevents resource exhaustion |
+//! | 2 | Type allowlist | `precheck_allowed_types` | Reject formats not in the allowlist |
+//! | 3 | Type sniffing | `precheck_type_sniff` | Reject when declared type contradicts actual type |
+//! | 4 | XML bomb guard | `precheck_bomb_guard` | Byte-level DTD entity detection |
+//! | 5 | Timeout budget | `precheck_timeout_ms` | Skip remaining checks on timeout (no rejection) |
 //!
-//! # 失败策略
+//! # Error policy
 //!
-//! 预检自身出错（非策略命中）时，由 `precheck_on_error` 决定：
-//! - `skip`（默认）：放行给引擎裁决
-//! - `reject`：直接拒绝
+//! When pre-check itself errors (not a policy hit), `precheck_on_error` decides:
+//! - `skip` (default): pass to engine for adjudication
+//! - `reject`: reject immediately
 
 use std::time::Instant;
 
@@ -25,19 +25,20 @@ use crate::config::{PrecheckErrorPolicy, ScanConfig};
 use crate::pipeline::ScanRequest;
 use crate::Error;
 
-/// 防护载荷免受大小和形态滥用。
+/// Guard the payload against size and shape abuse.
 ///
-/// 当载荷不应被扫描时返回 `Err(Error::Rejected(_))`。
+/// Returns `Err(Error::Rejected(_))` when the payload should not be scanned.
 ///
-/// 每道防护都可通过 [`ScanConfig`] 独立开关。大小限制始终生效 ——
-/// 它是防资源耗尽的第一道防线，由 `max_body_bytes` 控制而非布尔值。
+/// Each guard is individually switchable via [`ScanConfig`]. The size limit
+/// is always enforced — it is the first line of defense against resource
+/// exhaustion, controlled by `max_body_bytes` rather than a boolean.
 pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
-    // 0. 总开关 —— 关闭则跳过所有预检。
+    // 0. Master switch — skip all pre-checks when disabled.
     if !cfg.precheck_enabled {
-        // 大小限制是防资源耗尽的最后防线，即使预检关闭也必须执行。
+        // Size limit is the last line of defense; enforced even when pre-check is off.
         if req.len() > cfg.max_body_bytes {
             return Err(Error::Rejected(format!(
-                "载荷 {} 字节，超过限制 {} 字节",
+                "payload {} bytes exceeds limit {} bytes",
                 req.len(),
                 cfg.max_body_bytes
             )));
@@ -47,22 +48,22 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
 
     let started = Instant::now();
 
-    // 1. 大小限制 —— 始终生效。防资源耗尽的第一道防线；
-    //    调大 max_body_bytes 可放宽。
+    // 1. Size limit — always enforced. First line of defense against
+    //    resource exhaustion; raise max_body_bytes to relax.
     if req.len() > cfg.max_body_bytes {
         return Err(Error::Rejected(format!(
-            "载荷 {} 字节，超过限制 {} 字节",
+            "payload {} bytes exceeds limit {} bytes",
             req.len(),
             cfg.max_body_bytes
         )));
     }
 
-    // 2. 空载荷天然干净；让调用方短路。
+    // 2. Empty payloads are inherently clean; let the caller short-circuit.
     if req.is_empty() {
         return Ok(());
     }
 
-    // 3. 类型白名单 —— 拒绝不在白名单内的格式。
+    // 3. Type allowlist — reject formats not in the allowlist.
     if !cfg.precheck_allowed_types.is_empty() {
         let detected = detect_format(req);
         if let Some(format) = detected {
@@ -72,15 +73,16 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
                 .any(|t| t.eq_ignore_ascii_case(format))
             {
                 return Err(Error::Rejected(format!(
-                    "载荷格式 {format} 不在允许列表 {:?} 内",
+                    "payload format {format} not in allowlist {:?}",
                     cfg.precheck_allowed_types
                 )));
             }
         }
     }
 
-    // 4. 声明类型 vs 实际类型。类型不匹配本身不致命，但声明为
-    //    XML/HL7 却嗅探为压缩包的载荷是危险信号。
+    // 4. Declared type vs actual type. A mismatch is not fatal on its own,
+    //    but a payload declared as XML/HL7 that sniffs as a compressed
+    //    archive is a red flag.
     if cfg.precheck_type_sniff {
         if let Some(declared) = &req.content_type {
             if let Some(actual) = infer::get(&req.body) {
@@ -90,7 +92,7 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
                     || declared.contains("hl7");
                 if declared_is_text && !actual.mime_type().starts_with("text/") {
                     return Err(Error::Rejected(format!(
-                        "声明的 content-type 是 {declared}，但载荷嗅探为 {}",
+                        "declared content-type is {declared}, but payload sniffs as {}",
                         actual.mime_type()
                     )));
                 }
@@ -98,23 +100,24 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
         }
     }
 
-    // 5. XML 炸弹防护：拒绝携带 DTD 实体声明的文档。这是字节级启发式，
-    //    在解析器看到文档之前执行。
+    // 5. XML bomb guard: reject documents with DTD entity declarations.
+    //    Byte-level heuristic, runs before the parser sees the document.
     if cfg.precheck_bomb_guard && looks_like_xml(&req.body) && has_dtd_entity(&req.body) {
         return Err(Error::Rejected(
-            "XML 文档声明了 DTD 实体（可能是实体扩展攻击）".into(),
+            "XML document declares DTD entities (possible entity expansion attack)".into(),
         ));
     }
 
-    // 6. 超时检查 —— 如果预检已超出预算，跳过剩余检查并放行给引擎。
-    //    超时不是拦截条件，只是放弃预检的剩余防护。
+    // 6. Timeout check — if pre-check has exceeded its budget, skip
+    //    remaining checks and pass to the engine. Timeout is not a rejection
+    //    condition; it just abandons the remaining pre-check guards.
     if cfg.precheck_timeout_ms > 0 {
         let elapsed = started.elapsed();
         if elapsed.as_millis() as u64 > cfg.precheck_timeout_ms {
             tracing::warn!(
                 elapsed_ms = elapsed.as_millis() as u64,
                 budget_ms = cfg.precheck_timeout_ms,
-                "预检超时，跳过剩余检查"
+                "pre-check timeout, skipping remaining checks"
             );
         }
     }
@@ -122,25 +125,25 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
     Ok(())
 }
 
-/// 处理预检自身出错时的策略。
+/// Handle errors from the pre-check stage itself.
 ///
-/// `skip` 返回 `Ok(())` 放行给引擎；`reject` 返回 `Err`。
+/// `skip` returns `Ok(())` to pass to the engine; `reject` returns `Err`.
 pub fn handle_error(err: Error, cfg: &ScanConfig) -> Result<(), Error> {
     match cfg.precheck_on_error {
         PrecheckErrorPolicy::Skip => {
-            tracing::warn!(error = %err, "预检出错，按策略跳过放行");
+            tracing::warn!(error = %err, "pre-check error, skipping per policy");
             Ok(())
         }
         PrecheckErrorPolicy::Reject => {
-            tracing::warn!(error = %err, "预检出错，按策略拒绝");
+            tracing::warn!(error = %err, "pre-check error, rejecting per policy");
             Err(err)
         }
     }
 }
 
-/// 从载荷内容推断格式。返回 `"xml"`、`"hl7"`、`"json"` 或 `None`。
+/// Infer format from payload content. Returns `"xml"`, `"hl7"`, `"json"`, or `None`.
 fn detect_format(req: &ScanRequest) -> Option<&'static str> {
-    // 优先使用 content-type 头。
+    // Prefer content-type header.
     if let Some(ct) = &req.content_type {
         let ct_lower = ct.to_ascii_lowercase();
         if ct_lower.contains("xml") {
@@ -154,20 +157,20 @@ fn detect_format(req: &ScanRequest) -> Option<&'static str> {
         }
     }
 
-    // 回退到内容嗅探。
+    // Fall back to content sniffing.
     let head = &req.body[..req.body.len().min(512)];
 
-    // XML：以 `<?xml` 或 `<` 开头。
+    // XML: starts with `<?xml` or `<`.
     if head.starts_with(b"<?xml") || head.starts_with(b"<") {
         return Some("xml");
     }
 
-    // JSON：以 `{` 或 `[` 开头。
+    // JSON: starts with `{` or `[`.
     if head.starts_with(b"{") || head.starts_with(b"[") {
         return Some("json");
     }
 
-    // HL7：以 `MSH` 开头。
+    // HL7: starts with `MSH`.
     if head.starts_with(b"MSH") {
         return Some("hl7");
     }
@@ -180,7 +183,7 @@ fn looks_like_xml(body: &[u8]) -> bool {
     head.windows(5).any(|w| w == b"<?xml".as_slice()) || head.starts_with(b"<")
 }
 
-/// 检测 `<!DOCTYPE ...>` 块内的 `<!ENTITY`。
+/// Detect `<!ENTITY` inside a `<!DOCTYPE ...>` block.
 fn has_dtd_entity(body: &[u8]) -> bool {
     let lower: Vec<u8> = body
         .iter()
@@ -241,7 +244,7 @@ mod tests {
         assert!(check(&req(None, ""), &cfg).is_ok());
     }
 
-    // --- 可开关的防护 -------------------------------------------------
+    // --- Switchable guards ---------------------------------------------
 
     #[test]
     fn bomb_guard_can_be_disabled() {
@@ -260,15 +263,15 @@ mod tests {
             precheck_type_sniff: false,
             ..Default::default()
         };
-        // 声明为 XML 的 ZIP 头通常会被拒绝。
+        // ZIP header declared as XML would normally be rejected.
         let zip_like = "PK\x03\x04not really xml";
         assert!(check(&req(Some("application/xml"), zip_like), &cfg).is_ok());
     }
 
     #[test]
     fn size_limit_is_always_enforced() {
-        // 大小限制没有布尔开关 —— 它由 max_body_bytes 控制，
-        // 即使所有防护都关闭也保持生效。
+        // Size limit has no boolean switch — it is controlled by
+        // max_body_bytes and stays active even when all guards are off.
         let cfg = ScanConfig {
             precheck_enabled: false,
             precheck_type_sniff: false,
@@ -279,7 +282,7 @@ mod tests {
         assert!(check(&req(None, "0123456789"), &cfg).is_err());
     }
 
-    // --- 总开关 -------------------------------------------------------
+    // --- Master switch -------------------------------------------------
 
     #[test]
     fn master_switch_skips_all_guards() {
@@ -287,13 +290,13 @@ mod tests {
             precheck_enabled: false,
             ..Default::default()
         };
-        // 即使载荷包含 DTD 实体，总开关关闭时也不拦截。
+        // Even with DTD entities, master switch off means no rejection.
         let bomb =
             r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><lolz>&lol;</lolz>"#;
         assert!(check(&req(Some("application/xml"), bomb), &cfg).is_ok());
     }
 
-    // --- 类型白名单 ---------------------------------------------------
+    // --- Type allowlist ------------------------------------------------
 
     #[test]
     fn allowed_types_rejects_disallowed_format() {
@@ -301,7 +304,7 @@ mod tests {
             precheck_allowed_types: vec!["xml".into(), "json".into()],
             ..Default::default()
         };
-        // HL7 不在白名单内。
+        // HL7 is not in the allowlist.
         let hl7 = "MSH|^~\\&|SENDING|FACILITY";
         assert!(check(&req(Some("application/hl7-v2"), hl7), &cfg).is_err());
     }
@@ -324,7 +327,7 @@ mod tests {
         assert!(check(&req(None, "MSH|^~\\&|"), &cfg).is_ok());
     }
 
-    // --- 失败策略 -----------------------------------------------------
+    // --- Error policy --------------------------------------------------
 
     #[test]
     fn error_policy_skip_returns_ok() {
@@ -332,7 +335,7 @@ mod tests {
             precheck_on_error: PrecheckErrorPolicy::Skip,
             ..Default::default()
         };
-        let err = Error::Rejected("测试错误".into());
+        let err = Error::Rejected("test error".into());
         assert!(handle_error(err, &cfg).is_ok());
     }
 
@@ -342,11 +345,11 @@ mod tests {
             precheck_on_error: PrecheckErrorPolicy::Reject,
             ..Default::default()
         };
-        let err = Error::Rejected("测试错误".into());
+        let err = Error::Rejected("test error".into());
         assert!(handle_error(err, &cfg).is_err());
     }
 
-    // --- 格式检测 -----------------------------------------------------
+    // --- Format detection ----------------------------------------------
 
     #[test]
     fn detects_xml_by_content_type() {

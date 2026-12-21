@@ -1,37 +1,38 @@
-//! 阶段 4.5 —— 启发式分析（L1.5）。
+//! Stage 4.5 — Heuristic analysis (L1.5).
 //!
-//! 在规则匹配之后、判定融合之前执行。不依赖已知特征码，而是通过分析
-//! **结构异常**和**内容异常**来识别未知威胁。
+//! Runs after rule matching, before verdict fusion. Does not rely on known
+//! signatures; detects unknown threats through **structural anomalies** and
+//! **content anomalies**.
 //!
-//! # 检测项
+//! # Checks
 //!
-//! ## 结构启发式
+//! ## Structural heuristics
 //!
-//! | 检测项 | 配置键 | 说明 |
+//! | Check | Config key | Description |
 //! |---|---|---|
-//! | 嵌套深度异常 | `heuristic_max_depth` | 文档嵌套层数超过阈值 |
-//! | 节点数异常 | `heuristic_max_nodes` | 文档节点数超过阈值 |
+//! | Nesting depth anomaly | `heuristic_max_depth` | Document nesting exceeds threshold |
+//! | Node count anomaly | `heuristic_max_nodes` | Document node count exceeds threshold |
 //!
-//! ## 内容启发式
+//! ## Content heuristics
 //!
-//! | 检测项 | 配置键 | 说明 |
+//! | Check | Config key | Description |
 //! |---|---|---|
-//! | 高熵内容 | `heuristic_entropy_threshold` | 字段值熵值过高（可能编码/混淆） |
-//! | 超长字段 | `heuristic_max_field_len` | 单个字段值长度超过阈值 |
-//! | 控制字符 | — | 不可见控制字符（`\x00`-`\x08` 等） |
-//! | 编码内容 | — | 检测 base64/hex 编码的大段内容 |
+//! | High entropy | `heuristic_entropy_threshold` | Field value entropy too high (possibly encoded/obfuscated) |
+//! | Oversized field | `heuristic_max_field_len` | Single field value exceeds threshold |
+//! | Control characters | — | Invisible control chars (`\x00`-`\x08`, etc.) |
+//! | Encoded content | — | Large base64/hex encoded blocks |
 //!
-//! # 开关
+//! # Switch
 //!
-//! 总开关 `heuristic_enabled` 控制是否运行。各项检测可独立调整阈值。
-//! 关闭后零开销 —— 不执行任何分析。
+//! Master switch `heuristic_enabled` controls execution. Individual check
+//! thresholds are independently tunable. Zero overhead when disabled.
 
 use crate::config::ScanConfig;
 use crate::pipeline::{Engine, Finding, Parsed, Severity};
 
-/// 对解析后的文档运行启发式分析。
+/// Run heuristic analysis on the parsed document.
 ///
-/// 返回检测到的异常列表。未启用时返回空列表。
+/// Returns detected anomalies. Empty when disabled.
 pub fn analyze(parsed: &Parsed, cfg: &ScanConfig) -> Vec<Finding> {
     if !cfg.heuristic_enabled {
         return vec![];
@@ -39,11 +40,11 @@ pub fn analyze(parsed: &Parsed, cfg: &ScanConfig) -> Vec<Finding> {
 
     let mut findings = Vec::new();
 
-    // ─── 结构启发式 ─────────────────────────────────────────────────────
+    // ─── Structural heuristics ──────────────────────────────────────────
     check_depth(parsed, cfg, &mut findings);
     check_node_count(parsed, cfg, &mut findings);
 
-    // ─── 内容启发式 ─────────────────────────────────────────────────────
+    // ─── Content heuristics ─────────────────────────────────────────────
     check_field_entropy(parsed, cfg, &mut findings);
     check_field_length(parsed, cfg, &mut findings);
     check_control_chars(parsed, &mut findings);
@@ -52,7 +53,7 @@ pub fn analyze(parsed: &Parsed, cfg: &ScanConfig) -> Vec<Finding> {
     findings
 }
 
-/// 检测嵌套深度异常。
+/// Detect nesting depth anomaly.
 fn check_depth(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     if parsed.max_depth > cfg.heuristic_max_depth {
         findings.push(Finding::new(
@@ -60,14 +61,14 @@ fn check_depth(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
             "heuristic.depth_exceeded",
             Severity::Warn,
             format!(
-                "文档嵌套深度 {} 超过阈值 {}",
+                "document nesting depth {} exceeds threshold {}",
                 parsed.max_depth, cfg.heuristic_max_depth
             ),
         ));
     }
 }
 
-/// 检测节点数异常。
+/// Detect node count anomaly.
 fn check_node_count(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     if parsed.node_count > cfg.heuristic_max_nodes {
         findings.push(Finding::new(
@@ -75,20 +76,21 @@ fn check_node_count(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Findin
             "heuristic.node_count_exceeded",
             Severity::Warn,
             format!(
-                "文档节点数 {} 超过阈值 {}",
+                "document node count {} exceeds threshold {}",
                 parsed.node_count, cfg.heuristic_max_nodes
             ),
         ));
     }
 }
 
-/// 检测字段值熵值异常。
+/// Detect field value entropy anomaly.
 ///
-/// 高熵内容通常表示编码、加密或混淆的载荷。
+/// High-entropy content typically indicates encoded, encrypted, or
+/// obfuscated payloads.
 fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
         if field.value.len() < 32 {
-            continue; // 短字段不计算熵
+            continue; // Skip short fields
         }
         let entropy = shannon_entropy(field.value.as_bytes());
         if entropy > cfg.heuristic_entropy_threshold {
@@ -97,16 +99,16 @@ fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Fin
                 "heuristic.high_entropy",
                 Severity::Warn,
                 format!(
-                    "字段 {} 熵值 {:.2} 超过阈值 {:.2}（可能包含编码/混淆内容）",
+                    "field {} entropy {:.2} exceeds threshold {:.2} (possibly encoded/obfuscated)",
                     field.path, entropy, cfg.heuristic_entropy_threshold
                 ),
             ));
-            break; // 一个发现足够，避免重复告警
+            break; // One finding is enough, avoid duplicate alerts
         }
     }
 }
 
-/// 检测超长字段值。
+/// Detect oversized field values.
 fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
         if field.value.len() > cfg.heuristic_max_field_len {
@@ -115,7 +117,7 @@ fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Find
                 "heuristic.field_too_long",
                 Severity::Warn,
                 format!(
-                    "字段 {} 长度 {} 字节超过阈值 {} 字节",
+                    "field {} length {} bytes exceeds threshold {} bytes",
                     field.path,
                     field.value.len(),
                     cfg.heuristic_max_field_len
@@ -126,10 +128,10 @@ fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Find
     }
 }
 
-/// 检测不可见控制字符。
+/// Detect invisible control characters.
 ///
-/// 控制字符（`\x00`-`\x08`、`\x0b`、`\x0c`、`\x0e`-`\x1f`）不应出现在
-/// 正常文档的文本字段中。
+/// Control characters (`\x00`-`\x08`, `\x0b`, `\x0c`, `\x0e`-`\x1f`) should
+/// not appear in normal document text fields.
 fn check_control_chars(parsed: &Parsed, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
         let has_control = field
@@ -141,18 +143,18 @@ fn check_control_chars(parsed: &Parsed, findings: &mut Vec<Finding>) {
                 Engine::Rule,
                 "heuristic.control_chars",
                 Severity::Warn,
-                format!("字段 {} 包含不可见控制字符", field.path),
+                format!("field {} contains invisible control characters", field.path),
             ));
             break;
         }
     }
 }
 
-/// 检测 base64/hex 编码的大段内容。
+/// Detect large base64/hex encoded content.
 ///
-/// 编码内容常用于隐藏恶意载荷。检测规则：
-/// - 连续 base64 字符（A-Z, a-z, 0-9, +, /, =）超过 200 字符
-/// - 连续 hex 字符（0-9, a-f, A-F）超过 200 字符
+/// Encoded content is commonly used to hide malicious payloads. Detection:
+/// - Consecutive base64 characters (A-Z, a-z, 0-9, +, /, =) over 200 chars
+/// - Consecutive hex characters (0-9, a-f, A-F) over 200 chars
 fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
     const ENCODED_THRESHOLD: usize = 200;
 
@@ -161,7 +163,7 @@ fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
             continue;
         }
 
-        // 检测连续 base64 段
+        // Detect consecutive base64 runs
         let base64_run = max_consecutive(&field.value, |c| {
             c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='
         });
@@ -171,14 +173,14 @@ fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
                 "heuristic.encoded_content",
                 Severity::Warn,
                 format!(
-                    "字段 {} 包含 {} 字符的连续 base64 编码内容（可能隐藏载荷）",
+                    "field {} contains {} chars of consecutive base64 content (possibly hidden payload)",
                     field.path, base64_run
                 ),
             ));
             return;
         }
 
-        // 检测连续 hex 段
+        // Detect consecutive hex runs
         let hex_run = max_consecutive(&field.value, |c| c.is_ascii_hexdigit());
         if hex_run >= ENCODED_THRESHOLD {
             findings.push(Finding::new(
@@ -186,7 +188,7 @@ fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
                 "heuristic.encoded_content",
                 Severity::Warn,
                 format!(
-                    "字段 {} 包含 {} 字符的连续 hex 编码内容（可能隐藏载荷）",
+                    "field {} contains {} chars of consecutive hex content (possibly hidden payload)",
                     field.path, hex_run
                 ),
             ));
@@ -195,7 +197,7 @@ fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
     }
 }
 
-/// 计算字节序列的香农熵（每字节比特数）。
+/// Compute Shannon entropy of a byte sequence (bits per byte).
 fn shannon_entropy(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
@@ -220,7 +222,7 @@ fn shannon_entropy(data: &[u8]) -> f64 {
     entropy
 }
 
-/// 计算字符串中满足条件的最大连续字符数。
+/// Compute the longest run of consecutive characters matching a predicate.
 fn max_consecutive(s: &str, pred: impl Fn(char) -> bool) -> usize {
     let mut max_run = 0;
     let mut current_run = 0;
@@ -265,7 +267,7 @@ mod tests {
         ScanConfig::default()
     }
 
-    // ─── 开关 ─────────────────────────────────────────────────────────
+    // ─── Switch ─────────────────────────────────────────────────────────
 
     #[test]
     fn disabled_returns_empty() {
@@ -277,7 +279,7 @@ mod tests {
         assert!(analyze(&parsed, &cfg).is_empty());
     }
 
-    // ─── 结构启发式 ───────────────────────────────────────────────────
+    // ─── Structural heuristics ───────────────────────────────────────────
 
     #[test]
     fn depth_exceeded_is_detected() {
@@ -313,12 +315,12 @@ mod tests {
         assert!(!findings.iter().any(|f| f.rule_id == "heuristic.depth_exceeded"));
     }
 
-    // ─── 内容启发式 ───────────────────────────────────────────────────
+    // ─── Content heuristics ─────────────────────────────────────────────
 
     #[test]
     fn high_entropy_is_detected() {
         let cfg = ScanConfig::default();
-        // 随机字节有高熵
+        // Random bytes have high entropy
         let random: String = (0..256).map(|i| char::from((i % 256) as u8)).collect();
         let parsed = make_parsed(vec![("data", &random)]);
         let findings = analyze(&parsed, &cfg);
@@ -381,7 +383,7 @@ mod tests {
             .any(|f| f.rule_id == "heuristic.encoded_content"));
     }
 
-    // ─── 工具函数 ─────────────────────────────────────────────────────
+    // ─── Utility functions ──────────────────────────────────────────────
 
     #[test]
     fn entropy_of_uniform_data_is_high() {

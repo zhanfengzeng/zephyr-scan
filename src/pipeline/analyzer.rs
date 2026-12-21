@@ -1,14 +1,15 @@
-//! 阶段 3 —— AI 分析（L2）。
+//! Stage 3 — AI analysis (L2).
 //!
-//! 对解析后的载荷运行 ONNX 分类器。模型契约固定（见 `models/README.md`）：
+//! Runs an ONNX classifier over the parsed payload. The model contract is
+//! fixed (see `models/README.md`):
 //!
 //! | | |
 //! |---|---|
-//! | 输入 | `input_ids`，`int64`，形状 `[batch, 512]` |
-//! | 输出 | `malicious_prob`，`float32`，形状 `[batch, 1]`，范围 `0..1` |
+//! | Input | `input_ids`, `int64`, shape `[batch, 512]` |
+//! | Output | `malicious_prob`, `float32`, shape `[batch, 1]`, range `0..1` |
 //!
-//! 加载失败的模型**不能**故障开放 —— 管线记录失败，
-//! 判定阶段将其视为降级信号。
+//! A model that fails to load **must not** fail open — the pipeline records
+//! the failure and the verdict stage treats it as a degraded signal.
 
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -17,29 +18,29 @@ use crate::pipeline::parser::Parsed;
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
 
-/// 模型期望的固定序列长度。
+/// Fixed sequence length the model expects.
 pub const MAX_TOKENS: usize = 512;
 
-/// 已加载的 ONNX 分类器。
+/// A loaded ONNX classifier.
 ///
-/// `Session::run` 需要 `&mut self`，所以 session 放在互斥锁后面 ——
-/// 分析器在请求处理器之间共享。
+/// `Session::run` needs `&mut self`, so the session is behind a mutex —
+/// the analyzer is shared across request handlers.
 pub struct Analyzer {
     session: Mutex<ort::session::Session>,
-    /// 达到或超过此概率时标记载荷。
+    /// Flag the payload when probability reaches or exceeds this value.
     threshold: f32,
 }
 
 impl Analyzer {
-    /// 从磁盘加载模型。
+    /// Load a model from disk.
     ///
-    /// # 错误
-    /// 当文件缺失、无法读取、或不是符合预期契约的有效 ONNX 模型时
-    /// 返回错误。
+    /// # Errors
+    /// Returns an error when the file is missing, unreadable, or not a valid
+    /// ONNX model matching the expected contract.
     pub fn load(path: &Path, threshold: f32) -> Result<Self> {
         if !path.exists() {
             return Err(Error::Other(anyhow::anyhow!(
-                "模型文件未找到：{}",
+                "model file not found: {}",
                 path.display()
             )));
         }
@@ -47,14 +48,14 @@ impl Analyzer {
         let environment = ort::init()
             .with_name("zephyr-scan")
             .build()
-            .map_err(|e| Error::Other(anyhow::anyhow!("ort 环境初始化失败：{e}")))?;
+            .map_err(|e| Error::Other(anyhow::anyhow!("ort environment init failed: {e}")))?;
 
         let session = ort::session::Session::builder(&environment)
-            .map_err(|e| Error::Other(anyhow::anyhow!("ort session 构建失败：{e}")))?
+            .map_err(|e| Error::Other(anyhow::anyhow!("ort session build failed: {e}")))?
             .commit_from_file(path)
             .map_err(|e| {
                 Error::Other(anyhow::anyhow!(
-                    "加载模型 {} 失败：{e}",
+                    "failed to load model {}: {e}",
                     path.display()
                 ))
             })?;
@@ -65,9 +66,10 @@ impl Analyzer {
         })
     }
 
-    /// 对解析后的载荷运行推理。
+    /// Run inference on the parsed payload.
     ///
-    /// 当恶意概率达到阈值时返回单条 [`Finding`]，否则返回空向量。
+    /// Returns a single [`Finding`] when the malicious probability reaches the
+    /// threshold, otherwise an empty vec.
     pub fn analyze(&self, parsed: &Parsed) -> Vec<Finding> {
         let tokens = tokenize(&parsed.text);
 
@@ -78,7 +80,7 @@ impl Analyzer {
                     Engine::Ai,
                     "ai.input_error",
                     Severity::Warn,
-                    format!("构建模型输入失败：{err}"),
+                    format!("failed to build model input: {err}"),
                 )];
             }
         };
@@ -90,7 +92,7 @@ impl Analyzer {
                     Engine::Ai,
                     "ai.lock_error",
                     Severity::Warn,
-                    format!("分析器锁中毒：{err}"),
+                    format!("analyzer lock poisoned: {err}"),
                 )];
             }
         };
@@ -98,12 +100,12 @@ impl Analyzer {
         let outputs = match session.run(ort::inputs![input]) {
             Ok(o) => o,
             Err(err) => {
-                // 推理失败不能故障开放。
+                // Inference failure must not fail open.
                 return vec![Finding::new(
                     Engine::Ai,
                     "ai.inference_error",
                     Severity::Warn,
-                    format!("模型推理失败：{err}"),
+                    format!("model inference failed: {err}"),
                 )];
             }
         };
@@ -113,7 +115,7 @@ impl Analyzer {
                 Engine::Ai,
                 "ai.output_error",
                 Severity::Warn,
-                "模型输出无法读取为 float32",
+                "model output could not be read as float32",
             )];
         };
 
@@ -124,25 +126,27 @@ impl Analyzer {
                 Engine::Ai,
                 "ai.classifier",
                 Severity::Critical,
-                format!("AI 分类器标记了载荷（p={probability:.3}）"),
+                format!("AI classifier flagged payload (p={probability:.3})"),
             )]
         } else {
             Vec::new()
         }
     }
 
-    /// 配置的决策阈值。
+    /// Configured decision threshold.
     pub fn threshold(&self) -> f32 {
         self.threshold
     }
 }
 
-/// 将文本转换为固定长度的 token-id 向量。
+/// Convert text to a fixed-length token-id vector.
 ///
-/// 这是**字节级**分词器：每个字节变成其数值，用零填充并截断到
-/// [`MAX_TOKENS`]。它的存在是为了在真实词表训练好之前让管线可以运行。
+/// This is a **byte-level** tokenizer: each byte becomes its numeric value,
+/// padded with zeros and truncated to [`MAX_TOKENS`]. It exists so the pipeline
+/// can be exercised before a real vocabulary is trained.
 ///
-/// 阶段 3.2 会替换为随训练模型一起发布的分词器。
+/// Phase 3.2 replaces this with the tokenizer that ships alongside the
+/// trained model.
 pub fn tokenize(text: &str) -> Vec<i64> {
     let mut tokens: Vec<i64> = text.bytes().take(MAX_TOKENS).map(i64::from).collect();
     tokens.resize(MAX_TOKENS, 0);
@@ -150,29 +154,29 @@ pub fn tokenize(text: &str) -> Vec<i64> {
 }
 
 // ---------------------------------------------------------------------------
-// 全局分析器
+// Global analyzer
 // ---------------------------------------------------------------------------
 
 static ANALYZER: OnceLock<Analyzer> = OnceLock::new();
 
-/// 安装进程级分析器。
+/// Install the process-wide analyzer.
 ///
-/// 如果已安装则返回错误。
+/// Returns an error if already installed.
 pub fn init_global(analyzer: Analyzer) -> Result<()> {
     ANALYZER
         .set(analyzer)
-        .map_err(|_| Error::Other(anyhow::anyhow!("分析器已初始化")))
+        .map_err(|_| Error::Other(anyhow::anyhow!("analyzer already initialized")))
 }
 
-/// 进程级分析器（如已安装）。
+/// Process-wide analyzer, if installed.
 pub fn global() -> Option<&'static Analyzer> {
     ANALYZER.get()
 }
 
-/// 对解析后的载荷运行 AI 分析。
+/// Run AI analysis on the parsed payload.
 ///
-/// 未加载模型时返回空向量 —— 管线将其视为"AI 层不可用"，
-/// 而非"干净"。
+/// Returns an empty vec when no model is loaded — the pipeline treats this
+/// as "AI layer unavailable", not "clean".
 pub fn analyze(parsed: &Parsed) -> Vec<Finding> {
     match ANALYZER.get() {
         Some(analyzer) => analyzer.analyze(parsed),
@@ -180,13 +184,13 @@ pub fn analyze(parsed: &Parsed) -> Vec<Finding> {
     }
 }
 
-/// 当配置中启用了 AI 分析但没有加载模型时发出。
+/// Emitted when AI analysis is enabled in config but no model was loaded.
 pub fn model_missing_finding() -> Finding {
     Finding::new(
         Engine::Ai,
         "ai.model_missing",
         Severity::Warn,
-        "AI 分析已启用但未加载模型；降级运行",
+        "AI analysis enabled but no model loaded; running degraded",
     )
 }
 
@@ -238,7 +242,7 @@ mod tests {
 
     #[test]
     fn analyze_without_model_returns_nothing() {
-        // 单元测试中未安装分析器。
+        // No analyzer is installed in unit tests.
         let parsed = parsed_with_text("hello");
         assert!(analyze(&parsed).is_empty());
     }
@@ -247,21 +251,21 @@ mod tests {
     fn placeholder_model_loads_and_runs() {
         let path = Path::new("models/zephyrscan-v1.onnx");
         if !path.exists() {
-            // 占位模型由 scripts/make_placeholder_model.py 生成，
-            // 已被 gitignore；缺失时跳过。
+            // Placeholder model is generated by scripts/make_placeholder_model.py
+            // and is gitignored; skip if missing.
             return;
         }
 
-        let analyzer = Analyzer::load(path, 0.5).expect("占位模型应能加载");
+        let analyzer = Analyzer::load(path, 0.5).expect("placeholder model should load");
         assert_eq!(analyzer.threshold(), 0.5);
 
-        // 占位模型计算 sigmoid(mean(bytes)/1000)。高字节值的载荷
-        // 应超过 0.5 阈值。
+        // The placeholder computes sigmoid(mean(bytes)/1000). A payload with
+        // high byte values should exceed the 0.5 threshold.
         let high = parsed_with_text(&"\u{00ff}".repeat(100));
         let findings = analyzer.analyze(&high);
         assert!(
             findings.iter().any(|f| f.rule_id == "ai.classifier"),
-            "期望分类器触发，实际得到 {findings:?}"
+            "expected classifier to fire, got {findings:?}"
         );
     }
 }

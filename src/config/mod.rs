@@ -1,11 +1,11 @@
-//! 配置加载。
+//! Configuration loading.
 //!
-//! 分层，优先级从低到高：
+//! Layered, with precedence from low to high:
 //!
-//! 1. 内置默认值（[`Settings::default`]）。
-//! 2. TOML 文件（默认 `conf/zephyrscan.toml`）。
-//! 3. 以 `ZEPHYR_` 为前缀的环境变量，用 `__` 作为嵌套分隔符 ——
-//!    例如 `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`。
+//! 1. Built-in defaults ([`Settings::default`]).
+//! 2. TOML file (default `conf/zephyrscan.toml`).
+//! 3. Environment variables prefixed with `ZEPHYR_`, using `__` as the
+//!    nesting separator — e.g. `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
-/// 完全解析后的运行时配置。
+/// Fully resolved runtime configuration.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Settings {
     #[serde(default)]
@@ -30,15 +30,15 @@ pub struct Settings {
     pub report: ReportConfig,
 }
 
-/// 网络监听器设置。
+/// Network listener settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// HTTP 管理/扫描 API 绑定的地址。
+    /// Address the HTTP management/scan API binds to.
     pub http_addr: String,
-    /// ICAP 监听器绑定的地址。
+    /// Address the ICAP listener binds to.
     pub icap_addr: String,
-    /// 最大并发扫描数。
+    /// Maximum number of concurrent scans.
     pub max_concurrency: usize,
 }
 
@@ -52,13 +52,15 @@ impl Default for ServerConfig {
     }
 }
 
-/// 预检阶段自身出错时的处理策略。
+/// Policy when the precheck stage itself encounters an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PrecheckErrorPolicy {
-    /// 跳过预检，放行给引擎裁决。引擎仍然会扫描载荷。
+    /// Skip the precheck and let the engine decide. The engine still
+    /// scans the payload.
     Skip,
-    /// 直接拒绝载荷。用于要求严格 fail-closed 的部署。
+    /// Reject the payload outright. For deployments requiring strict
+    /// fail-closed semantics.
     Reject,
 }
 
@@ -68,61 +70,70 @@ impl Default for PrecheckErrorPolicy {
     }
 }
 
-/// 扫描管线行为。
+/// Scan pipeline behavior.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ScanConfig {
-    /// 载荷大小硬上限。超过则直接拒绝。
+    /// Hard payload size limit. Payloads exceeding it are rejected.
     pub max_body_bytes: usize,
-    /// 运行预检阶段。关闭则载荷直接进入解析。
+    /// Run the precheck stage. When disabled, payloads go straight to parsing.
     pub precheck_enabled: bool,
-    /// 预检：拒绝嗅探类型与声明的 Content-Type 矛盾的载荷。
+    /// Precheck: reject payloads whose sniffed type contradicts the
+    /// declared Content-Type.
     pub precheck_type_sniff: bool,
-    /// 预检：拒绝声明 DTD 实体的 XML 文档。
+    /// Precheck: reject XML documents that declare DTD entities.
     pub precheck_bomb_guard: bool,
-    /// 预检：允许的格式白名单。为空则不限制。
-    /// 可选值：`xml`、`hl7`、`json`。
+    /// Precheck: format allowlist. Empty means no restriction.
+    /// Valid values: `xml`, `hl7`, `json`.
     pub precheck_allowed_types: Vec<String>,
-    /// 预检：单次预检的超时预算（毫秒）。超时则跳过剩余检查，
-    /// 放行给引擎（不拦截）。0 表示不限时。
+    /// Precheck: per-precheck timeout budget (milliseconds). On timeout,
+    /// remaining checks are skipped and the payload proceeds to the engine
+    /// (not blocked). 0 means no timeout.
     pub precheck_timeout_ms: u64,
-    /// 预检：预检自身出错时的处理策略。
-    /// `skip` 放行给引擎，`reject` 直接拒绝。
+    /// Precheck: policy when the precheck itself errors.
+    /// `skip` lets the engine decide; `reject` blocks outright.
     pub precheck_on_error: PrecheckErrorPolicy,
-    /// 运行 L1 规则引擎。
+    /// Run the L1 rule engine.
     pub rules_enabled: bool,
-    /// 包含 `*.yar` 规则文件的目录，由 yara-x 后端加载。
+    /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
     pub rules_dir: PathBuf,
-    /// 运行 L2 AI 分析器。需要已加载的模型。
+    /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
-    /// 达到或超过此恶意概率时 AI 层标记载荷。
+    /// The AI layer flags a payload when its malicious probability
+    /// reaches or exceeds this value.
     pub ai_threshold: f32,
-    /// 达到或超过此分数时载荷为 [`Verdict::Malicious`]。
+    /// A payload is [`Verdict::Malicious`] at or above this score.
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
     pub block_threshold: f32,
-    /// 达到或超过此分数时载荷为 [`Verdict::Suspicious`]。
+    /// A payload is [`Verdict::Suspicious`] at or above this score.
     ///
     /// [`Verdict::Suspicious`]: crate::pipeline::Verdict::Suspicious
     pub suspect_threshold: f32,
-    /// ONNX 模型路径，`ai_enabled` 时使用。
+    /// ONNX model path, used when `ai_enabled` is true.
     pub model_path: PathBuf,
-    /// 运行启发式分析（L1.5）。关闭则仅依赖规则匹配和 AI 推理。
+    /// Run heuristic analysis (L1.5). When disabled, only rule matching
+    /// and AI inference are used.
     pub heuristic_enabled: bool,
-    /// 启发式分析：最大允许嵌套深度。超过则告警。
+    /// Heuristic: maximum allowed nesting depth. Exceeding it raises a flag.
     pub heuristic_max_depth: usize,
-    /// 启发式分析：最大允许节点数。超过则告警。
+    /// Heuristic: maximum allowed node count. Exceeding it raises a flag.
     pub heuristic_max_nodes: usize,
-    /// 启发式分析：字段值熵值阈值。超过则告警（高熵 = 可能编码/混淆）。
+    /// Heuristic: field value entropy threshold. Exceeding it raises a flag
+    /// (high entropy = potentially encoded/obfuscated).
     pub heuristic_entropy_threshold: f64,
-    /// 启发式分析：最大允许字段值长度（字节）。超过则告警。
+    /// Heuristic: maximum allowed field value length (bytes). Exceeding it
+    /// raises a flag.
     pub heuristic_max_field_len: usize,
-    /// 流式接收：首次尝试判定的窗口大小（KB）。
-    /// 收到足够数据后即尝试判定，不等待完整文件。
+    /// Streaming: window size (KB) for the first verdict attempt.
+    /// A verdict is attempted once enough data has arrived, without
+    /// waiting for the complete file.
     pub stream_window_kb: usize,
-    /// 流式接收：是否允许早期判定。
-    /// `true`（默认）：收到足够数据就判定，命中即返回，不等待完整文件。
-    /// `false`：始终等待完整文件，确保不遗漏尾部威胁。
+    /// Streaming: whether to allow early verdicts.
+    /// `true` (default): decide once enough data is available; on a hit,
+    /// return immediately without waiting for the full file.
+    /// `false`: always wait for the complete file to avoid missing
+    /// threats in the tail.
     pub stream_early_verdict: bool,
 }
 
@@ -154,23 +165,24 @@ impl Default for ScanConfig {
     }
 }
 
-/// LLM（L3）深度语义分析设置。
+/// LLM (L3) deep semantic analysis settings.
 ///
-/// L3 可选且慢（秒级）。用于规则匹配无法捕获的零日威胁和社工内容。
+/// L3 is optional and slow (seconds). Used for zero-day threats and
+/// social-engineering content that rule matching cannot catch.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    /// 启用 L3 分析。默认关闭。
+    /// Enable L3 analysis. Off by default.
     pub enabled: bool,
-    /// OpenAI 兼容的 chat-completions 端点。
+    /// OpenAI-compatible chat-completions endpoint.
     pub endpoint: String,
-    /// API 密钥。优先从 `ZEPHYR_LLM__API_KEY` 读取。
+    /// API key. Prefer reading from `ZEPHYR_LLM__API_KEY`.
     pub api_key: String,
-    /// 传递给端点的模型名。
+    /// Model name passed to the endpoint.
     pub model: String,
-    /// 请求超时（秒）。
+    /// Request timeout (seconds).
     pub timeout_secs: u64,
-    /// 发送给模型的提取文本最大字符数。
+    /// Maximum characters of extracted text sent to the model.
     pub max_input_chars: usize,
 }
 
@@ -187,20 +199,20 @@ impl Default for LlmConfig {
     }
 }
 
-/// 缓存设置。
+/// Cache settings.
 ///
-/// 两层：Redis（L1）和持久化存储（L2）。读取走 L1 → L2，
-/// L2 命中时回填 L1。写入扇出到两层。
+/// Two tiers: Redis (L1) and persistence (L2). Reads go L1 → L2,
+/// with L2 hits backfilling L1. Writes fan out to both tiers.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// 总开关。关闭则完全不缓存。
+    /// Master switch. When disabled, nothing is cached.
     pub enabled: bool,
-    /// 键前缀，让多个部署可以共享一个 Redis。
+    /// Key prefix, so multiple deployments can share one Redis.
     pub key_prefix: String,
-    /// L1 —— Redis。
+    /// L1 — Redis.
     pub redis: RedisConfig,
-    /// L2 —— 持久化存储。`None` 禁用该层。
+    /// L2 — persistence store. `None` disables this tier.
     pub persistence: Option<PersistenceConfig>,
 }
 
@@ -215,13 +227,13 @@ impl Default for CacheConfig {
     }
 }
 
-/// Redis（L1）设置。
+/// Redis (L1) settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RedisConfig {
-    /// Redis 连接字符串，例如 `redis://127.0.0.1:6379`。
+    /// Redis connection string, e.g. `redis://127.0.0.1:6379`.
     pub url: String,
-    /// 缓存条目有效期（秒）。
+    /// Time-to-live for cache entries (seconds).
     pub ttl_secs: u64,
 }
 
@@ -234,20 +246,20 @@ impl Default for RedisConfig {
     }
 }
 
-/// 持久化存储（L2）设置。
+/// Persistence (L2) settings.
 ///
-/// 只激活一种后端类型 —— MongoDB 或关系型数据库。
+/// Only one backend type is active — MongoDB or a relational database.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PersistenceConfig {
-    /// 后端类型：`postgres`、`mysql` 或 `mongodb`。
+    /// Backend type: `postgres`, `mysql`, or `mongodb`.
     #[serde(rename = "type")]
     pub backend_type: PersistenceType,
-    /// 连接字符串。
+    /// Connection string.
     pub url: String,
-    /// 表名（关系型）或集合名（MongoDB）。
+    /// Table name (relational) or collection name (MongoDB).
     pub table: String,
-    /// 条目有效期（秒）。0 表示永不过期。
+    /// Time-to-live for entries (seconds). 0 means never expire.
     pub ttl_secs: u64,
 }
 
@@ -262,7 +274,7 @@ impl Default for PersistenceConfig {
     }
 }
 
-/// 使用哪种持久化后端。
+/// Which persistence backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PersistenceType {
@@ -271,15 +283,15 @@ pub enum PersistenceType {
     Mongodb,
 }
 
-/// 日志输出目标。
+/// Log output destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogOutput {
-    /// 仅输出到 stdout。容器部署推荐。
+    /// Output to stdout only. Recommended for container deployments.
     Stdout,
-    /// 仅输出到文件。传统部署推荐。
+    /// Output to file only. Recommended for traditional deployments.
     File,
-    /// 同时输出到 stdout 和文件。
+    /// Output to both stdout and file.
     Both,
 }
 
@@ -289,15 +301,15 @@ impl Default for LogOutput {
     }
 }
 
-/// 日志轮转策略。
+/// Log rotation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RotationPolicy {
-    /// 按天轮转。
+    /// Rotate daily.
     Daily,
-    /// 按小时轮转。
+    /// Rotate hourly.
     Hourly,
-    /// 按文件大小轮转。
+    /// Rotate by file size.
     Size,
 }
 
@@ -307,23 +319,28 @@ impl Default for RotationPolicy {
     }
 }
 
-/// 日志文件输出设置。
+/// Log file output settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LogFileConfig {
-    /// 日志文件路径。目录不存在时自动创建。
+    /// Log file path. The directory is created automatically if missing.
     pub path: PathBuf,
-    /// 启用日志轮转。关闭则日志持续追加到同一文件，永不轮转。
+    /// Enable log rotation. When disabled, logs append to a single file
+    /// forever.
     pub rotation_enabled: bool,
-    /// 轮转策略：`daily`、`hourly` 或 `size`。仅 `rotation_enabled = true` 时生效。
+    /// Rotation policy: `daily`, `hourly`, or `size`. Only effective when
+    /// `rotation_enabled = true`.
     pub rotation: RotationPolicy,
-    /// 按大小轮转时的单文件上限（MB）。仅 `rotation = "size"` 时生效。
+    /// Per-file size limit for size-based rotation (MB). Only effective
+    /// when `rotation = "size"`.
     pub max_size_mb: u64,
-    /// 保留历史日志文件数。超过时删除最旧的。0 表示不限。
+    /// Number of rotated log files to retain. The oldest are deleted when
+    /// exceeded. 0 means unlimited.
     pub max_files: u32,
-    /// 历史日志保留天数。0 表示不限。
+    /// Number of days to retain historical logs. 0 means unlimited.
     pub max_age_days: u32,
-    /// 是否用 gzip 压缩历史日志文件。仅 `rotation_enabled = true` 时生效。
+    /// Compress historical log files with gzip. Only effective when
+    /// `rotation_enabled = true`.
     pub compress: bool,
 }
 
@@ -341,17 +358,17 @@ impl Default for LogFileConfig {
     }
 }
 
-/// 日志设置。
+/// Logging settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LoggingConfig {
-    /// `json` 用于结构化输出，`pretty` 用于本地开发。
+    /// `json` for structured output, `pretty` for local development.
     pub format: LogFormat,
-    /// `tracing` env-filter 指令，例如 `info,zephyr_scan=debug`。
+    /// `tracing` env-filter directive, e.g. `info,zephyr_scan=debug`.
     pub level: String,
-    /// 输出目标：`stdout`、`file` 或 `both`。
+    /// Output destination: `stdout`, `file`, or `both`.
     pub output: LogOutput,
-    /// 文件输出设置。`output` 为 `stdout` 时忽略。
+    /// File output settings. Ignored when `output` is `stdout`.
     pub file: LogFileConfig,
 }
 
@@ -373,16 +390,17 @@ pub enum LogFormat {
     Pretty,
 }
 
-/// 报表配置。
+/// Report configuration.
 ///
-/// 报表功能记录每次扫描的元数据（不含载荷内容），支持命令行和 HTTP API 查询。
-/// 需要持久化存储才能查询到历史数据 —— 复用 `cache.persistence` 连接。
+/// Reporting records metadata for each scan (no payload content), and
+/// supports querying via CLI and HTTP API. Requires a persistence store to
+/// query historical data — reuses the `cache.persistence` connection.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ReportConfig {
-    /// 是否暴露报表 HTTP API。默认关闭。
+    /// Whether to expose the report HTTP API. Off by default.
     pub api_enabled: bool,
-    /// 数据保留天数。0 表示永久保留。
+    /// Number of days to retain data. 0 means keep forever.
     pub retention_days: u32,
 }
 
@@ -396,33 +414,36 @@ impl Default for ReportConfig {
 }
 
 impl Settings {
-    /// 从可选的 TOML 文件加载设置，然后应用环境变量覆盖。
+    /// Load settings from an optional TOML file, then apply environment
+    /// variable overrides.
     ///
-    /// 支持在主配置文件中通过 `include` 键引入外部 TOML 文件：
+    /// Supports an `include` key in the main config file to pull in
+    /// external TOML files:
     ///
     /// ```toml
-    /// # 引入其他配置文件（路径相对于主配置文件）
+    /// # Pull in other config files (paths relative to the main config)
     /// include = ["cache.toml", "logging.toml"]
     /// ```
     ///
-    /// 合并优先级（从低到高）：
-    /// 1. 引入的文件（按声明顺序，后面的覆盖前面的）
-    /// 2. 主配置文件（覆盖引入文件）
-    /// 3. 环境变量 `ZEPHYR_*`（最高优先级）
+    /// Merge precedence (low to high):
+    /// 1. Included files (in declaration order, later overrides earlier)
+    /// 2. The main config file (overrides included files)
+    /// 3. `ZEPHYR_*` environment variables (highest priority)
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut builder = ::config::Config::builder();
 
         if let Some(path) = path {
-            // 先加载主文件，提取 include 列表。
+            // Load the main file first, then extract the include list.
             let include_paths = extract_includes(path)?;
 
-            // 引入的文件优先级低于主文件，所以先添加。
+            // Included files have lower precedence than the main file,
+            // so add them first.
             for inc in &include_paths {
                 let resolved = resolve_include_path(path, inc);
                 builder = builder.add_source(::config::File::from(resolved).required(false));
             }
 
-            // 主文件覆盖引入文件。
+            // Main file overrides included files.
             builder = builder.add_source(::config::File::from(path).required(false));
         }
 
@@ -434,40 +455,41 @@ impl Settings {
 
         let raw = builder.build()?;
 
-        // 在默认值之上反序列化，让部分文件仍能产出完整的 Settings。
-        // 格式错误的文件是硬错误 —— 在安全工具中静默回退到默认值
-        // 是危险的。`try_deserialize` 会消费 Config，所以克隆它
-        // 用于后续的缺失表检查。
+        // Deserialize on top of defaults, so partial files still produce
+        // a complete Settings. A malformed file is a hard error —
+        // silently falling back to defaults in a security tool is dangerous.
+        // `try_deserialize` consumes the Config, so clone it for the
+        // missing-table checks below.
         let mut settings: Settings = raw.clone().try_deserialize()?;
         settings.apply_defaults_for_missing(&raw);
         settings.validate()?;
         Ok(settings)
     }
 
-    /// 拒绝会产生无意义行为的配置。
+    /// Reject configurations that would produce meaningless behavior.
     fn validate(&self) -> Result<()> {
         if self.scan.suspect_threshold > self.scan.block_threshold {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.suspect_threshold（{}）不能超过 scan.block_threshold（{}）",
+                "scan.suspect_threshold ({}) must not exceed scan.block_threshold ({})",
                 self.scan.suspect_threshold,
                 self.scan.block_threshold
             )));
         }
         if self.scan.max_body_bytes == 0 {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.max_body_bytes 必须大于 0"
+                "scan.max_body_bytes must be greater than 0"
             )));
         }
         if self.server.max_concurrency == 0 {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "server.max_concurrency 必须大于 0"
+                "server.max_concurrency must be greater than 0"
             )));
         }
         Ok(())
     }
 
-    /// `config` crate 会替换整个表而非合并，所以文件中缺失的表
-    /// 在这里从默认值恢复。
+    /// The `config` crate replaces whole tables rather than merging them,
+    /// so tables missing from the file are restored here from defaults.
     fn apply_defaults_for_missing(&mut self, raw: &::config::Config) {
         if raw.get_table("server").is_err() {
             self.server = ServerConfig::default();
@@ -487,9 +509,10 @@ impl Settings {
     }
 }
 
-/// 从主配置文件提取 `include` 列表。
+/// Extract the `include` list from the main config file.
 ///
-/// 文件不存在或解析失败时返回空列表（不致命 —— 主文件可能不存在）。
+/// Returns an empty list if the file doesn't exist or fails to parse
+/// (non-fatal — the main file may be missing).
 fn extract_includes(path: &Path) -> Result<Vec<String>> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -500,7 +523,7 @@ fn extract_includes(path: &Path) -> Result<Vec<String>> {
         Ok(v) => v,
         Err(e) => {
             return Err(crate::Error::Other(anyhow::anyhow!(
-                "配置文件 {} 解析失败：{e}",
+                "failed to parse config file {}: {e}",
                 path.display()
             )));
         }
@@ -519,9 +542,9 @@ fn extract_includes(path: &Path) -> Result<Vec<String>> {
     Ok(includes)
 }
 
-/// 将引入路径解析为绝对路径。
+/// Resolve an include path to an absolute path.
 ///
-/// 相对路径相对于主配置文件的目录。
+/// Relative paths are resolved against the main config file's directory.
 fn resolve_include_path(main_path: &Path, include: &str) -> PathBuf {
     let inc = Path::new(include);
     if inc.is_absolute() {
@@ -572,7 +595,7 @@ mod tests {
         let dir = std::env::temp_dir().join("zephyr_include_test");
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 被引入的文件
+        // Included file
         let inc_path = dir.join("inc.toml");
         std::fs::write(
             &inc_path,
@@ -580,7 +603,7 @@ mod tests {
         )
         .unwrap();
 
-        // 主文件
+        // Main file
         let main_path = dir.join("main.toml");
         std::fs::write(
             &main_path,
@@ -589,11 +612,11 @@ mod tests {
         .unwrap();
 
         let s = Settings::load(Some(&main_path)).unwrap();
-        // 引入文件生效
+        // Included file takes effect
         assert_eq!(s.server.max_concurrency, 128);
-        // 主文件生效
+        // Main file takes effect
         assert_eq!(s.scan.max_body_bytes, 1024);
-        // 未配置的字段保持默认值
+        // Unconfigured fields keep defaults
         assert!(s.scan.rules_enabled);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -619,9 +642,9 @@ mod tests {
         .unwrap();
 
         let s = Settings::load(Some(&main_path)).unwrap();
-        // 主文件覆盖引入文件
+        // Main file overrides included file
         assert_eq!(s.server.max_concurrency, 256);
-        // 引入文件中主文件未覆盖的字段仍然生效
+        // Fields in included file not overridden by main still take effect
         assert_eq!(s.server.http_addr, "0.0.0.0:9090");
 
         std::fs::remove_dir_all(&dir).ok();

@@ -1,11 +1,12 @@
-//! ZephyrScan 入口点。
+//! ZephyrScan entry point.
 //!
-//! 支持两种运行模式：
+//! Supports two modes:
 //!
-//! * **服务模式**（默认）：启动 HTTP 和 ICAP 监听器。
-//! * **报表模式**：`zephyr-scan report` —— 命令行查看扫描统计。
+//! * **Server mode** (default): start HTTP and ICAP listeners.
+//! * **Report mode**: `zephyr-scan report` — CLI scan statistics.
 //!
-//! 两个监听器共享一个 [`AppState`]，所以配置和结果缓存是进程级的。
+//! Both listeners share a single [`AppState`], so config and result cache
+//! are process-wide.
 
 use std::path::PathBuf;
 
@@ -17,12 +18,12 @@ use zephyr_scan::{cache, util, Result};
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // 报表模式
+    // Report mode
     if args.first().map(|s| s.as_str()) == Some("report") {
         return run_report(&args[1..]).await;
     }
 
-    // 服务模式
+    // Server mode
     let config_path = parse_config_path();
     let settings = Settings::load(config_path.as_deref())?;
 
@@ -34,23 +35,23 @@ async fn main() -> Result<()> {
         rules_enabled = settings.scan.rules_enabled,
         ai_enabled = settings.scan.ai_enabled,
         cache_enabled = settings.cache.enabled,
-        "启动 zephyr-scan"
+        "starting zephyr-scan"
     );
 
-    // 构建多级缓存。Redis 是 L1；持久化是 L2。
+    // Build multi-level cache. Redis is L1; persistence is L2.
     let cache = if settings.cache.enabled {
         let redis = match cache::redis::RedisStore::connect(&settings.cache.redis).await {
             Ok(store) => {
-                tracing::info!(url = %settings.cache.redis.url, "redis 缓存已连接");
+                tracing::info!(url = %settings.cache.redis.url, "redis cache connected");
                 Some(std::sync::Arc::new(store) as std::sync::Arc<dyn cache::CacheStore>)
             }
             Err(err) => {
-                tracing::warn!(error = %err, "redis 不可用；不使用 L1 缓存继续运行");
+                tracing::warn!(error = %err, "redis unavailable; running without L1 cache");
                 None
             }
         };
 
-        // 持久化（L2）—— MongoDB 或关系型数据库。
+        // Persistence (L2) — MongoDB or relational database.
         let persistence: Option<std::sync::Arc<dyn cache::CacheStore>> = if let Some(cfg) =
             &settings.cache.persistence
         {
@@ -58,11 +59,11 @@ async fn main() -> Result<()> {
                 zephyr_scan::config::PersistenceType::Mongodb => {
                     match cache::mongo::MongoStore::connect(cfg).await {
                         Ok(store) => {
-                            tracing::info!(url = %cfg.url, "mongodb 持久化已连接");
+                            tracing::info!(url = %cfg.url, "mongodb persistence connected");
                             Some(std::sync::Arc::new(store))
                         }
                         Err(err) => {
-                            tracing::warn!(error = %err, "mongodb 不可用；不使用 L2 运行");
+                            tracing::warn!(error = %err, "mongodb unavailable; running without L2");
                             None
                         }
                     }
@@ -74,12 +75,12 @@ async fn main() -> Result<()> {
                             tracing::info!(
                                 backend = ?cfg.backend_type,
                                 url = %cfg.url,
-                                "关系型持久化已连接"
+                                "relational persistence connected"
                             );
                             Some(std::sync::Arc::new(store))
                         }
                         Err(err) => {
-                            tracing::warn!(error = %err, "关系型存储不可用；不使用 L2 运行");
+                            tracing::warn!(error = %err, "relational store unavailable; running without L2");
                             None
                         }
                     }
@@ -91,12 +92,12 @@ async fn main() -> Result<()> {
 
         cache::CacheManager::new(redis, persistence)
     } else {
-        tracing::info!("结果缓存已禁用");
+        tracing::info!("result cache disabled");
         cache::CacheManager::disabled()
     };
 
-    // 加载 YARA 规则语料库。编译失败的语料库是部署错误 ——
-    // 启动失败，而不是静默使用较弱的规则集运行。
+    // Load YARA rule corpus. A corpus that fails to compile is a deployment
+    // error — fail loudly rather than silently running with weaker rules.
     if settings.scan.rules_enabled {
         match zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir) {
             Ok(engine) => {
@@ -104,7 +105,7 @@ async fn main() -> Result<()> {
                     rules = engine.rule_count(),
                     files = engine.sources().len(),
                     dir = %settings.scan.rules_dir.display(),
-                    "yara-x 规则引擎已加载"
+                    "yara-x rule engine loaded"
                 );
                 zephyr_scan::pipeline::rules::init_global(engine)?;
             }
@@ -112,14 +113,14 @@ async fn main() -> Result<()> {
                 tracing::warn!(
                     error = %err,
                     dir = %settings.scan.rules_dir.display(),
-                    "yara-x 规则引擎不可用；回退到内置规则"
+                    "yara-x rule engine unavailable; falling back to built-in rules"
                 );
             }
         }
     }
 
-    // 加载 AI 模型。加载失败的模型不能故障开放 ——
-    // 管线记录失败并降级运行。
+    // Load AI model. A model that fails to load must not fail open —
+    // the pipeline records the failure and runs degraded.
     if settings.scan.ai_enabled {
         match zephyr_scan::pipeline::analyzer::Analyzer::load(
             &settings.scan.model_path,
@@ -129,7 +130,7 @@ async fn main() -> Result<()> {
                 tracing::info!(
                     model = %settings.scan.model_path.display(),
                     threshold = analyzer.threshold(),
-                    "AI 分析器已加载"
+                    "AI analyzer loaded"
                 );
                 zephyr_scan::pipeline::analyzer::init_global(analyzer)?;
             }
@@ -137,7 +138,7 @@ async fn main() -> Result<()> {
                 tracing::warn!(
                     error = %err,
                     model = %settings.scan.model_path.display(),
-                    "AI 模型不可用；降级运行"
+                    "AI model unavailable; running degraded"
                 );
             }
         }
@@ -145,19 +146,19 @@ async fn main() -> Result<()> {
 
     let state = AppState::new(settings.clone(), cache);
 
-    // ICAP 作为后台任务运行；如果它挂了，进程继续服务 HTTP，
-    // 但失败会被大声记录。
+    // ICAP runs as a background task; if it dies the process keeps serving
+    // HTTP but the failure is logged loudly.
     let icap_addr = settings.server.icap_addr.clone();
     let icap_state = state.clone();
     let icap_task = tokio::spawn(async move {
         if let Err(err) = icap::serve(&icap_addr, icap_state).await {
-            tracing::error!(error = %err, "ICAP 服务器退出");
+            tracing::error!(error = %err, "ICAP server exited");
         }
     });
 
-    // HTTP API。
+    // HTTP API.
     let listener = tokio::net::TcpListener::bind(&settings.server.http_addr).await?;
-    tracing::info!(addr = %settings.server.http_addr, "HTTP 监听器已绑定");
+    tracing::info!(addr = %settings.server.http_addr, "HTTP listener bound");
 
     let app = http::router(state);
 
@@ -166,11 +167,11 @@ async fn main() -> Result<()> {
         .await?;
 
     icap_task.abort();
-    tracing::info!("zephyr-scan 已停止");
+    tracing::info!("zephyr-scan stopped");
     Ok(())
 }
 
-/// 报表模式 —— 命令行查看扫描统计。
+/// Report mode — CLI scan statistics.
 async fn run_report(args: &[String]) -> Result<()> {
     let mut from: Option<String> = None;
     let mut to: Option<String> = None;
@@ -207,31 +208,30 @@ async fn run_report(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    // 默认时间范围：最近 24 小时
+    // Default time range: last 24 hours
     let now = chrono::Utc::now();
     let default_from = (now - chrono::Duration::hours(24)).to_rfc3339();
     let default_to = now.to_rfc3339();
     let from = from.unwrap_or(default_from);
     let to = to.unwrap_or(default_to);
 
-    // 加载配置以获取持久化连接
+    // Load config for persistence connection
     let config_path = parse_config_path();
     let settings = Settings::load(config_path.as_deref())?;
 
-    // 检查持久化存储是否配置
+    // Check if persistence is configured
     let persistence = match &settings.cache.persistence {
         Some(p) => p,
         None => {
-            eprintln!("错误：报表功能需要持久化存储。请在 cache.persistence 中配置数据库连接。");
+            eprintln!("error: reporting requires persistence storage. Configure cache.persistence.");
             return Ok(());
         }
     };
 
-    // 连接报表数据库
+    // Connect to report database
     let store = zephyr_scan::report::store::ReportStore::connect(&persistence.url).await?;
 
     if recent_limit > 0 {
-        // 查询最近记录
         let records = store.recent_scans(recent_limit).await?;
         if format_json {
             println!("{}", serde_json::to_string_pretty(&records).unwrap());
@@ -239,7 +239,6 @@ async fn run_report(args: &[String]) -> Result<()> {
             print_recent_scans(&records);
         }
     } else {
-        // 查询汇总统计
         let summary = store.summary(&from, &to).await?;
         if format_json {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -251,19 +250,19 @@ async fn run_report(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// 打印报表帮助信息。
+/// Print report help.
 fn print_report_help() {
     println!(
-        "zephyr-scan report —— 查看扫描统计\n\n\
-         用法：\n\
-             zephyr-scan report [选项]\n\n\
-         选项：\n\
-             -f, --from <时间>     起始时间（ISO 8601，默认 24 小时前）\n\
-             -t, --to <时间>       结束时间（ISO 8601，默认当前时间）\n\
-             -r, --recent <数量>   查看最近 N 条扫描记录（默认 20）\n\
-             -j, --json            以 JSON 格式输出\n\
-             -h, --help            显示帮助信息\n\n\
-         示例：\n\
+        "zephyr-scan report — view scan statistics\n\n\
+         Usage:\n\
+             zephyr-scan report [options]\n\n\
+         Options:\n\
+             -f, --from <time>     Start time (ISO 8601, default 24h ago)\n\
+             -t, --to <time>       End time (ISO 8601, default now)\n\
+             -r, --recent <count>  View last N scan records (default 20)\n\
+             -j, --json            Output as JSON\n\
+             -h, --help            Show this help\n\n\
+         Examples:\n\
              zephyr-scan report\n\
              zephyr-scan report --from 2026-01-01T00:00:00Z --to 2026-12-31T23:59:59Z\n\
              zephyr-scan report --recent 50\n\
@@ -271,53 +270,53 @@ fn print_report_help() {
     );
 }
 
-/// 打印汇总统计（人类可读格式）。
+/// Print summary statistics (human-readable).
 fn print_summary(summary: &zephyr_scan::report::ReportSummary) {
     println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("║                    ZephyrScan 扫描报表                       ║");
+    println!("║                    ZephyrScan Scan Report                    ║");
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 统计范围: {} ~ {}", summary.from, summary.to);
+    println!("║ Period: {} ~ {}", summary.from, summary.to);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 总扫描次数:     {:>10}", summary.total_scans);
-    println!("║ 总扫描字节:     {:>10}", format_bytes(summary.total_bytes));
-    println!("║ 平均载荷大小:   {:>10}", format_bytes(summary.avg_body_size as u64));
+    println!("║ Total scans:       {:>10}", summary.total_scans);
+    println!("║ Total bytes:       {:>10}", format_bytes(summary.total_bytes));
+    println!("║ Avg payload size:  {:>10}", format_bytes(summary.avg_body_size as u64));
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 判定分布:");
-    println!("║   clean:        {:>10}", summary.verdicts.clean);
-    println!("║   suspicious:   {:>10}", summary.verdicts.suspicious);
-    println!("║   malicious:    {:>10}", summary.verdicts.malicious);
-    println!("║   error:        {:>10}", summary.verdicts.error);
+    println!("║ Verdicts:");
+    println!("║   clean:           {:>10}", summary.verdicts.clean);
+    println!("║   suspicious:      {:>10}", summary.verdicts.suspicious);
+    println!("║   malicious:       {:>10}", summary.verdicts.malicious);
+    println!("║   error:           {:>10}", summary.verdicts.error);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 缓存:");
-    println!("║   命中次数:     {:>10}", summary.cache_hits);
-    println!("║   命中率:       {:>9.1}%", summary.cache_hit_rate * 100.0);
+    println!("║ Cache:");
+    println!("║   hits:            {:>10}", summary.cache_hits);
+    println!("║   hit rate:        {:>9.1}%", summary.cache_hit_rate * 100.0);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 预检拒绝:       {:>10}", summary.precheck_rejections);
+    println!("║ Precheck rejects:  {:>10}", summary.precheck_rejections);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 格式分布:");
-    println!("║   XML:          {:>10}", summary.formats.xml);
-    println!("║   HL7:          {:>10}", summary.formats.hl7);
-    println!("║   JSON:         {:>10}", summary.formats.json);
-    println!("║   unknown:      {:>10}", summary.formats.unknown);
+    println!("║ Formats:");
+    println!("║   XML:             {:>10}", summary.formats.xml);
+    println!("║   HL7:             {:>10}", summary.formats.hl7);
+    println!("║   JSON:            {:>10}", summary.formats.json);
+    println!("║   unknown:         {:>10}", summary.formats.unknown);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 引擎触发:");
-    println!("║   precheck:     {:>10}", summary.engines.precheck);
-    println!("║   parser:       {:>10}", summary.engines.parser);
-    println!("║   rule:         {:>10}", summary.engines.rule);
-    println!("║   heuristic:    {:>10}", summary.engines.heuristic);
-    println!("║   ai:           {:>10}", summary.engines.ai);
+    println!("║ Engine hits:");
+    println!("║   precheck:        {:>10}", summary.engines.precheck);
+    println!("║   parser:          {:>10}", summary.engines.parser);
+    println!("║   rule:            {:>10}", summary.engines.rule);
+    println!("║   heuristic:       {:>10}", summary.engines.heuristic);
+    println!("║   ai:              {:>10}", summary.engines.ai);
     println!("╠══════════════════════════════════════════════════════════════╣");
-    println!("║ 耗时统计 (ms):");
-    println!("║   平均:         {:>10.1}", summary.latency.avg_ms);
-    println!("║   最小:         {:>10}", summary.latency.min_ms);
-    println!("║   最大:         {:>10}", summary.latency.max_ms);
-    println!("║   P50:          {:>10}", summary.latency.p50_ms);
-    println!("║   P95:          {:>10}", summary.latency.p95_ms);
-    println!("║   P99:          {:>10}", summary.latency.p99_ms);
+    println!("║ Latency (ms):");
+    println!("║   avg:             {:>10.1}", summary.latency.avg_ms);
+    println!("║   min:             {:>10}", summary.latency.min_ms);
+    println!("║   max:             {:>10}", summary.latency.max_ms);
+    println!("║   P50:             {:>10}", summary.latency.p50_ms);
+    println!("║   P95:             {:>10}", summary.latency.p95_ms);
+    println!("║   P99:             {:>10}", summary.latency.p99_ms);
 
     if !summary.top_rules.is_empty() {
         println!("╠══════════════════════════════════════════════════════════════╣");
-        println!("║ 触发最多的规则 (前 10):");
+        println!("║ Top triggered rules (top 10):");
         for rule in &summary.top_rules {
             println!("║   {:<40} {:>6}", rule.rule_id, rule.count);
         }
@@ -326,30 +325,20 @@ fn print_summary(summary: &zephyr_scan::report::ReportSummary) {
     println!("╚══════════════════════════════════════════════════════════════╝");
 }
 
-/// 打印最近扫描记录。
+/// Print recent scan records.
 fn print_recent_scans(records: &[zephyr_scan::report::ScanRecord]) {
     if records.is_empty() {
-        println!("暂无扫描记录");
+        println!("No scan records yet");
         return;
     }
 
     println!("{:<38} {:<10} {:<10} {:<8} {:>6} {:>8} {:>6}",
-        "ID", "时间", "格式", "判定", "发现", "耗时ms", "大小");
+        "ID", "Time", "Format", "Verdict", "Hits", "ms", "Size");
     println!("{}", "-".repeat(90));
 
     for r in records {
-        // 截断 ID 显示
-        let id_short = if r.id.len() > 36 {
-            &r.id[..36]
-        } else {
-            &r.id
-        };
-        // 截断时间显示
-        let time_short = if r.timestamp.len() > 19 {
-            &r.timestamp[..19]
-        } else {
-            &r.timestamp
-        };
+        let id_short = if r.id.len() > 36 { &r.id[..36] } else { &r.id };
+        let time_short = if r.timestamp.len() > 19 { &r.timestamp[..19] } else { &r.timestamp };
         println!(
             "{:<38} {:<10} {:<10} {:<8} {:>6} {:>8} {:>6}",
             id_short,
@@ -363,7 +352,7 @@ fn print_recent_scans(records: &[zephyr_scan::report::ScanRecord]) {
     }
 }
 
-/// 格式化字节数。
+/// Format byte count.
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -376,7 +365,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 从 `--config <path>` 或 `ZEPHYR_CONFIG` 解析配置路径。
+/// Parse config path from `--config <path>` or `ZEPHYR_CONFIG`.
 fn parse_config_path() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
 
@@ -386,14 +375,14 @@ fn parse_config_path() -> Option<PathBuf> {
             "--help" | "-h" => {
                 println!(
                     "zephyr-scan {}\n\n\
-                     用法：\n\
-                         zephyr-scan [--config <path>]    启动扫描服务\n\
-                         zephyr-scan report [选项]         查看扫描统计\n\n\
-                     环境变量：\n\
-                         ZEPHYR_CONFIG                    TOML 配置文件路径\n\
-                         ZEPHYR_SCAN__AI_ENABLED          覆盖 scan.ai_enabled\n\
-                         ZEPHYR_CACHE__ENABLED            覆盖 cache.enabled\n\
-                         ZEPHYR_REPORT__API_ENABLED       覆盖 report.api_enabled\n",
+                     Usage:\n\
+                         zephyr-scan [--config <path>]    Start scan server\n\
+                         zephyr-scan report [options]     View scan statistics\n\n\
+                     Environment:\n\
+                         ZEPHYR_CONFIG                    TOML config file path\n\
+                         ZEPHYR_SCAN__AI_ENABLED          Override scan.ai_enabled\n\
+                         ZEPHYR_CACHE__ENABLED            Override cache.enabled\n\
+                         ZEPHYR_REPORT__API_ENABLED       Override report.api_enabled\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -405,7 +394,7 @@ fn parse_config_path() -> Option<PathBuf> {
     std::env::var_os("ZEPHYR_CONFIG").map(PathBuf::from)
 }
 
-/// 当进程收到 SIGINT（Ctrl-C）或 SIGTERM 时解析。
+/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -417,7 +406,7 @@ async fn shutdown_signal() {
             Ok(mut sig) => {
                 sig.recv().await;
             }
-            Err(err) => tracing::warn!(error = %err, "安装 SIGTERM 处理器失败"),
+            Err(err) => tracing::warn!(error = %err, "failed to install SIGTERM handler"),
         }
     };
 
@@ -429,5 +418,5 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 
-    tracing::info!("收到关闭信号");
+    tracing::info!("shutdown signal received");
 }

@@ -1,3 +1,3 @@
-//! 共享工具。
+//! Shared utilities.
 
 pub mod logger;

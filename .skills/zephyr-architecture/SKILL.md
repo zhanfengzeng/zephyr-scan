@@ -1,130 +1,134 @@
 ---
 name: zephyr-architecture
-description: 解释 ZephyrScan 的扫描管线、模块边界和不可协商的不变量。适用于添加管线阶段、修改判定逻辑、修改解析器，或不确定哪个模块负责某项职责时。
+description: Explain ZephyrScan's scan pipeline, module boundaries, and non-negotiable invariants. Use when adding a pipeline stage, changing verdict logic, modifying the parser, or when unsure which module owns a responsibility.
 version: 2.0.0
 ---
 
-# ZephyrScan 架构
+# ZephyrScan Architecture
 
-## 本项目是什么
+## What this project is
 
-一个面向**结构化文档**的内容安全扫描引擎 —— XML、HL7 v2、JSON。它判定一份文档载荷是否可以安全地传递给下游。
+A content-security scanning engine for **structured documents** — XML, HL7 v2, JSON. It decides whether a document payload is safe to pass downstream.
 
-它**不是**通用杀毒软件。不分析 PE/ELF 二进制文件。不要添加二进制恶意软件检测。
+It is **not** a general-purpose antivirus. It does not analyse PE/ELF binaries. Do not add binary-malware detection.
 
-## 模块地图
+## Module map
 
-| 模块 | 路径 | 职责 |
+| Module | Path | Responsibility |
 |---|---|---|
-| ICAP 服务 | `src/server/icap.rs` | RFC 3507 监听器，RESPMOD/REQMOD/OPTIONS，Preview 模式 |
-| HTTP API | `src/server/http.rs` | `/health`、`/api/v1/status`、`/api/v1/scan`、`/api/v1/rules/reload`、`/api/v1/report/*` |
-| 管线 | `src/pipeline/mod.rs` | 阶段编排，`ScanRequest`/`ScanReport` |
-| 预检 | `src/pipeline/precheck.rs` | 大小限制、类型嗅探、炸弹防护、类型白名单、超时预算 |
-| 解析器 | `src/pipeline/parser.rs` | XML / HL7 / JSON 结构提取 |
-| AI 分析器 | `src/pipeline/analyzer.rs` | ONNX 推理（L2） |
-| 规则引擎 | `src/pipeline/rules.rs` | L1 特征匹配，热重载，社区规则导入 |
-| 启发式分析 | `src/pipeline/heuristic.rs` | L1.5 结构与内容异常检测 |
-| 判定 | `src/pipeline/verdict.rs` | 发现融合、阈值判定 |
-| 缓存 | `src/cache/` | 多级缓存：Redis（L1）→ 持久化（L2）→ 引擎（L3） |
-| 报表 | `src/report/` | 扫描元数据记录、命令行查询、HTTP API |
-| 配置 | `src/config/mod.rs` | 分层 TOML + 环境变量 + `include` 引入 |
-| 日志 | `src/util/logger.rs` | 结构化 JSON/pretty + 文件轮转 + gzip 压缩 |
+| ICAP server | `src/server/icap.rs` | RFC 3507 listener, RESPMOD/REQMOD/OPTIONS, Preview mode |
+| HTTP API | `src/server/http.rs` | `/health`, `/api/v1/status`, `/api/v1/scan`, `/api/v1/rules/reload`, `/api/v1/report/*` |
+| Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
+| Pre-check | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards, type allowlist, timeout budget |
+| Parser | `src/pipeline/parser.rs` | XML / HL7 / JSON structural extraction |
+| AI analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2) |
+| Rule engine | `src/pipeline/rules.rs` | L1 signature matching, hot reload, community rule import |
+| Heuristic | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
+| Verdict | `src/pipeline/verdict.rs` | Finding fusion, thresholds |
+| Cache | `src/cache/` | Multi-level: Redis (L1) → Persistence (L2) → Engine (L3) |
+| Reporting | `src/report/` | Scan metadata recording, CLI query, HTTP API |
+| Config | `src/config/mod.rs` | Layered TOML + env vars + `include` |
+| Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation + gzip |
 
-## 管线阶段
+## Pipeline stages
 
-各阶段按固定顺序执行。每个阶段都可能追加 `Finding`。只有预检在拒绝时是终态的。
+Stages run in fixed order. Each may append `Finding`s. Only pre-check is terminal on rejection.
 
-1. **预检** —— 大小限制、类型白名单、类型嗅探、DTD 实体防护、超时预算。
-2. **解析** —— 产出 `Parsed { format, fields, node_count, max_depth, findings }`。
-3. **AI 分析**（L2）—— ONNX 推理，未加载模型时跳过。
-4. **规则匹配**（L1）—— 在原始字节上运行，支持热重载。
-5. **启发式分析**（L1.5）—— 结构异常、内容异常、熵值检测。
-6. **判定** —— 将发现融合为 `(Verdict, score)`。
+1. **Pre-check** — size limits, type allowlist, type sniffing, DTD entity guard, timeout budget.
+2. **Parse** — produces `Parsed { format, fields, node_count, max_depth, findings }`.
+3. **AI analyze** (L2) — ONNX inference; skipped when no model is loaded.
+4. **Rule match** (L1) — runs on raw bytes; supports hot reload.
+5. **Heuristic** (L1.5) — structural anomalies, content anomalies, entropy detection.
+6. **Verdict** — fuses findings into `(Verdict, score)`.
 
-解析失败**不是**致命的。它记录 `parser.failed` 发现，管线继续进入规则匹配。
+A parse failure is **not** fatal. It records a `parser.failed` finding and the pipeline continues to rule matching.
 
-## 不变量 —— 不要破坏这些
+## Invariants — do not break these
 
-### 故障关闭（Fail-closed）
+### Fail-closed
 
-引擎从不 fail-open。
+The engine never fails open.
 
-- 阶段错误产生 `Verdict::Error`，即拦截。
-- `ScanReport::is_blocking()` 对任何非明确 `Clean` 的结果返回 `true`。
-- 缓存失败降级为重新扫描，绝不降级为缓存的错误答案。
-- 缺失 AI 模型产生 `warn` 发现和降级运行，而非静默放行。
-- 规则热重载失败保留旧引擎不变。
+- A stage error produces `Verdict::Error`, which blocks.
+- `ScanReport::is_blocking()` returns `true` for anything not explicitly `Clean`.
+- A cache failure degrades to a fresh scan, never to a cached wrong answer.
+- A missing AI model produces a `warn` finding and a degraded run, not a silent pass.
+- Rule hot-reload failure preserves the old engine unchanged.
 
-唯一刻意的例外：Redis 不可用是性能问题，而非正确性问题。扫描仍然运行。
+The one deliberate exception: unavailable Redis is a performance problem, not a correctness problem. The scan still runs.
 
-### 载荷字节永不进入日志
+### Payload bytes never reach the log
 
-记录标识符、大小、判定和规则 id —— **绝不记录内容**。载荷经常携带患者数据。这适用于 `tracing` 调用、被记录的错误消息和 `Finding::message`。
+Log identifiers, sizes, verdicts, and rule ids — **never content**. Payloads routinely carry patient data. This applies to `tracing` calls, error messages that get logged, and `Finding::message`.
 
-### 载荷字节永不进入报表
+### Payload bytes never reach reporting
 
-报表仅记录元数据（格式、判定、发现数、耗时、大小），**绝不存储载荷内容**。
+Reporting records metadata only (format, verdict, finding count, latency, size) — **never payload content**.
 
-### 解析器是非验证型的
+### Parser is non-validating
 
-解析器从不解析外部实体，也从不获取远程 schema。需要这两者的任何内容都变成 `Finding`。
+The parser never resolves external entities and never fetches remote schemas. Anything requiring either becomes a `Finding` instead.
 
-### 资源上限
+### Resource ceilings
 
-独立于字节大小，用于约束病态输入：
+Independent of byte size, to bound pathological input:
 
 - `MAX_NODES = 200_000`
 - `MAX_DEPTH = 128`
-- `scan.max_body_bytes`（默认 32 MiB）
+- `scan.max_body_bytes` (default 32 MiB)
 
-## 流式接收
+## Streaming reception
 
-流式是**传输层的事，不是扫描层的事** —— 调用方通过协议机制自行决定。
+Streaming is a **transport-layer concern, not a scanning-layer concern** — the server processes whatever data arrives, and the caller decides via protocol mechanisms.
 
 ### ICAP
 
-调用方通过 `Preview: N` 头自行决定：
+The caller decides via the `Preview` header:
 
-- **发送 `Preview: 1024`**：服务端读 1KB → 早期判定 → 命中直接返回 204/403；未命中回 `100 Continue` 继续。
-- **不发送 `Preview`**：服务端读完完整封装体 → 完整扫描。
+- **Sends `Preview: 1024`**: server reads 1KB → early verdict → hit returns 204/403 directly; miss replies `100 Continue` and continues.
+- **No `Preview`**: server reads the full encapsulated body → full scan.
+
+No server-side configuration needed.
 
 ### HTTP
 
-调用方通过传输编码自行决定：
+The caller decides via transfer encoding:
 
-- **`Transfer-Encoding: chunked`**：边收边扫，命中即返回。
-- **`Content-Length: N`**：边收边扫，命中即返回（不等 N 字节收完）。
+- **`Transfer-Encoding: chunked`**: scan while receiving, return on hit.
+- **`Content-Length: N`**: scan while receiving, return on hit (no need to wait for all N bytes).
 
-### 配置
+No server-side configuration needed.
 
-| 配置项 | 默认值 | 作用 |
+### Configuration
+
+| Setting | Default | Purpose |
 |---|---|---|
-| `scan.stream_window_kb` | 64 | 首次判定窗口大小（KB） |
-| `scan.stream_early_verdict` | true | 是否允许早期判定 |
+| `scan.stream_window_kb` | 64 | First-verdict window size (KB) |
+| `scan.stream_early_verdict` | true | Allow early verdict |
 
-## ICAP 合规
+## ICAP compliance
 
-- OPTIONS 通告 `Allow: 204` 和 `Preview: 1024`
-- 204 响应带 `Encapsulated: null-body=0`
-- 403 响应带 `X-Infection-Found` 头和 JSON 说明体
-- 响应使用 `Transfer-Encoding: chunked`
-- 支持 `Connection: close`
+- OPTIONS advertises `Allow: 204` and `Preview: 1024`
+- 204 responses include `Encapsulated: null-body=0`
+- 403 responses include `X-Infection-Found` header and JSON body
+- Responses use `Transfer-Encoding: chunked`
+- Supports `Connection: close`
 
-## 判定评分
+## Verdict scoring
 
-发现按严重度加权，总分钳制到 `0.0..=1.0`：
+Findings are weighted by severity and the total is clamped to `0.0..=1.0`:
 
-| 严重度 | 权重 |
+| Severity | Weight |
 |---|---|
 | `info` | 0.1 |
 | `warn` | 0.4 |
 | `critical` | 1.0 |
 
-单个 `critical` 是决定性的 —— 无论分数如何，判定为 `malicious`。否则分数与 `scan.block_threshold`（0.8）和 `scan.suspect_threshold`（0.3）比较。
+A single `critical` is decisive — verdict is `malicious` regardless of score. Otherwise the score is compared against `scan.block_threshold` (0.8) and `scan.suspect_threshold` (0.3).
 
-默认阈值下的结果阶梯：
+Resulting ladder with default thresholds:
 
-| 发现 | 分数 | 判定 |
+| Findings | Score | Verdict |
 |---|---|---|
 | 1 × info | 0.1 | clean |
 | 3 × info | 0.3 | suspicious |
@@ -132,41 +136,41 @@ version: 2.0.0
 | 2 × warn | 0.8 | malicious |
 | 1 × critical | 1.0 | malicious |
 
-## 启发式分析
+## Heuristic analysis
 
-不依赖已知特征码，通过分析结构异常和内容异常识别未知威胁。
+Does not rely on known signatures; detects unknown threats through structural and content anomalies.
 
-| 类别 | 检测项 | 配置键 | 默认值 |
+| Category | Check | Config Key | Default |
 |---|---|---|---|
-| 结构 | 嵌套深度异常 | `heuristic_max_depth` | 20 |
-| 结构 | 节点数异常 | `heuristic_max_nodes` | 100000 |
-| 内容 | 高熵内容 | `heuristic_entropy_threshold` | 4.5 |
-| 内容 | 超长字段 | `heuristic_max_field_len` | 4096 |
-| 内容 | 控制字符 | — | — |
-| 内容 | 编码内容 | — | — |
+| Structure | Nesting depth anomaly | `heuristic_max_depth` | 20 |
+| Structure | Node count anomaly | `heuristic_max_nodes` | 100000 |
+| Content | High entropy | `heuristic_entropy_threshold` | 4.5 |
+| Content | Oversized field | `heuristic_max_field_len` | 4096 |
+| Content | Control characters | — | — |
+| Content | Encoded content | — | — |
 
-总开关 `heuristic_enabled` 默认开启。关闭后零开销。
+Master switch `heuristic_enabled` defaults to `true`. Zero overhead when disabled.
 
-## 配置结构
+## Configuration structure
 
-配置按模块拆分，通过 `include` 引入：
+Configs are split by module and included via `include`:
 
 ```
 conf/
-├── zephyrscan.toml    ← 主配置（服务器 + include）
-├── scan.toml          ← 扫描管线
+├── zephyrscan.toml    ← Main (server + include)
+├── scan.toml          ← Scan pipeline
 ├── llm.toml           ← LLM
-├── cache.toml         ← 缓存
-├── logging.toml       ← 日志（含轮转）
-└── report.toml        ← 报表
+├── cache.toml         ← Cache
+├── logging.toml       ← Logging (with rotation)
+└── report.toml        ← Reporting
 ```
 
-优先级：引入文件 < 主文件 < 环境变量。
+Precedence: included files < main file < env vars.
 
-## ICAP 偏移语义
+## ICAP offset semantics
 
-`Encapsulated: req-hdr=0, res-hdr=137, res-body=274` —— 请求体偏移是**从封装段开始的绝对偏移**，因此精确跳过 274 字节。不要减去前面的请求头偏移。
+`Encapsulated: req-hdr=0, res-hdr=137, res-body=274` — the body offset is **absolute from the start of the encapsulated section**, so skip exactly 274 bytes. Do not subtract the preceding header offsets.
 
-## 命名说明
+## Naming note
 
-`src/cache/redis_cache.rs` 刻意**不**命名为 `redis.rs` —— 那会遮蔽 `redis` crate 并破坏路径解析。
+`src/cache/redis_cache.rs` is deliberately **not** named `redis.rs` — that would shadow the `redis` crate and break path resolution.
