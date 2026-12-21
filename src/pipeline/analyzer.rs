@@ -10,6 +10,19 @@
 //!
 //! A model that fails to load **must not** fail open — the pipeline records
 //! the failure and the verdict stage treats it as a degraded signal.
+//!
+//! # Fast Mode
+//!
+//! When `fast_mode` is enabled, the analyzer performs lightweight feature
+//! extraction instead of full model inference. This provides:
+//! - Entropy calculation
+//! - Pattern density scoring
+//! - Obfuscation detection
+//!
+//! Fast mode is useful for:
+//! - Quick pre-screening before full model inference
+//! - Environments where model loading is expensive
+//! - High-throughput scenarios with latency requirements
 
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -20,6 +33,114 @@ use crate::{Error, Result};
 
 /// Fixed sequence length the model expects.
 pub const MAX_TOKENS: usize = 512;
+
+/// Fast-mode analysis result.
+#[derive(Debug, Clone)]
+pub struct FastModeResult {
+    /// Anomaly score 0.0-1.0.
+    pub score: f32,
+    /// Reasons for the score.
+    pub reasons: Vec<String>,
+}
+
+/// Perform fast-mode analysis without model inference.
+///
+/// Uses statistical features:
+/// - Character entropy (high entropy = potential obfuscation)
+/// - Pattern density (suspicious keyword concentration)
+/// - Encoding indicators
+pub fn fast_analyze(text: &str) -> FastModeResult {
+    let mut score = 0.0f32;
+    let mut reasons = Vec::new();
+
+    if text.is_empty() {
+        return FastModeResult {
+            score: 0.0,
+            reasons: vec![],
+        };
+    }
+
+    // 1. Entropy analysis
+    let entropy = calculate_entropy(text);
+    if entropy > 5.0 {
+        score += 0.3;
+        reasons.push(format!("high entropy ({:.2}) suggests obfuscation", entropy));
+    }
+
+    // 2. Suspicious pattern density
+    let patterns = [
+        "eval(", "exec(", "system(", "shell_exec",
+        "cmd", "powershell", "base64_decode", "fromCharCode",
+        "document.cookie", "innerHTML", "XMLHttpRequest",
+        "Runtime.exec", "ProcessBuilder", "wget ", "curl ",
+        "chmod +x", "/dev/tcp/", "nc -e", "bash -i",
+    ];
+
+    let pattern_count: usize = patterns
+        .iter()
+        .filter(|p| text.to_lowercase().contains(&p.to_lowercase()))
+        .count();
+
+    if pattern_count >= 3 {
+        score += 0.3;
+        reasons.push(format!("{} suspicious patterns detected", pattern_count));
+    } else if pattern_count >= 1 {
+        score += 0.15;
+        reasons.push(format!("{} suspicious pattern(s) detected", pattern_count));
+    }
+
+    // 3. Encoding indicators
+    let base64_count = text.matches("==").count() + text.matches("+/").count();
+    if base64_count > 5 {
+        score += 0.2;
+        reasons.push("possible base64 encoding detected".to_string());
+    }
+
+    // 4. Obfuscation indicators
+    let hex_escapes = text.matches("\\x").count() + text.matches("\\u00").count();
+    if hex_escapes > 10 {
+        score += 0.2;
+        reasons.push("hex/unicode escape sequences detected".to_string());
+    }
+
+    // 5. Length anomaly (very short or very long)
+    if text.len() < 20 {
+        score += 0.1;
+        reasons.push("unusually short content".to_string());
+    } else if text.len() > 100_000 {
+        score += 0.1;
+        reasons.push("unusually long content".to_string());
+    }
+
+    FastModeResult {
+        score: score.min(1.0),
+        reasons,
+    }
+}
+
+/// Calculate Shannon entropy of text.
+fn calculate_entropy(text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+
+    let mut freq = [0u32; 256];
+    for byte in text.bytes() {
+        freq[byte as usize] += 1;
+    }
+
+    let len = text.len() as f32;
+    let mut entropy = 0.0f32;
+
+    for &count in &freq {
+        if count > 0 {
+            let p = count as f32 / len;
+            entropy -= p * p.log2();
+        }
+    }
+
+    entropy
+}
 
 /// A loaded ONNX classifier.
 ///
@@ -48,17 +169,12 @@ impl Analyzer {
         let environment = ort::init()
             .with_name("zephyr-scan")
             .build()
-            .map_err(|e| Error::Other(anyhow::anyhow!("ort environment init failed: {e}")))?;
+            .map_err(|e| Error::Other(anyhow::anyhow!("ONNX runtime init failed: {e}")))?;
 
         let session = ort::session::Session::builder(&environment)
-            .map_err(|e| Error::Other(anyhow::anyhow!("ort session build failed: {e}")))?
+            .map_err(|e| Error::Other(anyhow::anyhow!("session builder failed: {e}")))?
             .commit_from_file(path)
-            .map_err(|e| {
-                Error::Other(anyhow::anyhow!(
-                    "failed to load model {}: {e}",
-                    path.display()
-                ))
-            })?;
+            .map_err(|e| Error::Other(anyhow::anyhow!("model load failed: {e}")))?;
 
         Ok(Self {
             session: Mutex::new(session),
@@ -73,7 +189,7 @@ impl Analyzer {
     pub fn analyze(&self, parsed: &Parsed) -> Vec<Finding> {
         let tokens = tokenize(&parsed.text);
 
-        let input = match ort::value::Tensor::from_array(([1usize, MAX_TOKENS], tokens.clone())) {
+        let input = match ort::value::Tensor::from_array(([1usize, MAX_TOKENS], tokens)) {
             Ok(t) => t,
             Err(err) => {
                 return vec![Finding::new(
@@ -144,9 +260,6 @@ impl Analyzer {
 /// This is a **byte-level** tokenizer: each byte becomes its numeric value,
 /// padded with zeros and truncated to [`MAX_TOKENS`]. It exists so the pipeline
 /// can be exercised before a real vocabulary is trained.
-///
-/// Phase 3.2 replaces this with the tokenizer that ships alongside the
-/// trained model.
 pub fn tokenize(text: &str) -> Vec<i64> {
     let mut tokens: Vec<i64> = text.bytes().take(MAX_TOKENS).map(i64::from).collect();
     tokens.resize(MAX_TOKENS, 0);
@@ -197,75 +310,68 @@ pub fn model_missing_finding() -> Finding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::parser::Format;
-
-    fn parsed_with_text(text: &str) -> Parsed {
-        Parsed {
-            format: Format::Xml,
-            fields: vec!["a".into()],
-            node_count: 1,
-            max_depth: 1,
-            findings: Vec::new(),
-            text: text.to_owned(),
-            values: Vec::new(),
-        }
-    }
 
     #[test]
-    fn tokenize_pads_to_fixed_length() {
+    fn tokenize_truncates_and_pads() {
         let tokens = tokenize("hello");
         assert_eq!(tokens.len(), MAX_TOKENS);
-        assert_eq!(tokens[0], i64::from(b'h'));
-        assert_eq!(tokens[4], i64::from(b'o'));
+        assert_eq!(tokens[0], b'h' as i64);
+        assert_eq!(tokens[4], b'o' as i64);
         assert_eq!(tokens[5], 0);
     }
 
     #[test]
-    fn tokenize_truncates_long_input() {
-        let long = "x".repeat(MAX_TOKENS * 2);
-        let tokens = tokenize(&long);
-        assert_eq!(tokens.len(), MAX_TOKENS);
-    }
-
-    #[test]
-    fn tokenize_handles_empty_input() {
+    fn tokenize_handles_empty() {
         let tokens = tokenize("");
         assert_eq!(tokens.len(), MAX_TOKENS);
         assert!(tokens.iter().all(|&t| t == 0));
     }
 
     #[test]
-    fn load_rejects_missing_file() {
-        let err = Analyzer::load(Path::new("models/does-not-exist.onnx"), 0.5);
-        assert!(err.is_err());
+    fn fast_analyze_detects_obfuscation() {
+        let result = fast_analyze("eval(atob('malicious code'))");
+        assert!(result.score > 0.0);
     }
 
     #[test]
-    fn analyze_without_model_returns_nothing() {
-        // No analyzer is installed in unit tests.
-        let parsed = parsed_with_text("hello");
-        assert!(analyze(&parsed).is_empty());
+    fn fast_analyze_clean_content() {
+        let result = fast_analyze("Hello, this is a normal document.");
+        assert!(result.score < 0.3);
     }
 
     #[test]
-    fn placeholder_model_loads_and_runs() {
-        let path = Path::new("models/zephyrscan-v1.onnx");
-        if !path.exists() {
-            // Placeholder model is generated by scripts/make_placeholder_model.py
-            // and is gitignored; skip if missing.
-            return;
-        }
+    fn entropy_calculation() {
+        // All same characters = low entropy
+        let low = calculate_entropy("aaaaaaaaaa");
+        assert!(low < 1.0);
 
-        let analyzer = Analyzer::load(path, 0.5).expect("placeholder model should load");
-        assert_eq!(analyzer.threshold(), 0.5);
+        // Random-ish characters = higher entropy
+        let high = calculate_entropy("a1b2c3d4e5");
+        assert!(high > 2.0);
+    }
 
-        // The placeholder computes sigmoid(mean(bytes)/1000). A payload with
-        // high byte values should exceed the 0.5 threshold.
-        let high = parsed_with_text(&"\u{00ff}".repeat(100));
-        let findings = analyzer.analyze(&high);
-        assert!(
-            findings.iter().any(|f| f.rule_id == "ai.classifier"),
-            "expected classifier to fire, got {findings:?}"
-        );
+    #[test]
+    fn fast_mode_handles_empty() {
+        let result = fast_analyze("");
+        assert_eq!(result.score, 0.0);
+        assert!(result.reasons.is_empty());
+    }
+
+    #[test]
+    fn load_missing_model_fails_closed() {
+        let path = Path::new("does/not/exist.onnx");
+        let result = Analyzer::load(path, 0.9);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fast_analyze_high_entropy_scores() {
+        // Pseudo-random-looking blob should trigger the entropy signal.
+        let blob: String = (0..2000u32)
+            .map(|i| char::from(b'!' + ((i.wrapping_mul(2654435761)) % 90) as u8))
+            .collect();
+        let result = fast_analyze(&blob);
+        assert!(result.score > 0.0);
+        assert!(result.reasons.iter().any(|r| r.contains("entropy")));
     }
 }

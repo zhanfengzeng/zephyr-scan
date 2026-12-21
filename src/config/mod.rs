@@ -144,6 +144,9 @@ pub struct ScanConfig {
     /// The AI layer flags a payload when its malicious probability
     /// reaches or exceeds this value.
     pub ai_threshold: f32,
+    /// Enable AI fast mode: statistical analysis instead of model inference.
+    /// Useful for high-throughput or low-latency scenarios.
+    pub ai_fast_mode: bool,
     /// A payload is [`Verdict::Malicious`] at or above this score.
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
@@ -229,6 +232,7 @@ impl Default for ScanConfig {
             rules_reload_interval_secs: 60,
             ai_enabled: false,
             ai_threshold: 0.5,
+            ai_fast_mode: false,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             model_path: PathBuf::from("models/zephyrscan-v1.onnx"),

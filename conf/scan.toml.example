@@ -263,6 +263,15 @@ model_path = "models/zephyrscan-v1.onnx"
 #     Low FPs (may miss):         0.7 ~ 0.8
 ai_threshold = 0.5
 
+# AI fast mode
+#   Type:    Boolean
+#   Default: false
+#   Note:    When enabled, uses statistical analysis (entropy, patterns)
+#            instead of ONNX model inference. Faster but less accurate.
+#            Useful for high-throughput or low-latency scenarios.
+#            Provides: entropy analysis, pattern density, encoding detection
+ai_fast_mode = false
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  Verdict Thresholds                                                     │
 # └─────────────────────────────────────────────────────────────────────────┘

@@ -98,6 +98,51 @@ python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 
+## Signatures Repository
+
+ZephyrScan uses a separate repository for detection signatures:
+
+**[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)**
+
+```
+zephyr-scan-signatures/
+├── yara/
+│   ├── documents/    # XML/HL7/JSON rules
+│   ├── binary/       # PE/ELF rules
+│   └── imported/     # Community rules (Neo23x0, etc.)
+├── hashes/
+│   ├── md5.txt       # Malware MD5 hashes
+│   ├── sha1.txt      # Malware SHA1 hashes
+│   └── sha256.txt    # Malware SHA256 hashes
+└── scripts/          # Update & validation scripts
+```
+
+**Relationship:**
+- `zephyr-scan` — scanning engine (this repo)
+- `zephyr-scan-signatures` — detection rules and hashes
+
+**Deployment:**
+
+```bash
+# Clone signatures alongside the engine
+git clone https://github.com/zhanfengzeng/zephyr-scan-signatures.git
+
+# Or install to system directory
+git clone https://github.com/zhanfengzeng/zephyr-scan-signatures.git /opt/zephyr-scan-signatures
+cd /opt/zephyr-scan-signatures
+./scripts/install.sh --install-dir /opt/zephyr-scan-signatures --cron
+```
+
+**Configuration:**
+
+```toml
+[scan]
+rules_dir = "./zephyr-scan-signatures/yara"  # Local clone
+# rules_dir = "/opt/zephyr-scan-signatures/yara"  # System install
+```
+
+See [Deployment Guide](docs/deployment.md) for auto-update setup.
+
 ## Architecture
 
 ```
