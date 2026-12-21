@@ -24,6 +24,8 @@ use crate::pipeline::{self, ScanReport, ScanRequest, Source};
 use crate::report;
 use crate::server::AppState;
 
+use futures::StreamExt;
+
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;

@@ -35,7 +35,7 @@ toml = "0.8"
 quick-xml = "0.37"
 
 # --- rule engine (L1) ---
-yara-x = "1.25"
+yara-x = { version = "1.25", features = ["pe-module", "elf-module", "macho-module"] }
 
 # --- AI inference (L2) ---
 ort = "2.0.0-rc.15"

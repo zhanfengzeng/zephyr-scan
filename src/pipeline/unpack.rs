@@ -410,8 +410,6 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
 /// Uses `sevenz-rust2` for pure-Rust 7z/LZMA/LZMA2 decoding.
 /// Encrypted entries are detected and reported as Critical findings.
 pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
-    use sevenz_rust2::Password;
-
     let mut entries = Vec::new();
     let mut findings = Vec::new();
     let mut total_decompressed: usize = 0;
@@ -421,8 +419,8 @@ pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
 
     let result = sevenz_rust2::decompress_with_extract_fn(
         reader,
-        Password::empty(),
-        |entry, reader, _path| {
+        std::path::Path::new("/dev/null"),
+        |entry, reader, _dest| {
             let path = entry.name().to_string();
 
             // Skip directories.

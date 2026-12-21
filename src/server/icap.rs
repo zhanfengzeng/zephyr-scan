@@ -335,7 +335,12 @@ fn parse_body_offset(encapsulated: Option<&str>) -> usize {
             let Ok(offset) = offset.trim().parse::<usize>() else {
                 continue;
             };
-            if name.trim().ends_with("-body") {
+            let name = name.trim();
+            // Exclude null-body (no actual body).
+            if name == "null-body" {
+                continue;
+            }
+            if name.ends_with("-body") {
                 return offset;
             }
         }

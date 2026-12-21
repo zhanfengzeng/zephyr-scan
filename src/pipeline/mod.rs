@@ -28,6 +28,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+pub use parser::{FieldValue, Format, Parsed};
 pub use verdict::{Severity, Verdict};
 
 /// Which frontend the request came from.
