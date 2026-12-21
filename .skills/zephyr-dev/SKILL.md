@@ -1,7 +1,7 @@
 ---
 name: zephyr-dev
 description: 构建、测试、静态检查和运行 ZephyrScan Rust 项目。适用于编译、运行测试、修复 clippy 警告、格式化代码、本地启动服务，或排查本机 Rust 工具链问题。
-version: 1.0.0
+version: 2.0.0
 ---
 
 # ZephyrScan 开发工作流
@@ -47,10 +47,14 @@ cargo test
 
 ```bash
 cargo build
-./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml.example
+# 复制配置文件（首次）
+cp conf/zephyrscan.toml.example conf/zephyrscan.toml
+cp conf/*.toml.example conf/  # 然后重命名去掉 .example
+
+./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml
 ```
 
-然后：
+### 扫描测试
 
 ```bash
 curl -sS http://localhost:8080/health
@@ -60,13 +64,33 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   --data-binary @tests/test_samples/clean/cda_summary.xml
 ```
 
-ICAP 监听 `1344` 端口。用原始 socket 测试：
+### ICAP 测试
 
 ```python
 import socket
 s = socket.create_connection(('127.0.0.1', 1344), timeout=5)
 s.sendall(b'OPTIONS icap://localhost/respmod ICAP/1.0\r\nHost: localhost\r\n\r\n')
 print(s.recv(4096).decode())
+```
+
+### 报表测试
+
+```bash
+# 命令行报表
+./target/debug/zephyr-scan.exe report
+./target/debug/zephyr-scan.exe report --recent 50
+./target/debug/zephyr-scan.exe report --json
+
+# HTTP 报表（需 report.api_enabled = true）
+curl http://localhost:8080/api/v1/report/summary
+curl http://localhost:8080/api/v1/report/recent?limit=20
+```
+
+### 规则导入
+
+```bash
+python scripts/import_rules.py https://github.com/Yara-Rules/rules
+curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 
 ## 环境约束
@@ -81,7 +105,7 @@ print(s.recv(4096).decode())
 | 路径 | 内容 |
 |---|---|
 | `src/**/*.rs` `#[cfg(test)]` | 单元测试，与代码同处 |
-| `tests/test_parser.rs` | 集成：解析 + 端到端管线 + 启发式 + 预检 |
+| `tests/test_parser.rs` | 集成：解析 + 端到端管线 + 启发式 + 预检 + 流式 |
 | `tests/test_rules.rs` | 集成：规则引擎 + 判定融合 |
 | `tests/test_samples/clean/` | 良性 XML/HL7/JSON 样本 |
 | `tests/test_samples/malicious/` | XXE、XSLT、脚本注入、EICAR、炸弹样本 |
