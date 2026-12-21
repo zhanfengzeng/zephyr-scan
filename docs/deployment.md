@@ -51,6 +51,56 @@ Config is layered — built-in defaults, TOML file, environment variables. For t
 | `scan.max_body_bytes` | As low as traffic allows | Caps worst-case memory usage |
 | `server.max_concurrency` | Set per CPU core count | Prevents queue collapse under load |
 
+## Signatures Repository
+
+ZephyrScan supports an external signatures repository for managing YARA rules, hash signatures, and feature patterns.
+
+### Deploy signatures
+
+```bash
+# Clone signatures repository
+git clone https://github.com/zhanfengzeng/zephyr-scan-signatures.git /opt/zephyr-scan-signatures
+
+# Import additional community rules (optional)
+python scripts/import_rules.py https://github.com/Neo23x0/signature-base \
+    --out /opt/zephyr-scan-signatures/yara/imported
+
+# Import malware hashes (optional)
+python scripts/import_hashes.py --output /opt/zephyr-scan-signatures/hashes/
+```
+
+### Configure engine
+
+```toml
+# conf/zephyrscan.toml
+[scan]
+rules_dir = "rules"                              # Built-in fallback rules
+signatures_dir = "/opt/zephyr-scan-signatures/yara"  # External signatures
+```
+
+### Update signatures
+
+```bash
+# Pull latest signatures
+cd /opt/zephyr-scan-signatures && git pull
+
+# Hot-reload rules
+curl -X POST http://localhost:8080/api/v1/rules/reload
+
+# Verify loaded rules
+curl http://localhost:8080/api/v1/status | jq '.rules_loaded'
+```
+
+### Automated updates
+
+Add a cron job for automatic signature updates:
+
+```bash
+# /etc/cron.d/zephyr-signatures
+0 */6 * * * root cd /opt/zephyr-scan-signatures && git pull -q && \
+    curl -s -X POST http://localhost:8080/api/v1/rules/reload
+```
+
 ## Running Behind a Proxy
 
 ZephyrScan is designed to be deployed behind Squid or a similar ICAP-capable proxy. For the Squid config snippet see `docs/api.md`.
