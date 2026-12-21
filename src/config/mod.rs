@@ -191,7 +191,7 @@ impl Default for ScanConfig {
             heuristic_max_field_len: 4096,
             stream_window_kb: 64,
             stream_early_verdict: true,
-            binary_enabled: false,
+            binary_enabled: true,
             binary_allowed_types: vec![],
             binary_unpack_enabled: true,
             binary_unpack_max_depth: 3,

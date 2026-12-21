@@ -269,10 +269,10 @@ suspect_threshold = 0.3
 #   Values:
 #     true   — Enable binary file detection and analysis (PE/ELF/archives)
 #     false  — Only scan structured documents (XML/HL7/JSON)
-#   Default: false
+#   Default: true
 #   Note:    When enabled, the engine detects binary formats by magic bytes
 #            and routes them to the binary analysis path
-binary_enabled = false
+binary_enabled = true
 
 # Binary type allowlist
 #   Type:    String array
