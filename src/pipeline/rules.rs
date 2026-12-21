@@ -36,20 +36,10 @@ impl RuleEngine {
     /// is a deployment error — the caller decides whether to fail startup
     /// or fall back to the built-in set.
     pub fn from_dir(dir: &Path) -> Result<Self> {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map_err(|e| {
-                Error::Other(anyhow::anyhow!(
-                    "cannot read rules directory {}: {e}",
-                    dir.display()
-                ))
-            })?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("yar"))
-            })
-            .collect();
+        let mut entries: Vec<PathBuf> = Vec::new();
+
+        // Recursively collect all .yar files, including subdirectories.
+        collect_yar_files(dir, &mut entries)?;
 
         // Deterministic sort so compilation errors are reproducible.
         entries.sort();
@@ -127,6 +117,37 @@ impl RuleEngine {
     pub fn sources(&self) -> &[PathBuf] {
         &self.sources
     }
+}
+
+/// Recursively collect all `.yar` files from a directory tree.
+fn collect_yar_files(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
+    let read_dir = std::fs::read_dir(dir).map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "cannot read rules directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+
+    for entry in read_dir {
+        let entry = entry.map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "cannot read directory entry in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            collect_yar_files(&path, entries)?;
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yar"))
+        {
+            entries.push(path);
+        }
+    }
+
+    Ok(())
 }
 
 /// Read `meta.severity`, defaulting to `warn` when missing or unrecognized.

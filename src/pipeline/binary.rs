@@ -42,6 +42,10 @@ pub enum BinaryType {
     SevenZ,
     /// RAR archive (rejected by default).
     Rar,
+    /// OLE compound document (legacy Office: .doc/.xls/.ppt).
+    Ole,
+    /// PDF document.
+    Pdf,
     /// Other binary format not specifically categorized.
     Other,
 }
@@ -68,6 +72,8 @@ impl BinaryType {
             Self::Gzip => "gzip",
             Self::SevenZ => "7z",
             Self::Rar => "rar",
+            Self::Ole => "ole",
+            Self::Pdf => "pdf",
             Self::Other => "other",
         }
     }
@@ -166,6 +172,26 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
     // 4. Check TAR (ustar magic at offset 257).
     if body.len() >= 263 && &body[257..262] == b"ustar" {
         return DetectionResult::Binary(BinaryType::Tar);
+    }
+
+    // 5. Check OLE compound document (legacy Office: .doc/.xls/.ppt).
+    //    Magic: D0 CF 11 E0 A1 B1 1A E1
+    if body.len() >= 8
+        && body[0] == 0xD0
+        && body[1] == 0xCF
+        && body[2] == 0x11
+        && body[3] == 0xE0
+        && body[4] == 0xA1
+        && body[5] == 0xB1
+        && body[6] == 0x1A
+        && body[7] == 0xE1
+    {
+        return DetectionResult::Binary(BinaryType::Ole);
+    }
+
+    // 6. Check PDF signature (%PDF-).
+    if body.len() >= 5 && &body[0..5] == b"%PDF-" {
+        return DetectionResult::Binary(BinaryType::Pdf);
     }
 
     // 5. Fall back to content-type header.

@@ -165,6 +165,10 @@ pub struct ScanConfig {
     pub binary_heuristic_detect_rwx_sections: bool,
     /// Binary heuristic: detect overlay/appended data.
     pub binary_heuristic_detect_overlay: bool,
+    /// Binary heuristic: detect VBA macros in Office documents.
+    pub binary_heuristic_detect_vba: bool,
+    /// Binary heuristic: detect threats in PDF documents.
+    pub binary_heuristic_detect_pdf: bool,
 }
 
 impl Default for ScanConfig {
@@ -205,6 +209,8 @@ impl Default for ScanConfig {
             binary_heuristic_detect_suspicious_imports: true,
             binary_heuristic_detect_rwx_sections: true,
             binary_heuristic_detect_overlay: true,
+            binary_heuristic_detect_vba: true,
+            binary_heuristic_detect_pdf: true,
         }
     }
 }

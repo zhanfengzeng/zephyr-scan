@@ -15,9 +15,11 @@ pub mod binary_heuristic;
 pub mod heuristic;
 pub mod llm;
 pub mod parser;
+pub mod pdf;
 pub mod precheck;
 pub mod rules;
 pub mod unpack;
+pub mod vba;
 pub mod verdict;
 
 use std::time::Instant;
@@ -310,6 +312,19 @@ fn run_binary(
     // Binary structural heuristics (PE/ELF analysis).
     if binary_type.is_executable() {
         findings.extend(binary_heuristic::analyze(&req.body, cfg));
+    }
+
+    // VBA macro detection (Office documents).
+    if matches!(
+        binary_type,
+        binary::BinaryType::Zip | binary::BinaryType::Ole
+    ) {
+        findings.extend(vba::analyze(&req.body, cfg));
+    }
+
+    // PDF threat detection.
+    if matches!(binary_type, binary::BinaryType::Pdf) {
+        findings.extend(pdf::analyze(&req.body, cfg));
     }
 
     // Rule matching (L1) — runs on raw bytes.

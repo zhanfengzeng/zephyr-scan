@@ -396,3 +396,17 @@ binary_heuristic_detect_rwx_sections = true
 #   Default: true
 #   Note:    Flags data appended after the PE image (possible embedded payload)
 binary_heuristic_detect_overlay = true
+
+# Detect VBA macros in Office documents
+#   Type:    Boolean
+#   Default: true
+#   Note:    Scans .doc/.xls/.ppt (OLE) and .docx/.xlsm (OOXML) for
+#            suspicious VBA macros (auto-execution, Shell, network APIs)
+binary_heuristic_detect_vba = true
+
+# Detect threats in PDF documents
+#   Type:    Boolean
+#   Default: true
+#   Note:    Scans PDF for JavaScript, embedded files, auto-actions,
+#            launch actions, and XFA forms
+binary_heuristic_detect_pdf = true
