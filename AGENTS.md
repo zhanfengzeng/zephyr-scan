@@ -4,8 +4,9 @@ This document provides development guidance for AI coding assistants working on 
 
 ## Project Overview
 
-ZephyrScan is a content security scanning engine for **structured documents** (XML, HL7 v2, JSON).
-**Not a general-purpose antivirus** — it does not analyze PE/ELF binaries.
+ZephyrScan is a content security scanning engine for **structured documents** (XML, HL7 v2, JSON) and **binary formats** (PE, ELF, archives, Office documents, PDF).
+
+**Scope:** Not a general-purpose antivirus. Binary detection is in early development — the engine provides structural heuristics and basic rule matching, but does not maintain a comprehensive malware signature database.
 
 ## Tech Stack
 
@@ -20,19 +21,26 @@ ZephyrScan is a content security scanning engine for **structured documents** (X
 ## Architecture
 
 ```
-ICAP/HTTP → Pre-check → Parse → AI Analyze → Rule Match → Heuristic → Verdict
+ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristic → Verdict
 ```
 
 | Module | Path | Responsibility |
 |---|---|---|
 | Pre-check | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards, type allowlist |
+| Format Detect | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | Parser | `src/pipeline/parser.rs` | XML/HL7/JSON structural extraction |
+| Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
 | AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2) |
 | Rule Engine | `src/pipeline/rules.rs` | YARA matching (L1), hot reload |
 | Heuristic | `src/pipeline/heuristic.rs` | Structural and content anomaly detection (L1.5) |
+| Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
+| VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
+| PDF Detection | `src/pipeline/pdf.rs` | PDF JavaScript/embedded file detection |
+| Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
 | Cache | `src/cache/` | Redis (L1) → Persistence (L2) → Engine (L3) |
 | Reporting | `src/report/` | Scan metadata recording and querying |
+| ACL | `src/acl.rs` | IP filtering + API key authentication |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
 | Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation |
 
@@ -71,11 +79,12 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
 conf/
 ├── zephyrscan.toml.example   ← Main config (server + includes)
-├── scan.toml.example         ← Scan pipeline
+├── scan.toml.example         ← Scan pipeline (structured + binary)
 ├── llm.toml.example          ← LLM
 ├── cache.toml.example        ← Cache
 ├── logging.toml.example      ← Logging (with rotation)
-└── report.toml.example       ← Reporting
+├── report.toml.example       ← Reporting
+└── acl.toml.example          ← Access control (IP + API key)
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

@@ -2,7 +2,9 @@
 
 ## Overview
 
-ZephyrScan is a content security scanning engine for structured documents — supporting XML, HL7 v2, and JSON. It is **not** a general-purpose antivirus: it does not analyze PE/ELF binaries. Its job is to decide whether a document payload can be safely passed to a downstream system.
+ZephyrScan is a content security scanning engine for structured documents — supporting XML, HL7 v2, and JSON — and binary formats including PE, ELF, archives, Office documents, and PDF. It combines signature-based detection with structural heuristics and AI inference to identify threats.
+
+**Scope:** Not a general-purpose antivirus. The engine does not maintain a comprehensive malware signature database. Binary detection capabilities are in early development — production deployments should supplement with a dedicated antivirus engine for comprehensive binary coverage.
 
 ```
   ICAP Client / HTTP Client
@@ -47,12 +49,20 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | HTTP API | `src/server/http.rs` | Scan endpoint, health check, status query |
 | Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
 | Precheck | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards |
+| Format Detection | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | Parser | `src/pipeline/parser.rs` | XML / HL7 / JSON structural extraction |
+| Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
 | AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (Phase 3) |
 | Rule Engine | `src/pipeline/rules.rs` | L1 signature matching |
 | Heuristic Analysis | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
+| Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
+| VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
+| PDF Detection | `src/pipeline/pdf.rs` | PDF JavaScript/embedded file detection |
+| Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
 | Cache | `src/cache/` | Redis result cache, FNV-1a key generation |
+| Reporting | `src/report/` | Scan metadata recording and querying |
+| ACL | `src/acl.rs` | IP filtering + API key authentication |
 | Config | `src/config/mod.rs` | Layered TOML + env var loading |
 | Logging | `src/util/logger.rs` | Structured JSON / pretty output |
 
@@ -70,6 +80,19 @@ Cheap guards that run before any parsing:
 - **DTD entity guard** — byte-level heuristic catches `<!DOCTYPE ... <!ENTITY` before the parser sees the document.
 - **Timeout budget** — `precheck_timeout_ms` caps precheck duration; remaining checks are skipped on timeout.
 - **Error policy** — `precheck_on_error` decides `skip` (let the engine decide) or `reject` when precheck itself errors.
+
+### 1.5 Format Detection
+
+Detects binary formats by magic bytes and routes to the appropriate analysis path:
+
+| Detected type | Analysis path |
+|---|---|
+| XML / HL7 / JSON / text | Structured path (parse → AI → heuristic) |
+| PE / ELF / Mach-O | Binary heuristics → rule matching |
+| ZIP / TAR / GZIP / 7z | Unpack → recursive scan |
+| 7z / RAR | Unpack (7z) or reject (RAR) → archive heuristics |
+| OLE (legacy Office) | VBA macro detection → rule matching |
+| PDF | PDF threat detection → rule matching |
 
 ### 2. Parse
 
@@ -173,6 +196,79 @@ Findings are weighted by severity and normalized to a `0.0..=1.0` score:
 | `critical` | 1.0 |
 
 A single `critical` finding is decisive — the verdict is `malicious` regardless of score. Otherwise the score is compared against `scan.block_threshold` and `scan.suspect_threshold`.
+
+### 4.6 Binary Analysis (L1.5)
+
+When a payload is detected as binary, the engine routes to a dedicated analysis path:
+
+#### Archive Unpacking
+
+Archives are extracted in memory with configurable limits:
+
+| Format | Crate | Notes |
+|---|---|---|
+| ZIP | `zip` | Mature, encrypted entry detection |
+| TAR | `tar` | Paired with `flate2`/`xz` for compression |
+| GZIP | `flate2` | Single-stream decompression |
+| 7z | `sevenz-rust2` | Pure-Rust LZMA/LZMA2 |
+| RAR | — | Rejected (pure-Rust support incomplete) |
+
+Safety limits (all configurable):
+
+| Limit | Default | Purpose |
+|---|---|---|
+| Recursion depth | 3 | Nested archive protection |
+| Total decompressed bytes | 64 MB | Bomb protection |
+| Single entry size | 16 MB | Large file protection |
+| Entry count | 1000 | Entry-count bomb protection |
+| Compression ratio | 100:1 | Decompression bomb protection |
+
+Encrypted entries are detected and reported as `Critical` (fail-closed).
+
+#### PE/ELF Structural Heuristics
+
+Uses `goblin` for header parsing:
+
+| Check | Config key | Description |
+|---|---|---|
+| Section entropy | `binary_heuristic_section_entropy_threshold` | High-entropy sections (packing indicator) |
+| Packer detection | `binary_heuristic_detect_packing` | Known packer section names (UPX, ASPack) |
+| Suspicious imports | `binary_heuristic_detect_suspicious_imports` | Process injection, anti-debug, keylogger APIs |
+| RWX sections | `binary_heuristic_detect_rwx_sections` | Writable+executable sections |
+| Overlay data | `binary_heuristic_detect_overlay` | Data appended after PE image |
+
+#### VBA Macro Detection
+
+Scans Office documents for suspicious macros:
+
+| Format | Method |
+|---|---|
+| OOXML (.docx/.xlsm) | Extract `vbaProject.bin` from ZIP |
+| Legacy OLE (.doc/.xls) | Scan for VBA stream signatures |
+
+Suspicious indicators: auto-execution triggers, Shell/CreateObject APIs, network download APIs, obfuscation patterns.
+
+#### PDF Threat Detection
+
+Scans PDF for malicious content:
+
+| Check | Finding | Severity |
+|---|---|---|
+| JavaScript | `pdf.javascript` | Critical |
+| Embedded file | `pdf.embedded_file` | Warn |
+| Auto-action | `pdf.auto_action` | Warn |
+| Launch action | `pdf.launch_action` | Critical |
+| XFA forms | `pdf.xfa` | Warn |
+
+#### Archive Structural Heuristics
+
+For 7z/RAR archives:
+
+| Check | Description |
+|---|---|
+| Encrypted entries | Archive uses encryption (suspicious for business documents) |
+| Header corruption | File header is malformed or truncated |
+| Suspicious entry names | Executable extensions in archive names |
 
 ## Fail-Closed
 

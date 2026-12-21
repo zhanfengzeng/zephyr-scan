@@ -5,15 +5,16 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Build](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanfengzeng/zephyr-scan/actions/workflows/ci.yml)
 
-ZephyrScan is an AI-powered, open-source content security scanning engine. It delivers high detection rates and low false-positive rates for XML, HL7, and JSON document content.
+ZephyrScan is an AI-powered, open-source content security scanning engine. It combines signature-based detection with structural heuristics and AI inference to identify threats in structured documents (XML, HL7, JSON) and binary formats (PE, ELF, archives, Office documents, PDF).
 
-**Not a general-purpose antivirus.** ZephyrScan does not analyze PE/ELF binaries. It decides whether a *document* payload is safe to pass to a downstream system.
+**Scope:** ZephyrScan is not a general-purpose antivirus. It does not maintain a comprehensive malware signature database. Binary detection capabilities are in early development — production deployments should supplement with a dedicated antivirus engine for comprehensive binary coverage.
 
 ## Features
 
 - 🔍 **Multi-layer detection** — L1 rule matching + L1.5 heuristic analysis + L2 AI inference + L3 LLM (optional)
 - 📋 **YARA rule engine** — yara-x backend, hot-reload and community rule import
 - 🧠 **Heuristic scanning** — structural anomalies, content anomalies, entropy detection, zero-day threat identification
+- 📦 **Binary analysis** — PE/ELF structural heuristics, archive unpacking (ZIP/TAR/GZIP/7z), VBA macro detection, PDF threat detection
 - 🔌 **ICAP + HTTP** — RFC 3507 compliant, Preview streaming mode
 - 📡 **Streaming reception** — caller-driven, scan-as-you-receive, block on hit
 - 📊 **Scan reporting** — CLI + HTTP API, reuses existing database
@@ -33,6 +34,7 @@ ZephyrScan is an AI-powered, open-source content security scanning engine. It de
 | XML / HL7 / JSON parser | ✅ | Non-validating, resource limits |
 | Rule engine (L1) | ✅ | yara-x + built-in fallback + hot-reload |
 | Heuristic analysis (L1.5) | ✅ | Structural + content anomaly detection |
+| Binary analysis | ⚠️ | PE/ELF heuristics, archive unpacking, VBA/PDF — early development |
 | AI analyzer (L2) | ✅ | ONNX Runtime, placeholder model available |
 | LLM deep analysis (L3) | ✅ | OpenAI-compatible endpoint |
 | Verdict fusion | ✅ | Multi-level thresholds, critical force-block |
@@ -40,6 +42,7 @@ ZephyrScan is an AI-powered, open-source content security scanning engine. It de
 | Scan reporting | ✅ | CLI + HTTP API |
 | Logging system | ✅ | Structured + file rotation |
 | Modular config | ✅ | TOML include + env vars |
+| Access control (ACL) | ✅ | IP filtering + API key authentication |
 
 ## Quick Start
 
@@ -112,11 +115,15 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
   │  ┌─────────────────────────┐    │
   │  │     Scan Pipeline       │    │
   │  │  1. Precheck            │    │
-  │  │  2. Parse               │    │
-  │  │  3. AI Analyze (L2)     │    │
-  │  │  4. Rule Match (L1)     │    │
-  │  │  4.5 Heuristic (L1.5)   │    │
-  │  │  5. Verdict             │    │
+  │  │  2. Format Detection    │    │
+  │  │     ├─ Structured       │    │
+  │  │     │  3. Parse         │    │
+  │  │     │  4. AI Analyze    │    │
+  │  │     └─ Binary           │    │
+  │  │        3. Unpack        │    │
+  │  │        4. Binary Heur.  │    │
+  │  │  5. Rule Match (L1)     │    │
+  │  │  6. Verdict             │    │
   │  └────────────┬────────────┘    │
   │               ▼                 │
   │  ┌─────────────────────────┐    │
@@ -135,6 +142,7 @@ Detection is layered:
 |---|---|---|---|
 | **L1** | YARA rules | milliseconds | Known threats, patterns |
 | **L1.5** | Heuristic analysis | milliseconds | Structural anomalies, encoded content |
+| **L1.5** | Binary heuristics | milliseconds | PE/ELF anomalies, VBA macros, PDF threats |
 | **L2** | ONNX inference | milliseconds | Variants, anomalies |
 | **L3** | LLM analysis (optional) | seconds | Zero-days, social engineering |
 
@@ -147,11 +155,12 @@ Config is split by module, pulled in via `include`:
 ```
 conf/
 ├── zephyrscan.toml    ← Main config (server + includes)
-├── scan.toml          ← Scan pipeline
+├── scan.toml          ← Scan pipeline (structured + binary)
 ├── llm.toml           ← LLM
 ├── cache.toml         ← Cache
 ├── logging.toml       ← Logging
-└── report.toml        ← Reporting
+├── report.toml        ← Reporting
+└── acl.toml           ← Access control (IP + API key)
 ```
 
 Precedence: included files < main file < env vars.
