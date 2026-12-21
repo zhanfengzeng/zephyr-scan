@@ -125,6 +125,22 @@ Payloads whose probability exceeds `scan.ai_threshold` produce a `critical` find
 
 The model is loaded once at startup and shared immutably. If loading fails, the scanner logs a warning and runs in degraded mode; it does not refuse to start.
 
+#### Fast Mode
+
+When `scan.ai_fast_mode` is enabled, L2 runs statistical analysis instead of ONNX inference — no model is required. Signals:
+
+| Signal | Contribution |
+|---|---|
+| Character entropy above `scan.heuristic_entropy_threshold` | +0.3 |
+| Suspicious keyword density (`eval(`, `powershell`, …) | +0.15 / +0.3 |
+| Longest base64-alphabet run (40+ chars) | +0.2 |
+| Hex / unicode escape sequences | +0.2 |
+| Length anomaly (very short or very long) | +0.1 |
+
+Score at or above `scan.ai_threshold` produces a `critical` finding (`ai.fast_classifier`); at or above `scan.suspect_threshold` a `warn` finding (`ai.fast_suspicious`). The entropy threshold is shared with L1.5 heuristic analysis so both layers judge obfuscation by one consistent standard.
+
+Fast mode and ONNX inference are mutually exclusive branches: when fast mode is on, the ONNX session is never touched. It is useful for high-throughput gateways where per-request inference latency is unacceptable, or where no trained model is deployed.
+
 ### 4. Rule Matching (L1)
 
 Matches against the raw bytes, so rules can still fire on payloads the parser could not handle.

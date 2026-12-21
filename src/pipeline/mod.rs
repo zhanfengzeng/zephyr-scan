@@ -19,6 +19,7 @@ pub mod parser;
 pub mod pdf;
 pub mod precheck;
 pub mod rules;
+pub mod sandbox;
 pub mod unpack;
 pub mod vba;
 pub mod verdict;
@@ -187,7 +188,10 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
             if cfg.ai_enabled {
                 if cfg.ai_fast_mode {
                     // Fast mode: statistical analysis without ONNX model.
-                    let result = analyzer::fast_analyze(&parsed.text);
+                    // Shares the L1.5 entropy threshold so both layers judge
+                    // obfuscation by one consistent standard.
+                    let result =
+                        analyzer::fast_analyze(&parsed.text, cfg.heuristic_entropy_threshold as f32);
                     if result.score >= cfg.ai_threshold {
                         findings.push(Finding::new(
                             Engine::Ai,
@@ -486,5 +490,63 @@ mod tests {
         let report = run(&req("<patient><name>too long</name></patient>"), &cfg);
         assert_eq!(report.verdict, Verdict::Error);
         assert!(report.is_blocking());
+    }
+
+    /// Fast-mode configuration: AI on, statistical analysis instead of ONNX.
+    fn fast_mode_cfg() -> crate::config::ScanConfig {
+        crate::config::ScanConfig {
+            ai_enabled: true,
+            ai_fast_mode: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fast_mode_flags_critical_at_threshold() {
+        // 3 suspicious patterns (0.3) + 12 hex escapes (0.2) = 0.5,
+        // exactly at the default ai_threshold.
+        let escapes: String = (1u8..=12).map(|b| format!("\\x{b:02x}")).collect();
+        let payload = format!("<root>eval( exec( powershell {escapes}</root>");
+        let report = run(&req(&payload), &fast_mode_cfg());
+        assert!(
+            report.findings.iter().any(|f| f.rule_id == "ai.fast_classifier"),
+            "expected ai.fast_classifier finding, got: {:?}",
+            report.findings
+        );
+        assert!(report.is_blocking());
+    }
+
+    #[test]
+    fn fast_mode_flags_warn_between_thresholds() {
+        // 3 patterns (0.3) = exactly the default suspect_threshold,
+        // below ai_threshold: Warn, not Critical.
+        let report = run(&req("<root>eval( exec( powershell</root>"), &fast_mode_cfg());
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ai.fast_suspicious")
+            .expect("expected ai.fast_suspicious finding");
+        assert_eq!(finding.severity, Severity::Warn);
+    }
+
+    #[test]
+    fn fast_mode_clean_payload_has_no_ai_findings() {
+        let report = run(&req("<patient><name>ok</name></patient>"), &fast_mode_cfg());
+        assert!(!report.findings.iter().any(|f| f.rule_id.starts_with("ai.")));
+    }
+
+    #[test]
+    fn fast_mode_disabled_produces_no_ai_findings() {
+        // ai_enabled=false: fast mode must not run even with suspicious text.
+        let report = run(&req("<root>eval( exec( powershell</root>"), &crate::config::ScanConfig::default());
+        assert!(!report.findings.iter().any(|f| f.rule_id.starts_with("ai.")));
+    }
+
+    #[test]
+    fn fast_mode_runs_without_loaded_model() {
+        // Fast mode must never touch the ONNX session: no model is loaded in
+        // unit tests, and the result must still be a fast-mode finding.
+        let report = run(&req("<root>eval( exec( powershell</root>"), &fast_mode_cfg());
+        assert!(report.findings.iter().any(|f| f.engine == Engine::Ai));
     }
 }

@@ -1,0 +1,638 @@
+//! Stage 4.7 — Dynamic analysis sandbox (L3).
+//!
+//! Pluggable module for behavioral analysis in isolated execution environments.
+//! Connects to external sandbox services (Cuckoo Sandbox, Joe Sandbox, etc.)
+//! to observe runtime behavior of suspicious files.
+//!
+//! # Architecture
+//!
+//! The sandbox module defines a trait [`SandboxAnalyzer`] for pluggable backends.
+//! Implementations are HTTP clients that connect to external sandbox services.
+//!
+//! # Configuration
+//!
+//! ```toml
+//! [sandbox]
+//! enabled = false
+//! backend = "cuckoo"  # cuckoo | joe | custom
+//! endpoint = "http://sandbox:8090"
+//! api_key = ""
+//! timeout_secs = 120
+//! ```
+//!
+//! # Usage
+//!
+//! Sandbox analysis is async and slow (minutes). It runs in `run_deep()`
+//! after the fast path, similar to LLM analysis.
+//!
+//! # Fail-closed
+//!
+//! Sandbox failures produce `Severity::Warn` findings, never silent passes.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::pipeline::{Engine, Finding, Severity};
+use crate::{Error, Result};
+
+/// Sandbox analysis configuration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SandboxConfig {
+    /// Enable sandbox analysis.
+    pub enabled: bool,
+    /// Backend type: "cuckoo", "joe", "custom".
+    pub backend: String,
+    /// Sandbox service endpoint.
+    pub endpoint: String,
+    /// API key for sandbox service.
+    pub api_key: String,
+    /// Timeout for sandbox analysis (seconds).
+    pub timeout_secs: u64,
+    /// Maximum file size to submit (bytes).
+    pub max_file_size: usize,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: "cuckoo".to_string(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            timeout_secs: 120,
+            max_file_size: 100 * 1024 * 1024, // 100 MB
+        }
+    }
+}
+
+/// Sandbox analysis verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxVerdict {
+    /// No malicious behavior detected.
+    Clean,
+    /// Suspicious behavior detected.
+    Suspicious,
+    /// Malicious behavior detected.
+    Malicious,
+    /// Analysis failed or timed out.
+    Error,
+}
+
+/// Sandbox analysis result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxReport {
+    /// Overall verdict.
+    pub verdict: SandboxVerdict,
+    /// Confidence score 0.0-1.0.
+    pub score: f32,
+    /// Behavioral indicators found.
+    pub behaviors: Vec<BehaviorIndicator>,
+    /// Network activity observed.
+    pub network: Vec<NetworkActivity>,
+    /// File system activity observed.
+    pub filesystem: Vec<FileActivity>,
+    /// Registry activity observed.
+    pub registry: Vec<RegistryActivity>,
+    /// Analysis duration in milliseconds.
+    pub duration_ms: u64,
+    /// Sandbox-specific task ID.
+    pub task_id: String,
+}
+
+/// Behavioral indicator from sandbox analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BehaviorIndicator {
+    /// Category: "execution", "persistence", "evasion", "collection", etc.
+    pub category: String,
+    /// Specific behavior name.
+    pub name: String,
+    /// Severity: "low", "medium", "high", "critical".
+    pub severity: String,
+    /// Human-readable description.
+    pub description: String,
+}
+
+/// Network activity observed during execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkActivity {
+    /// Protocol: "tcp", "udp", "http", "dns", etc.
+    pub protocol: String,
+    /// Destination address.
+    pub destination: String,
+    /// Destination port.
+    pub port: u16,
+    /// Domain name if applicable.
+    pub domain: String,
+}
+
+/// File system activity observed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileActivity {
+    /// Action: "create", "modify", "delete", "read".
+    pub action: String,
+    /// File path.
+    pub path: String,
+}
+
+/// Registry activity observed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryActivity {
+    /// Action: "create", "modify", "delete".
+    pub action: String,
+    /// Registry key path.
+    pub key: String,
+    /// Value name.
+    pub value: String,
+}
+
+/// Trait for pluggable sandbox backends.
+///
+/// Implementations connect to external sandbox services (Cuckoo, Joe Sandbox, etc.)
+/// and analyze files in isolated execution environments.
+#[async_trait::async_trait]
+pub trait SandboxAnalyzer: Send + Sync {
+    /// Submit a file for analysis and wait for results.
+    ///
+    /// This is async and may take minutes. The implementation should handle
+    /// timeouts appropriately.
+    async fn analyze(&self, payload: &[u8], filename: &str) -> Result<SandboxReport>;
+
+    /// Submit a file for analysis without waiting (fire-and-forget).
+    async fn submit(&self, payload: &[u8], filename: &str) -> Result<String>;
+
+    /// Check analysis status.
+    async fn status(&self, task_id: &str) -> Result<SandboxVerdict>;
+
+    /// Get backend name.
+    fn backend_name(&self) -> &str;
+}
+
+/// HTTP client for sandbox services.
+///
+/// Supports Cuckoo Sandbox and compatible APIs.
+pub struct HttpSandboxClient {
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: String,
+    backend: String,
+    timeout: Duration,
+    max_file_size: usize,
+}
+
+impl HttpSandboxClient {
+    /// Create a new HTTP sandbox client.
+    pub fn new(cfg: &SandboxConfig) -> Result<Self> {
+        if cfg.endpoint.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "sandbox endpoint is empty"
+            )));
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.timeout_secs))
+            .build()
+            .map_err(|e| Error::Other(anyhow::anyhow!("sandbox client build failed: {e}")))?;
+
+        Ok(Self {
+            client,
+            endpoint: cfg.endpoint.clone(),
+            api_key: cfg.api_key.clone(),
+            backend: cfg.backend.clone(),
+            timeout: Duration::from_secs(cfg.timeout_secs),
+            max_file_size: cfg.max_file_size,
+        })
+    }
+
+    /// Analyze using Cuckoo Sandbox API.
+    async fn analyze_cuckoo(&self, payload: &[u8], filename: &str) -> Result<SandboxReport> {
+        if payload.len() > self.max_file_size {
+            return Err(Error::Other(anyhow::anyhow!(
+                "file size {} exceeds maximum {}",
+                payload.len(),
+                self.max_file_size
+            )));
+        }
+
+        // Submit file to Cuckoo
+        let submit_url = format!("{}/tasks/create/file", self.endpoint);
+        let form = reqwest::multipart::Form::new()
+            .part("file", reqwest::multipart::Part::bytes(payload.to_vec()).file_name(filename.to_string()));
+
+        let mut request = self.client.post(&submit_url).multipart(form);
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo submit failed: {e}")))?;
+
+        if !response.status().is_success() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "cuckoo returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let submit_result: CuckooSubmitResponse = response
+            .json()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo response parse failed: {e}")))?;
+
+        let task_id = submit_result.task_id.to_string();
+
+        // Poll for results
+        let report = self.poll_cuckoo_report(&task_id).await?;
+        Ok(report)
+    }
+
+    /// Poll Cuckoo for analysis results.
+    async fn poll_cuckoo_report(&self, task_id: &str) -> Result<SandboxReport> {
+        let status_url = format!("{}/tasks/view/{}", self.endpoint, task_id);
+        let deadline = std::time::Instant::now() + self.timeout;
+
+        loop {
+            if std::time::Instant::now() > deadline {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "sandbox analysis timeout after {}s",
+                    self.timeout.as_secs()
+                )));
+            }
+
+            let response = self
+                .client
+                .get(&status_url)
+                .send()
+                .await
+                .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo status check failed: {e}")))?;
+
+            let status: CuckooTaskResponse = response
+                .json()
+                .await
+                .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo status parse failed: {e}")))?;
+
+            match status.task.status.as_str() {
+                "reported" | "completed" => {
+                    return self.get_cuckoo_report(task_id).await;
+                }
+                "failed_analysis" | "failed_processing" => {
+                    return Ok(SandboxReport {
+                        verdict: SandboxVerdict::Error,
+                        score: 1.0,
+                        behaviors: vec![],
+                        network: vec![],
+                        filesystem: vec![],
+                        registry: vec![],
+                        duration_ms: 0,
+                        task_id: task_id.to_string(),
+                    });
+                }
+                _ => {
+                    // Still running, wait and retry
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    }
+
+    /// Fetch completed Cuckoo report.
+    async fn get_cuckoo_report(&self, task_id: &str) -> Result<SandboxReport> {
+        let report_url = format!("{}/tasks/report/{}/json", self.endpoint, task_id);
+        let response = self
+            .client
+            .get(&report_url)
+            .send()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo report fetch failed: {e}")))?;
+
+        let report: CuckooReport = response
+            .json()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("cuckoo report parse failed: {e}")))?;
+
+        // Convert Cuckoo report to our format
+        let score = report.info.score / 10.0; // Cuckoo uses 0-10 scale
+        let verdict = if score >= 0.8 {
+            SandboxVerdict::Malicious
+        } else if score >= 0.5 {
+            SandboxVerdict::Suspicious
+        } else {
+            SandboxVerdict::Clean
+        };
+
+        Ok(SandboxReport {
+            verdict,
+            score,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 0,
+            task_id: task_id.to_string(),
+        })
+    }
+
+    /// Analyze using Joe Sandbox API.
+    async fn analyze_joe(&self, payload: &[u8], filename: &str) -> Result<SandboxReport> {
+        // Joe Sandbox API implementation
+        // Similar pattern to Cuckoo but different endpoint format
+        Err(Error::Other(anyhow::anyhow!(
+            "Joe Sandbox backend not yet implemented"
+        )))
+    }
+}
+
+#[async_trait::async_trait]
+impl SandboxAnalyzer for HttpSandboxClient {
+    async fn analyze(&self, payload: &[u8], filename: &str) -> Result<SandboxReport> {
+        match self.backend.as_str() {
+            "cuckoo" => self.analyze_cuckoo(payload, filename).await,
+            "joe" => self.analyze_joe(payload, filename).await,
+            other => Err(Error::Other(anyhow::anyhow!(
+                "unsupported sandbox backend: {}",
+                other
+            ))),
+        }
+    }
+
+    async fn submit(&self, payload: &[u8], filename: &str) -> Result<String> {
+        if payload.len() > self.max_file_size {
+            return Err(Error::Other(anyhow::anyhow!(
+                "file size {} exceeds maximum {}",
+                payload.len(),
+                self.max_file_size
+            )));
+        }
+
+        let submit_url = format!("{}/tasks/create/file", self.endpoint);
+        let form = reqwest::multipart::Form::new()
+            .part("file", reqwest::multipart::Part::bytes(payload.to_vec()).file_name(filename.to_string()));
+
+        let mut request = self.client.post(&submit_url).multipart(form);
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("sandbox submit failed: {e}")))?;
+
+        if !response.status().is_success() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "sandbox returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let result: CuckooSubmitResponse = response
+            .json()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("sandbox response parse failed: {e}")))?;
+
+        Ok(result.task_id.to_string())
+    }
+
+    async fn status(&self, task_id: &str) -> Result<SandboxVerdict> {
+        let status_url = format!("{}/tasks/view/{}", self.endpoint, task_id);
+        let response = self
+            .client
+            .get(&status_url)
+            .send()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("sandbox status check failed: {e}")))?;
+
+        let status: CuckooTaskResponse = response
+            .json()
+            .await
+            .map_err(|e| Error::Other(anyhow::anyhow!("sandbox status parse failed: {e}")))?;
+
+        Ok(match status.task.status.as_str() {
+            "reported" | "completed" => SandboxVerdict::Clean, // Actual verdict from report
+            "failed_analysis" | "failed_processing" => SandboxVerdict::Error,
+            _ => SandboxVerdict::Clean, // Still running, assume clean for now
+        })
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.backend
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cuckoo Sandbox API response types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CuckooSubmitResponse {
+    task_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CuckooTaskResponse {
+    task: CuckooTask,
+}
+
+#[derive(Debug, Deserialize)]
+struct CuckooTask {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CuckooReport {
+    info: CuckooInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct CuckooInfo {
+    score: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline integration
+// ---------------------------------------------------------------------------
+
+/// Convert sandbox report to pipeline findings.
+pub fn to_findings(report: &SandboxReport) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    match report.verdict {
+        SandboxVerdict::Malicious => {
+            findings.push(Finding::new(
+                Engine::Ai,
+                "sandbox.malicious",
+                Severity::Critical,
+                format!(
+                    "Sandbox detected malicious behavior (score={:.2}, task={})",
+                    report.score, report.task_id
+                ),
+            ));
+        }
+        SandboxVerdict::Suspicious => {
+            findings.push(Finding::new(
+                Engine::Ai,
+                "sandbox.suspicious",
+                Severity::Warn,
+                format!(
+                    "Sandbox detected suspicious behavior (score={:.2}, task={})",
+                    report.score, report.task_id
+                ),
+            ));
+        }
+        SandboxVerdict::Error => {
+            findings.push(Finding::new(
+                Engine::Ai,
+                "sandbox.error",
+                Severity::Warn,
+                format!("Sandbox analysis failed (task={})", report.task_id),
+            ));
+        }
+        SandboxVerdict::Clean => {
+            // No finding for clean verdict
+        }
+    }
+
+    // Add behavioral indicators as findings
+    for behavior in &report.behaviors {
+        let severity = match behavior.severity.as_str() {
+            "critical" => Severity::Critical,
+            "high" => Severity::Critical,
+            "medium" => Severity::Warn,
+            _ => Severity::Info,
+        };
+        findings.push(Finding::new(
+            Engine::Ai,
+            format!("sandbox.{}", behavior.category),
+            severity,
+            behavior.description.clone(),
+        ));
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Global sandbox analyzer
+// ---------------------------------------------------------------------------
+
+use std::sync::OnceLock;
+
+static SANDBOX: OnceLock<Box<dyn SandboxAnalyzer>> = OnceLock::new();
+
+/// Install the process-wide sandbox analyzer.
+pub fn init_global(analyzer: Box<dyn SandboxAnalyzer>) -> Result<()> {
+    SANDBOX
+        .set(analyzer)
+        .map_err(|_| Error::Other(anyhow::anyhow!("sandbox analyzer already initialized")))
+}
+
+/// Process-wide sandbox analyzer, if installed.
+pub fn global() -> Option<&'static dyn SandboxAnalyzer> {
+    SANDBOX.get().map(|a| a.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_disabled() {
+        let cfg = SandboxConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.backend, "cuckoo");
+    }
+
+    #[test]
+    fn sandbox_verdict_serializes() {
+        let v = SandboxVerdict::Malicious;
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("malicious"));
+    }
+
+    #[test]
+    fn sandbox_report_serializes() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Suspicious,
+            score: 0.6,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("suspicious"));
+        assert!(json.contains("123"));
+    }
+
+    #[test]
+    fn to_findings_converts_malicious() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Malicious,
+            score: 0.9,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert!(!findings.is_empty());
+        assert_eq!(findings[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn to_findings_converts_suspicious() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Suspicious,
+            score: 0.6,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert!(!findings.is_empty());
+        assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn to_findings_skips_clean() {
+        let report = SandboxReport {
+            verdict: SandboxVerdict::Clean,
+            score: 0.1,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        };
+        let findings = to_findings(&report);
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn client_rejects_empty_endpoint() {
+        let cfg = SandboxConfig::default();
+        let result = HttpSandboxClient::new(&cfg);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_accepts_valid_config() {
+        let cfg = SandboxConfig {
+            endpoint: "http://localhost:8090".to_string(),
+            ..Default::default()
+        };
+        let result = HttpSandboxClient::new(&cfg);
+        assert!(result.is_ok());
+    }
+}

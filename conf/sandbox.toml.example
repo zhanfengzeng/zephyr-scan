@@ -1,0 +1,68 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                   ZephyrScan Sandbox Configuration                        ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["sandbox.toml"]                                             ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+
+[sandbox]
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Dynamic Analysis Sandbox                                                │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Enable sandbox analysis
+#   Type:    Boolean
+#   Default: false
+#   Note:    Submits suspicious files to external sandbox for behavioral analysis.
+#            Async and slow (minutes). Requires external sandbox service.
+#   Recommend:
+#     High-security environments:  true
+#     Latency-sensitive gateways:  false (default)
+enabled = false
+
+# Sandbox backend
+#   Type:    String
+#   Values:  "cuckoo" | "joe" | "custom"
+#   Default: "cuckoo"
+#   Note:    Which sandbox service to connect to
+#   Recommend:
+#     Self-hosted:     "cuckoo" (Cuckoo Sandbox)
+#     Commercial:      "joe" (Joe Sandbox)
+#     Custom API:      "custom"
+backend = "cuckoo"
+
+# Sandbox service endpoint
+#   Type:    String
+#   Default: "" (empty, required when enabled)
+#   Note:    Base URL of sandbox service API
+#   Examples:
+#     Cuckoo: "http://sandbox:8090"
+#     Joe:    "https://jbxcloud.joesecurity.org/api"
+endpoint = ""
+
+# API key for sandbox service
+#   Type:    String
+#   Default: "" (empty, optional for some services)
+#   Note:    Authentication token for sandbox API
+#   Security:  Store in environment variable in production
+api_key = ""
+
+# Analysis timeout
+#   Type:    Integer
+#   Unit:    Seconds
+#   Default: 120 (2 minutes)
+#   Note:    Maximum time to wait for sandbox analysis completion
+#   Recommend:
+#     Quick scan:   60
+#     Standard:     120
+#     Deep analysis: 300
+timeout_secs = 120
+
+# Maximum file size
+#   Type:    Integer
+#   Unit:    Bytes
+#   Default: 104857600 (100 MB)
+#   Note:    Files exceeding this are rejected before submission
+max_file_size = 104857600

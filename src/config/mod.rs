@@ -23,6 +23,8 @@ pub struct Settings {
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
+    pub sandbox: crate::pipeline::sandbox::SandboxConfig,
+    #[serde(default)]
     pub cache: CacheConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -145,7 +147,9 @@ pub struct ScanConfig {
     /// reaches or exceeds this value.
     pub ai_threshold: f32,
     /// Enable AI fast mode: statistical analysis instead of model inference.
-    /// Useful for high-throughput or low-latency scenarios.
+    /// Useful for high-throughput or low-latency scenarios. Fast mode shares
+    /// `heuristic_entropy_threshold` with L1.5 heuristic analysis, so both
+    /// layers judge obfuscation by one consistent standard.
     pub ai_fast_mode: bool,
     /// A payload is [`Verdict::Malicious`] at or above this score.
     ///

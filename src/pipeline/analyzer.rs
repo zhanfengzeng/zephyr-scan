@@ -48,8 +48,12 @@ pub struct FastModeResult {
 /// Uses statistical features:
 /// - Character entropy (high entropy = potential obfuscation)
 /// - Pattern density (suspicious keyword concentration)
-/// - Encoding indicators
-pub fn fast_analyze(text: &str) -> FastModeResult {
+/// - Encoding indicators (longest base64-like run)
+///
+/// `entropy_threshold` is the same knob as L1.5 heuristic analysis
+/// (`scan.heuristic_entropy_threshold`), so both layers judge obfuscation by
+/// one consistent standard.
+pub fn fast_analyze(text: &str, entropy_threshold: f32) -> FastModeResult {
     let mut score = 0.0f32;
     let mut reasons = Vec::new();
 
@@ -65,23 +69,24 @@ pub fn fast_analyze(text: &str) -> FastModeResult {
 
     // 1. Entropy analysis
     let entropy = calculate_entropy(text);
-    if entropy > 5.0 {
+    if entropy > entropy_threshold {
         score += 0.3;
         reasons.push(format!("high entropy ({:.2}) suggests obfuscation", entropy));
     }
 
-    // 2. Suspicious pattern density
+    // 2. Suspicious pattern density. Patterns are lowercase literals and are
+    // matched against the pre-lowercased text.
     let patterns = [
         "eval(", "exec(", "system(", "shell_exec",
-        "cmd", "powershell", "base64_decode", "fromCharCode",
-        "document.cookie", "innerHTML", "XMLHttpRequest",
-        "Runtime.exec", "ProcessBuilder", "wget ", "curl ",
+        "cmd", "powershell", "base64_decode", "fromcharcode",
+        "document.cookie", "innerhtml", "xmlhttprequest",
+        "runtime.exec", "processbuilder", "wget ", "curl ",
         "chmod +x", "/dev/tcp/", "nc -e", "bash -i",
     ];
 
     let pattern_count: usize = patterns
         .iter()
-        .filter(|p| lower.contains(&p.to_lowercase()))
+        .filter(|p| lower.contains(*p))
         .count();
 
     if pattern_count >= 3 {
@@ -92,15 +97,15 @@ pub fn fast_analyze(text: &str) -> FastModeResult {
         reasons.push(format!("{} suspicious pattern(s) detected", pattern_count));
     }
 
-    // 3. Encoding indicators - detect long base64-like sequences
-    // Look for 40+ consecutive base64 characters (more reliable than == + /)
-    let base64_len = lower
-        .bytes()
-        .fold(0usize, |acc, b| {
-            let is_b64 = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-            if is_b64 { acc + 1 } else { 0 }
-        });
-    if base64_len > 40 {
+    // 3. Encoding indicators — detect long base64-like sequences. The signal
+    // is the longest contiguous run of base64-alphabet characters, measured
+    // on the raw bytes so padding (`=`) counts and case is irrelevant.
+    let (_, longest_b64) = text.bytes().fold((0usize, 0usize), |(cur, max), b| {
+        let is_b64 = b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=';
+        let cur = if is_b64 { cur + 1 } else { 0 };
+        (cur, max.max(cur))
+    });
+    if longest_b64 > 40 {
         score += 0.2;
         reasons.push("possible base64 encoding detected".to_string());
     }
@@ -338,13 +343,13 @@ mod tests {
 
     #[test]
     fn fast_analyze_detects_obfuscation() {
-        let result = fast_analyze("eval(atob('malicious code'))");
+        let result = fast_analyze("eval(atob('malicious code'))", 4.5);
         assert!(result.score > 0.0);
     }
 
     #[test]
     fn fast_analyze_clean_content() {
-        let result = fast_analyze("Hello, this is a normal document.");
+        let result = fast_analyze("Hello, this is a normal document.", 4.5);
         assert!(result.score < 0.3);
     }
 
@@ -361,7 +366,7 @@ mod tests {
 
     #[test]
     fn fast_mode_handles_empty() {
-        let result = fast_analyze("");
+        let result = fast_analyze("", 4.5);
         assert_eq!(result.score, 0.0);
         assert!(result.reasons.is_empty());
     }
@@ -379,9 +384,55 @@ mod tests {
         let blob: String = (0..2000u32)
             .map(|i| char::from(b'!' + ((i.wrapping_mul(2654435761)) % 90) as u8))
             .collect();
-        let result = fast_analyze(&blob);
+        let result = fast_analyze(&blob, 4.5);
         assert!(result.score > 0.0);
         assert!(result.reasons.iter().any(|r| r.contains("entropy")));
+    }
+
+    #[test]
+    fn fast_analyze_respects_entropy_threshold() {
+        // The entropy threshold parameter must gate the entropy signal:
+        // a blob with entropy ~6.2 flags at 4.5 but stays silent at 8.0.
+        let blob: String = (0..2000u32)
+            .map(|i| char::from(b'!' + ((i.wrapping_mul(2654435761)) % 90) as u8))
+            .collect();
+        let strict = fast_analyze(&blob, 4.5);
+        assert!(strict.reasons.iter().any(|r| r.contains("entropy")));
+
+        let lenient = fast_analyze(&blob, 8.0);
+        assert!(!lenient.reasons.iter().any(|r| r.contains("entropy")));
+    }
+
+    #[test]
+    fn fast_analyze_detects_base64_in_middle_of_document() {
+        // Regression: the longest base64 run must be detected even when the
+        // document ends with a short alphanumeric run. A naive fold that
+        // tracks only the trailing run would miss this payload.
+        let blob = "QWxhZGRpbjpvcGVuIHNlc2FtZQ==".repeat(20); // 560 chars
+        let text = format!("Normal document text. {blob} trailing v1");
+        let result = fast_analyze(&text, 4.5);
+        assert!(
+            result.reasons.iter().any(|r| r.contains("base64")),
+            "base64 payload in document middle must be detected, reasons: {:?}",
+            result.reasons
+        );
+    }
+
+    #[test]
+    fn fast_analyze_ignores_short_alphanumeric_runs() {
+        // Ordinary identifiers are short runs and must not trip the signal.
+        let text = "The patient id is 12345 and the code is ABCD1234.";
+        let result = fast_analyze(text, 4.5);
+        assert!(!result.reasons.iter().any(|r| r.contains("base64")));
+    }
+
+    #[test]
+    fn fast_analyze_detects_base64_padding_run() {
+        // A long run ending in base64 padding (`=`) is still one blob.
+        let blob = format!("{}==", "QUJD".repeat(30)); // 122 chars
+        let text = format!("prefix {blob} suffix");
+        let result = fast_analyze(&text, 4.5);
+        assert!(result.reasons.iter().any(|r| r.contains("base64")));
     }
 
     #[test]
@@ -390,7 +441,7 @@ mod tests {
         // The fold counts consecutive base64 chars, so == at the end doesn't help.
         // Use a longer sequence without padding to get the count.
         let b64 = "SGVsbG8gd29ybGQgdGhpcyBpcyBhIGxvbmcgYmFzZTY0IHN0cmluZw";
-        let result = fast_analyze(b64);
+        let result = fast_analyze(b64, 5.0);
         assert!(result.score > 0.0);
         assert!(result.reasons.iter().any(|r| r.contains("base64")));
     }
@@ -399,7 +450,7 @@ mod tests {
     fn fast_analyze_ignores_normal_code_comparison() {
         // Normal code with == should not trigger base64 detection.
         let code = "if (a == b && c == d) { return true; }";
-        let result = fast_analyze(code);
+        let result = fast_analyze(code, 5.0);
         // Should have low score (no base64, no patterns)
         assert!(result.score < 0.3);
     }
