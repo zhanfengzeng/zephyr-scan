@@ -31,6 +31,13 @@ use crate::pipeline::parser::Parsed;
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
 
+/// Model version / contract identifier.
+///
+/// Bumped whenever the tokenizer, input shape, or output semantics change.
+/// The management API reports this alongside the loaded model so operators
+/// can tell whether a running engine matches the artifact they deployed.
+pub const MODEL_VERSION: &str = "zephyrscan-v1";
+
 /// Fixed sequence length the model expects.
 pub const MAX_TOKENS: usize = 512;
 
@@ -71,23 +78,37 @@ pub fn fast_analyze(text: &str, entropy_threshold: f32) -> FastModeResult {
     let entropy = calculate_entropy(text);
     if entropy > entropy_threshold {
         score += 0.3;
-        reasons.push(format!("high entropy ({:.2}) suggests obfuscation", entropy));
+        reasons.push(format!(
+            "high entropy ({:.2}) suggests obfuscation",
+            entropy
+        ));
     }
 
     // 2. Suspicious pattern density. Patterns are lowercase literals and are
     // matched against the pre-lowercased text.
     let patterns = [
-        "eval(", "exec(", "system(", "shell_exec",
-        "cmd", "powershell", "base64_decode", "fromcharcode",
-        "document.cookie", "innerhtml", "xmlhttprequest",
-        "runtime.exec", "processbuilder", "wget ", "curl ",
-        "chmod +x", "/dev/tcp/", "nc -e", "bash -i",
+        "eval(",
+        "exec(",
+        "system(",
+        "shell_exec",
+        "cmd",
+        "powershell",
+        "base64_decode",
+        "fromcharcode",
+        "document.cookie",
+        "innerhtml",
+        "xmlhttprequest",
+        "runtime.exec",
+        "processbuilder",
+        "wget ",
+        "curl ",
+        "chmod +x",
+        "/dev/tcp/",
+        "nc -e",
+        "bash -i",
     ];
 
-    let pattern_count: usize = patterns
-        .iter()
-        .filter(|p| lower.contains(*p))
-        .count();
+    let pattern_count: usize = patterns.iter().filter(|p| lower.contains(*p)).count();
 
     if pattern_count >= 3 {
         score += 0.3;
@@ -198,69 +219,87 @@ impl Analyzer {
 
     /// Run inference on the parsed payload.
     ///
+    /// The payload is split into [`MAX_TOKENS`]-length windows (see
+    /// [`tokenize_windows`]) and every window is scored; the highest
+    /// probability wins. This keeps a payload whose malicious content sits
+    /// beyond the first window from being silently truncated away.
+    ///
     /// Returns a single [`Finding`] when the malicious probability reaches the
     /// threshold, otherwise an empty vec.
     pub fn analyze(&self, parsed: &Parsed) -> Vec<Finding> {
-        let tokens = tokenize(&parsed.text);
-
-        let input = match ort::value::Tensor::from_array(([1usize, MAX_TOKENS], tokens)) {
-            Ok(t) => t,
-            Err(err) => {
-                return vec![Finding::new(
-                    Engine::Ai,
-                    "ai.input_error",
-                    Severity::Warn,
-                    format!("failed to build model input: {err}"),
-                )];
-            }
-        };
-
-        let mut session = match self.session.lock() {
-            Ok(s) => s,
-            Err(err) => {
-                return vec![Finding::new(
-                    Engine::Ai,
-                    "ai.lock_error",
-                    Severity::Warn,
-                    format!("analyzer lock poisoned: {err}"),
-                )];
-            }
-        };
-
-        let outputs = match session.run(ort::inputs![input]) {
-            Ok(o) => o,
-            Err(err) => {
-                // Inference failure must not fail open.
-                return vec![Finding::new(
-                    Engine::Ai,
-                    "ai.inference_error",
-                    Severity::Warn,
-                    format!("model inference failed: {err}"),
-                )];
-            }
-        };
-
-        let Ok((_shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
-            return vec![Finding::new(
-                Engine::Ai,
-                "ai.output_error",
-                Severity::Warn,
-                "model output could not be read as float32",
-            )];
-        };
-
-        let probability = data.first().copied().unwrap_or(0.0);
-
-        if probability >= self.threshold {
-            vec![Finding::new(
-                Engine::Ai,
-                "ai.classifier",
-                Severity::Critical,
-                format!("AI classifier flagged payload (p={probability:.3})"),
-            )]
-        } else {
-            Vec::new()
+        let windows = tokenize_windows(&parsed.text);
+        if windows.is_empty() {
+            return Vec::new();
         }
+
+        let mut max_probability = 0.0f32;
+
+        for (index, tokens) in windows.into_iter().enumerate() {
+            let input = match ort::value::Tensor::from_array(([1usize, MAX_TOKENS], tokens)) {
+                Ok(t) => t,
+                Err(err) => {
+                    return vec![Finding::new(
+                        Engine::Ai,
+                        "ai.input_error",
+                        Severity::Warn,
+                        format!("failed to build model input: {err}"),
+                    )];
+                }
+            };
+
+            let mut session = match self.session.lock() {
+                Ok(s) => s,
+                Err(err) => {
+                    return vec![Finding::new(
+                        Engine::Ai,
+                        "ai.lock_error",
+                        Severity::Warn,
+                        format!("analyzer lock poisoned: {err}"),
+                    )];
+                }
+            };
+
+            let outputs = match session.run(ort::inputs![input]) {
+                Ok(o) => o,
+                Err(err) => {
+                    // Inference failure must not fail open.
+                    return vec![Finding::new(
+                        Engine::Ai,
+                        "ai.inference_error",
+                        Severity::Warn,
+                        format!("model inference failed: {err}"),
+                    )];
+                }
+            };
+
+            let Ok((_shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
+                return vec![Finding::new(
+                    Engine::Ai,
+                    "ai.output_error",
+                    Severity::Warn,
+                    "model output could not be read as float32",
+                )];
+            };
+
+            let probability = data.first().copied().unwrap_or(0.0);
+            if probability > max_probability {
+                max_probability = probability;
+            }
+
+            // Short-circuit: a decisive window needs no further scoring.
+            if max_probability >= self.threshold {
+                return vec![Finding::new(
+                    Engine::Ai,
+                    "ai.classifier",
+                    Severity::Critical,
+                    format!(
+                        "AI classifier flagged payload (p={max_probability:.3}, window {index})"
+                    ),
+                )];
+            }
+        }
+
+        Vec::new()
     }
 
     /// Configured decision threshold.
@@ -274,10 +313,58 @@ impl Analyzer {
 /// This is a **byte-level** tokenizer: each byte becomes its numeric value,
 /// padded with zeros and truncated to [`MAX_TOKENS`]. It exists so the pipeline
 /// can be exercised before a real vocabulary is trained.
+///
+/// # Contract
+///
+/// Every window passed to the model has exactly [`MAX_TOKENS`] entries:
+/// bytes fill the prefix, the remainder is zero-padded. Text longer than
+/// [`MAX_TOKENS`] is **not** silently truncated by the caller — see
+/// [`tokenize_windows`], which yields one window per chunk so late-positioned
+/// payloads are not dropped.
 pub fn tokenize(text: &str) -> Vec<i64> {
     let mut tokens: Vec<i64> = text.bytes().take(MAX_TOKENS).map(i64::from).collect();
     tokens.resize(MAX_TOKENS, 0);
     tokens
+}
+
+/// Maximum number of windows scanned per payload.
+///
+/// Bounds inference cost for very large documents; each window covers
+/// [`MAX_TOKENS`] bytes, so the default cap scans the first ~1 MiB of
+/// extracted text.
+pub const MAX_WINDOWS: usize = 2048;
+
+/// Split text into overlapping token windows, each exactly [`MAX_TOKENS`]
+/// entries long.
+///
+/// A payload longer than [`MAX_TOKENS`] is covered by consecutive windows
+/// instead of being truncated to its first window. Windows overlap by half
+/// so a pattern straddling a boundary is not missed.
+///
+/// Returns an empty vec for empty input; the caller then skips inference.
+pub fn tokenize_windows(text: &str) -> Vec<Vec<i64>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let stride = MAX_TOKENS / 2;
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+
+    while start < bytes.len() && windows.len() < MAX_WINDOWS {
+        let end = (start + MAX_TOKENS).min(bytes.len());
+        let mut window: Vec<i64> = bytes[start..end].iter().map(|b| i64::from(*b)).collect();
+        window.resize(MAX_TOKENS, 0);
+        windows.push(window);
+
+        if end == bytes.len() {
+            break;
+        }
+        start += stride;
+    }
+
+    windows
 }
 
 // ---------------------------------------------------------------------------
@@ -312,13 +399,31 @@ pub fn analyze(parsed: &Parsed) -> Vec<Finding> {
 }
 
 /// Emitted when AI analysis is enabled in config but no model was loaded.
+///
+/// The pipeline attaches this finding so a degraded AI layer is visible in the
+/// report rather than silently reporting "clean".
 pub fn model_missing_finding() -> Finding {
     Finding::new(
         Engine::Ai,
         "ai.model_missing",
         Severity::Warn,
-        "AI analysis enabled but no model loaded; running degraded",
+        format!(
+            "AI analysis enabled but no model loaded (expected version {MODEL_VERSION}); running degraded"
+        ),
     )
+}
+
+/// Run AI analysis, reporting a missing model as a finding.
+///
+/// When no model is installed this returns [`model_missing_finding`] instead
+/// of an empty vec, so the verdict stage can see that the AI layer was not
+/// available — the invariant is "never silently pass", not "never produce a
+/// finding".
+pub fn analyze_or_degraded(parsed: &Parsed) -> Vec<Finding> {
+    match ANALYZER.get() {
+        Some(analyzer) => analyzer.analyze(parsed),
+        None => vec![model_missing_finding()],
+    }
 }
 
 #[cfg(test)]
@@ -453,5 +558,111 @@ mod tests {
         let result = fast_analyze(code, 5.0);
         // Should have low score (no base64, no patterns)
         assert!(result.score < 0.3);
+    }
+
+    // ─── Multi-window tokenization (P0-4) ───────────────────────────────
+
+    /// Positive: long text is covered by consecutive overlapping windows.
+    #[test]
+    fn tokenize_windows_covers_long_text() {
+        let text = "a".repeat(MAX_TOKENS * 4);
+        let windows = tokenize_windows(&text);
+        assert!(
+            windows.len() >= 7,
+            "expected multiple windows, got {}",
+            windows.len()
+        );
+        for w in &windows {
+            assert_eq!(w.len(), MAX_TOKENS, "every window must be fixed length");
+        }
+    }
+
+    /// Negative: short text yields exactly one window.
+    #[test]
+    fn tokenize_windows_short_text_is_single_window() {
+        let windows = tokenize_windows("hello");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].len(), MAX_TOKENS);
+    }
+
+    /// Switch/boundary: empty input produces no windows, so inference is
+    /// skipped rather than run on a zero-filled tensor.
+    #[test]
+    fn tokenize_windows_empty_input_yields_none() {
+        assert!(tokenize_windows("").is_empty());
+    }
+
+    /// Boundary: exactly one window's worth of bytes is one window, and the
+    /// final window is not duplicated.
+    #[test]
+    fn tokenize_windows_exact_boundary() {
+        let text = "a".repeat(MAX_TOKENS);
+        let windows = tokenize_windows(&text);
+        assert_eq!(windows.len(), 1);
+    }
+
+    /// Boundary: a window count never exceeds the hard cap.
+    #[test]
+    fn tokenize_windows_respects_cap() {
+        let text = "a".repeat(MAX_TOKENS * (MAX_WINDOWS + 100));
+        let windows = tokenize_windows(&text);
+        assert!(windows.len() <= MAX_WINDOWS);
+    }
+
+    /// Positive: the last window contains the payload's tail, so content past
+    /// the first window is actually scanned (not truncated away).
+    #[test]
+    fn tokenize_windows_includes_tail_content() {
+        let text = format!("{}MARKER", "a".repeat(MAX_TOKENS * 2));
+        let windows = tokenize_windows(&text);
+        let last = windows.last().expect("at least one window");
+        let marker: Vec<i64> = b"MARKER".iter().map(|b| i64::from(*b)).collect();
+        let found = last.windows(marker.len()).any(|w| w == marker.as_slice());
+        assert!(found, "tail content must appear in the final window");
+    }
+
+    /// Positive: a missing model produces an explicit finding rather than a
+    /// silent pass.
+    #[test]
+    fn missing_model_produces_finding() {
+        let finding = model_missing_finding();
+        assert_eq!(finding.rule_id, "ai.model_missing");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.message.contains(MODEL_VERSION));
+    }
+
+    /// Negative: `analyze_or_degraded` reports the missing model when none is
+    /// installed (unit tests never install one).
+    #[test]
+    fn analyze_or_degraded_reports_missing_model() {
+        let parsed = Parsed {
+            format: crate::pipeline::Format::Xml,
+            fields: vec![],
+            node_count: 0,
+            max_depth: 0,
+            findings: vec![],
+            text: "<a/>".to_string(),
+            values: vec![],
+        };
+        let findings = analyze_or_degraded(&parsed);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "ai.model_missing");
+    }
+
+    /// Boundary: an empty payload with a missing model still reports the
+    /// degraded state (the layer is unavailable regardless of input).
+    #[test]
+    fn analyze_or_degraded_reports_on_empty_payload() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let findings = analyze_or_degraded(&parsed);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "ai.model_missing");
+    }
+
+    /// Positive: the model version is exposed and stable.
+    #[test]
+    fn model_version_is_exposed() {
+        assert!(!MODEL_VERSION.is_empty());
+        assert!(MODEL_VERSION.starts_with("zephyrscan"));
     }
 }

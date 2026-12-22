@@ -61,7 +61,7 @@ pub struct Parsed {
 
 impl Parsed {
     /// Empty result when format is unrecognizable.
-    fn empty(format: Format) -> Self {
+    pub fn empty(format: Format) -> Self {
         Self {
             format,
             fields: Vec::new(),

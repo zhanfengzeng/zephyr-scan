@@ -151,6 +151,18 @@ impl ScanReport {
 ///
 /// This is the only entry point the service layer should call.
 pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
+    run_at_depth(req, cfg, 0, None)
+}
+
+/// Core scan entry, carrying the archive recursion depth and the entry path
+/// chain of the enclosing archives (findings are prefixed so a hit can be
+/// traced to the offending entry).
+fn run_at_depth(
+    req: &ScanRequest,
+    cfg: &crate::config::ScanConfig,
+    depth: usize,
+    path_prefix: Option<&str>,
+) -> ScanReport {
     let started = Instant::now();
     let mut findings = Vec::new();
 
@@ -169,7 +181,7 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     if cfg.binary_enabled {
         match binary::detect(&req.body, req.content_type.as_deref()) {
             binary::DetectionResult::Binary(binary_type) => {
-                return run_binary(req, cfg, binary_type, started);
+                return run_binary(req, cfg, binary_type, started, depth, path_prefix);
             }
             binary::DetectionResult::Structured => {
                 // Continue to structured path below.
@@ -191,8 +203,10 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
                     // Fast mode: statistical analysis without ONNX model.
                     // Shares the L1.5 entropy threshold so both layers judge
                     // obfuscation by one consistent standard.
-                    let result =
-                        analyzer::fast_analyze(&parsed.text, cfg.heuristic_entropy_threshold as f32);
+                    let result = analyzer::fast_analyze(
+                        &parsed.text,
+                        cfg.heuristic_entropy_threshold as f32,
+                    );
                     if result.score >= cfg.ai_threshold {
                         findings.push(Finding::new(
                             Engine::Ai,
@@ -210,15 +224,19 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
                             "ai.fast_suspicious",
                             Severity::Warn,
                             if result.reasons.is_empty() {
-                                format!("fast mode flagged suspicious content (score={:.3})", result.score)
+                                format!(
+                                    "fast mode flagged suspicious content (score={:.3})",
+                                    result.score
+                                )
                             } else {
                                 result.reasons.join("; ")
                             },
                         ));
                     }
                 } else {
-                    // Full ONNX inference.
-                    findings.extend(analyzer::analyze(&parsed));
+                    // Full ONNX inference. A missing model is reported as a
+                    // finding so a degraded AI layer never reads as "clean".
+                    findings.extend(analyzer::analyze_or_degraded(&parsed));
                 }
             }
             // Heuristic analysis needs parsed, so keep a reference.
@@ -268,6 +286,8 @@ fn run_binary(
     cfg: &crate::config::ScanConfig,
     binary_type: binary::BinaryType,
     started: Instant,
+    depth: usize,
+    path_prefix: Option<&str>,
 ) -> ScanReport {
     let mut findings = Vec::new();
 
@@ -308,41 +328,47 @@ fn run_binary(
         };
     }
 
-    // Archive unpacking (ZIP/TAR/GZIP/7z).
+    // Archive unpacking (ZIP/TAR/GZIP/7z). Nested archives recurse with a
+    // depth counter; exceeding the limit rejects the payload (fail-closed).
     if binary_type.is_archive() && cfg.binary_unpack_enabled {
-        let unpack_result = match binary_type {
-            binary::BinaryType::Zip => unpack::unpack_zip(&req.body, cfg),
-            binary::BinaryType::Tar => unpack::unpack_tar(&req.body, cfg),
-            binary::BinaryType::Gzip => unpack::unpack_gzip(&req.body, cfg),
-            binary::BinaryType::SevenZ => unpack::unpack_7z(&req.body, cfg),
-            _ => unpack::UnpackResult {
-                entries: vec![],
-                findings: vec![],
-            },
-        };
-
-        // Collect unpack findings (limits exceeded, encrypted entries, etc.).
-        findings.extend(unpack_result.findings);
-
-        // Scan each extracted entry recursively.
-        for entry in &unpack_result.entries {
-            let entry_req = ScanRequest::new(Source::Http, None, Bytes::from(entry.data.clone()));
-            let entry_report = run(&entry_req, cfg);
-            findings.extend(entry_report.findings);
-        }
-
-        // If unpacking produced entries, don't run the outer binary heuristics
-        // on the archive itself — the entries were already scanned.
-        if !unpack_result.entries.is_empty() {
-            let (verdict, score) = verdict::fuse(&findings, cfg);
-            return ScanReport {
-                id: req.id.clone(),
-                verdict,
-                score,
-                findings,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cached: false,
+        if depth >= cfg.binary_unpack_max_depth {
+            findings.push(Finding::new(
+                Engine::Parser,
+                "binary.unpack_depth_exceeded",
+                Severity::Critical,
+                format!(
+                    "archive nesting depth limit {} exceeded (possible archive bomb)",
+                    cfg.binary_unpack_max_depth
+                ),
+            ));
+        } else {
+            let unpack_result = match binary_type {
+                binary::BinaryType::Zip => unpack::unpack_zip(&req.body, cfg),
+                binary::BinaryType::Tar => unpack::unpack_tar(&req.body, cfg),
+                binary::BinaryType::Gzip => unpack::unpack_gzip(&req.body, cfg),
+                binary::BinaryType::SevenZ => unpack::unpack_7z(&req.body, cfg),
+                _ => unpack::UnpackResult {
+                    entries: vec![],
+                    findings: vec![],
+                },
             };
+
+            // Collect unpack findings (limits exceeded, encrypted entries, etc.).
+            findings.extend(unpack_result.findings);
+
+            // Scan each extracted entry recursively, threading the depth and
+            // the entry path so hits can be traced inside the archive.
+            for entry in &unpack_result.entries {
+                let entry_req =
+                    ScanRequest::new(Source::Http, None, Bytes::from(entry.data.clone()));
+                let prefix = match path_prefix {
+                    Some(outer) => format!("{outer}/{}", entry.path),
+                    None => entry.path.clone(),
+                };
+                let mut entry_report = run_at_depth(&entry_req, cfg, depth + 1, Some(&prefix));
+                prefix_findings(&mut entry_report.findings, &prefix);
+                findings.extend(entry_report.findings);
+            }
         }
     }
 
@@ -372,9 +398,15 @@ fn run_binary(
         findings.extend(archive_heuristic::analyze(&req.body, cfg));
     }
 
-    // Rule matching (L1) — runs on raw bytes.
+    // Rule matching (L1) — runs on raw bytes, including the archive shell
+    // itself (entries were scanned separately; the shell may carry hits of
+    // its own, e.g. appended signatures).
     if cfg.rules_enabled {
-        findings.extend(rules::match_all(&req.body));
+        let mut rule_findings = rules::match_all(&req.body);
+        if let Some(prefix) = path_prefix {
+            prefix_findings(&mut rule_findings, prefix);
+        }
+        findings.extend(rule_findings);
     }
 
     // Verdict fusion.
@@ -387,6 +419,15 @@ fn run_binary(
         findings,
         elapsed_ms: started.elapsed().as_millis() as u64,
         cached: false,
+    }
+}
+
+/// Annotate findings produced inside an archive with the entry path, so a hit
+/// can be traced to the offending entry. Payload bytes never enter the
+/// message — only the entry path (same rule as the rest of the pipeline).
+fn prefix_findings(findings: &mut [Finding], path: &str) {
+    for finding in findings.iter_mut() {
+        finding.message = format!("[{path}] {}", finding.message);
     }
 }
 
@@ -549,7 +590,10 @@ mod tests {
         let payload = format!("<root>eval( exec( powershell {escapes}</root>");
         let report = run(&req(&payload), &fast_mode_cfg());
         assert!(
-            report.findings.iter().any(|f| f.rule_id == "ai.fast_classifier"),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "ai.fast_classifier"),
             "expected ai.fast_classifier finding, got: {:?}",
             report.findings
         );
@@ -560,7 +604,10 @@ mod tests {
     fn fast_mode_flags_warn_between_thresholds() {
         // 3 patterns (0.3) = exactly the default suspect_threshold,
         // below ai_threshold: Warn, not Critical.
-        let report = run(&req("<root>eval( exec( powershell</root>"), &fast_mode_cfg());
+        let report = run(
+            &req("<root>eval( exec( powershell</root>"),
+            &fast_mode_cfg(),
+        );
         let finding = report
             .findings
             .iter()
@@ -578,7 +625,10 @@ mod tests {
     #[test]
     fn fast_mode_disabled_produces_no_ai_findings() {
         // ai_enabled=false: fast mode must not run even with suspicious text.
-        let report = run(&req("<root>eval( exec( powershell</root>"), &crate::config::ScanConfig::default());
+        let report = run(
+            &req("<root>eval( exec( powershell</root>"),
+            &crate::config::ScanConfig::default(),
+        );
         assert!(!report.findings.iter().any(|f| f.rule_id.starts_with("ai.")));
     }
 
@@ -586,7 +636,226 @@ mod tests {
     fn fast_mode_runs_without_loaded_model() {
         // Fast mode must never touch the ONNX session: no model is loaded in
         // unit tests, and the result must still be a fast-mode finding.
-        let report = run(&req("<root>eval( exec( powershell</root>"), &fast_mode_cfg());
+        let report = run(
+            &req("<root>eval( exec( powershell</root>"),
+            &fast_mode_cfg(),
+        );
         assert!(report.findings.iter().any(|f| f.engine == Engine::Ai));
+    }
+
+    // ─── Missing model (P0-4) ────────────────────────────────────────────
+
+    /// Positive: AI enabled without a loaded model reports a Warn finding
+    /// instead of silently passing.
+    #[test]
+    fn missing_model_is_reported_not_silently_passed() {
+        let cfg = crate::config::ScanConfig {
+            ai_enabled: true,
+            ai_fast_mode: false, // full ONNX path
+            ..Default::default()
+        };
+        let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "ai.model_missing"),
+            "expected ai.model_missing finding, got: {:?}",
+            report.findings
+        );
+    }
+
+    /// Switch: with AI disabled, no model_missing finding appears.
+    #[test]
+    fn ai_disabled_produces_no_model_missing_finding() {
+        let cfg = crate::config::ScanConfig {
+            ai_enabled: false,
+            ..Default::default()
+        };
+        let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ai.model_missing"));
+    }
+
+    /// Switch: fast mode does not depend on the ONNX model, so it must not
+    /// report the model as missing.
+    #[test]
+    fn fast_mode_does_not_report_missing_model() {
+        let cfg = crate::config::ScanConfig {
+            ai_enabled: true,
+            ai_fast_mode: true,
+            ..Default::default()
+        };
+        let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ai.model_missing"));
+    }
+
+    /// Boundary: an empty payload with AI enabled still reports the degraded
+    /// state (the layer is unavailable regardless of input).
+    #[test]
+    fn missing_model_reported_for_empty_payload() {
+        let cfg = crate::config::ScanConfig {
+            ai_enabled: true,
+            ai_fast_mode: false,
+            ..Default::default()
+        };
+        let report = run(&req(""), &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "ai.model_missing"),
+            "expected ai.model_missing finding, got: {:?}",
+            report.findings
+        );
+    }
+
+    // ─── Archive recursion (P0-2) ───────────────────────────────────────
+
+    /// Build a ZIP archive in memory.
+    fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                writer.start_file(*name, options).unwrap();
+                std::io::Write::write_all(&mut writer, data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    fn zip_req(bytes: Vec<u8>) -> ScanRequest {
+        ScanRequest::new(Source::Http, None, Bytes::from(bytes))
+    }
+
+    /// Positive: nesting beyond `binary_unpack_max_depth` is rejected
+    /// (fail-closed), not recursed forever.
+    #[test]
+    fn nested_archives_beyond_depth_limit_are_rejected() {
+        // inner.txt inside outer.zip inside middle.zip — nesting depth 2.
+        let inner = zip_with(&[("inner.txt", b"hello")]);
+        let outer = zip_with(&[("outer.zip", &inner)]);
+
+        let cfg = crate::config::ScanConfig {
+            binary_unpack_max_depth: 1,
+            rules_enabled: false,
+            ..Default::default()
+        };
+        let report = run(&zip_req(outer), &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "binary.unpack_depth_exceeded"),
+            "expected depth-exceeded finding, got: {:?}",
+            report.findings
+        );
+        assert!(report.is_blocking());
+    }
+
+    /// Negative: nesting within the depth limit unpacks normally, with no
+    /// depth-exceeded finding.
+    #[test]
+    fn nested_archives_within_depth_limit_are_accepted() {
+        let inner = zip_with(&[("inner.txt", b"hello")]);
+        let outer = zip_with(&[("outer.zip", &inner)]);
+
+        let cfg = crate::config::ScanConfig {
+            binary_unpack_max_depth: 3,
+            rules_enabled: false,
+            ..Default::default()
+        };
+        let report = run(&zip_req(outer), &cfg);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "binary.unpack_depth_exceeded"),
+            "unexpected depth finding: {:?}",
+            report.findings
+        );
+    }
+
+    /// Positive: findings from archive entries carry the entry path, so a
+    /// hit can be traced inside the archive.
+    #[test]
+    fn entry_findings_carry_entry_path() {
+        // An XML entry with suspicious patterns triggers the fast-mode AI
+        // layer inside the entry scan; the message must name the entry.
+        let archive = zip_with(&[("docs/payload.xml", b"<root>eval( exec( powershell</root>")]);
+
+        let cfg = crate::config::ScanConfig {
+            ai_enabled: true,
+            ai_fast_mode: true,
+            ..Default::default()
+        };
+        let report = run(&zip_req(archive), &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("docs/payload.xml")),
+            "expected a finding naming the entry path, got: {:?}",
+            report.findings
+        );
+    }
+
+    /// Positive: the archive shell itself is rule-matched. A ZIP with an
+    /// EICAR signature appended after the central directory is still a valid
+    /// archive, so entries unpack fine — but the shell must also hit.
+    #[test]
+    fn archive_shell_is_rule_matched() {
+        let mut archive = zip_with(&[("readme.txt", b"harmless")]);
+        archive.extend_from_slice(
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+        );
+
+        let cfg = crate::config::ScanConfig::default();
+        let report = run(&zip_req(archive), &cfg);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "eicar.test_file"),
+            "expected EICAR hit on archive shell, got: {:?}",
+            report.findings
+        );
+        assert!(report.is_blocking());
+    }
+
+    /// Negative: a benign archive does not block.
+    #[test]
+    fn benign_archive_does_not_block() {
+        let archive = zip_with(&[("readme.txt", b"harmless content")]);
+        let report = run(&zip_req(archive), &crate::config::ScanConfig::default());
+        assert!(
+            !report.is_blocking(),
+            "unexpected block: {:?}",
+            report.verdict
+        );
+    }
+
+    /// Boundary: depth 0 rejects even the outermost archive.
+    #[test]
+    fn depth_zero_rejects_outermose_archive() {
+        let archive = zip_with(&[("a.txt", b"content")]);
+        let cfg = crate::config::ScanConfig {
+            binary_unpack_max_depth: 0,
+            rules_enabled: false,
+            ..Default::default()
+        };
+        let report = run(&zip_req(archive), &cfg);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "binary.unpack_depth_exceeded"));
     }
 }

@@ -13,14 +13,33 @@
 //! could not handle the payload.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
 use crate::pipeline::{Engine, Finding, Severity};
 use crate::{Error, Result};
 
+/// Default per-scan time budget (milliseconds). Rules exceeding it are
+/// reported as a scan error rather than being allowed to burn CPU.
+pub const DEFAULT_SCAN_TIMEOUT_MS: u64 = 1000;
+
+/// Convert a millisecond config value into an optional timeout.
+///
+/// `0` disables the timeout.
+pub fn timeout_from_ms(ms: u64) -> Option<Duration> {
+    if ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(ms))
+    }
+}
+
 /// A compiled set of YARA rules.
 pub struct RuleEngine {
     rules: yara_x::Rules,
+    /// Per-scan time budget. `None` disables the timeout.
+    scan_timeout: Option<std::time::Duration>,
     /// Number of compiled rules, for the status endpoint.
     rule_count: usize,
     /// Contributing files, for diagnostics.
@@ -103,17 +122,43 @@ impl RuleEngine {
 
         Ok(Self {
             rules,
+            scan_timeout: Some(std::time::Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS)),
             rule_count,
             sources,
         })
     }
 
+    /// Set the per-scan time budget.
+    ///
+    /// `None` disables the timeout. On expiry the scan is aborted and a
+    /// `rules.scan_timeout` finding is produced — never a silent pass.
+    pub fn with_scan_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.scan_timeout = timeout;
+        self
+    }
+
     /// Scan raw bytes, returning one [`Finding`] per matching rule.
     pub fn scan(&self, body: &[u8]) -> Vec<Finding> {
+        let _guard = ScanGuard::new();
         let mut scanner = yara_x::Scanner::new(&self.rules);
+        if let Some(timeout) = self.scan_timeout {
+            scanner.set_timeout(timeout);
+        }
 
         let results = match scanner.scan(body) {
             Ok(results) => results,
+            Err(yara_x::ScanError::Timeout) => {
+                // Timeout must not fail open.
+                return vec![Finding::new(
+                    Engine::Rule,
+                    "rules.scan_timeout",
+                    Severity::Warn,
+                    format!(
+                        "rule scan exceeded {}ms time budget",
+                        self.scan_timeout.map(|t| t.as_millis()).unwrap_or_default()
+                    ),
+                )];
+            }
             Err(err) => {
                 // Scan error must not fail open — report as a finding
                 // and let the verdict stage decide.
@@ -221,6 +266,14 @@ fn engine_slot() -> &'static RwLock<Option<RuleEngine>> {
     ENGINE.get_or_init(|| RwLock::new(None))
 }
 
+/// Scan timeout currently configured on the global engine, if any.
+fn current_scan_timeout() -> Option<Duration> {
+    ENGINE
+        .get()
+        .and_then(|slot| slot.read().ok())
+        .and_then(|guard| guard.as_ref().and_then(|e| e.scan_timeout))
+}
+
 /// Install the process-wide rule engine.
 ///
 /// Returns an error if an engine is already installed. Use [`reload_global`]
@@ -243,8 +296,11 @@ pub fn init_global(engine: RuleEngine) -> Result<()> {
 ///
 /// On compilation failure the old engine is preserved unchanged — updates
 /// must never weaken existing protection. Returns the new rule count.
+///
+/// The replacement engine inherits the currently configured scan timeout.
 pub fn reload_global(dir: &Path) -> Result<usize> {
-    let new_engine = RuleEngine::from_dir(dir)?;
+    let timeout = current_scan_timeout();
+    let new_engine = RuleEngine::from_dir(dir)?.with_scan_timeout(timeout);
     let count = new_engine.rule_count();
     let slot = engine_slot();
     let mut guard = slot
@@ -261,8 +317,11 @@ pub fn reload_global(dir: &Path) -> Result<usize> {
 ///
 /// On compilation failure the old engine is preserved unchanged — updates
 /// must never weaken existing protection. Returns the new rule count.
+///
+/// The replacement engine inherits the currently configured scan timeout.
 pub fn reload_global_dirs(dirs: &[&Path]) -> Result<usize> {
-    let new_engine = RuleEngine::from_dirs(dirs)?;
+    let timeout = current_scan_timeout();
+    let new_engine = RuleEngine::from_dirs(dirs)?.with_scan_timeout(timeout);
     let count = new_engine.rule_count();
     let slot = engine_slot();
     let mut guard = slot
@@ -282,6 +341,9 @@ pub fn global_rule_count() -> Option<usize> {
 /// Match all rules against `body`.
 ///
 /// Uses the yara-x engine if installed, otherwise falls back to the built-in set.
+///
+/// The installed engine carries the configured scan timeout (see
+/// `ScanConfig::rules_scan_timeout_ms`).
 pub fn match_all(body: &[u8]) -> Vec<Finding> {
     if let Some(slot) = ENGINE.get() {
         if let Ok(guard) = slot.read() {
@@ -291,6 +353,34 @@ pub fn match_all(body: &[u8]) -> Vec<Finding> {
         }
     }
     builtin_match(body)
+}
+
+/// Count of scans currently in flight, for tests and diagnostics.
+#[cfg(test)]
+pub fn inflight_scans() -> usize {
+    INFLIGHT_SCANS.load(Ordering::Relaxed)
+}
+
+/// Number of scans currently inside the YARA engine.
+///
+/// Bounded by `server.max_concurrency` on the request path; exposed so tests
+/// can assert the limit is actually applied.
+static INFLIGHT_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard that decrements [`INFLIGHT_SCANS`] on drop.
+struct ScanGuard;
+
+impl ScanGuard {
+    fn new() -> Self {
+        INFLIGHT_SCANS.fetch_add(1, Ordering::Relaxed);
+        ScanGuard
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        INFLIGHT_SCANS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Number of loaded rules. Exposed by the management API.
@@ -478,5 +568,78 @@ mod tests {
         // After reload the engine should still match known threats.
         let hits = match_all(b"<script>alert(1)</script>");
         assert!(!hits.is_empty(), "rules not matching after reload");
+    }
+
+    // ─── Scan timeout (P0-3) ────────────────────────────────────────────
+
+    /// A backtracking-prone regex that blows up on a long run of 'a's.
+    const SLOW_RULE: &str = r#"
+rule slow_regex {
+    strings:
+        $s = /(a+)+$/
+    condition:
+        $s
+}
+"#;
+
+    fn compile_rule(source: &str) -> RuleEngine {
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(source)
+            .expect("test rule should compile");
+        let rules = compiler.build();
+        let count = rules.iter().count();
+        RuleEngine {
+            rules,
+            scan_timeout: None,
+            rule_count: count,
+            sources: vec![],
+        }
+    }
+
+    /// Positive: a scan exceeding the budget is aborted with a timeout
+    /// finding, not allowed to run forever.
+    #[test]
+    fn scan_timeout_produces_finding() {
+        let engine = compile_rule(SLOW_RULE).with_scan_timeout(Some(Duration::from_millis(50)));
+        let payload = vec![b'a'; 200_000];
+        let hits = engine.scan(&payload);
+        assert!(
+            hits.iter().any(|f| f.rule_id == "rules.scan_timeout"),
+            "expected a timeout finding, got: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|f| f.severity == Severity::Warn),
+            "timeout finding must be Warn (fail-closed but non-critical)"
+        );
+    }
+
+    /// Negative: a fast payload under the budget produces no timeout finding.
+    #[test]
+    fn scan_within_budget_has_no_timeout_finding() {
+        let engine = compile_rule(SLOW_RULE).with_scan_timeout(Some(Duration::from_secs(10)));
+        let hits = engine.scan(b"short payload");
+        assert!(
+            !hits.iter().any(|f| f.rule_id == "rules.scan_timeout"),
+            "unexpected timeout finding: {hits:?}"
+        );
+    }
+
+    /// Switch: no timeout configured (None) scans without a time limit.
+    #[test]
+    fn no_timeout_configured_scans_without_limit() {
+        let engine = compile_rule(SLOW_RULE).with_scan_timeout(None);
+        assert!(engine.scan_timeout.is_none());
+        // Small payload completes quickly regardless.
+        let hits = engine.scan(b"aaaa");
+        assert!(!hits.iter().any(|f| f.rule_id == "rules.scan_timeout"));
+    }
+
+    /// Boundary: `timeout_from_ms(0)` disables the timeout; a positive value
+    /// produces a Duration.
+    #[test]
+    fn timeout_from_ms_handles_zero_and_positive() {
+        assert_eq!(timeout_from_ms(0), None);
+        assert_eq!(timeout_from_ms(250), Some(Duration::from_millis(250)));
     }
 }
