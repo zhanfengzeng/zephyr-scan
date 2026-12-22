@@ -1536,6 +1536,8 @@ mod tests {
                 findings: vec![],
                 elapsed_ms: 1,
                 cached: false,
+                action: crate::pipeline::Action::Allow,
+                shadowed: false,
             },
             fusion_cfg: crate::config::ScanConfig::default(),
             submitted_at: std::time::Instant::now() - submitted_ago,

@@ -32,18 +32,60 @@ pub enum Verdict {
     Error,
 }
 
-/// Fuse findings into a verdict plus a confidence score.
+/// Tiered disposition for a payload, derived from the verdict and policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Forward the payload (clean).
+    Allow,
+    /// Forward but record for review (suspicious, or shadowed threat).
+    Monitor,
+    /// Route to a quarantine sink (malicious, when configured to quarantine).
+    Quarantine,
+    /// Reject the payload (malicious, fail-closed).
+    Block,
+}
+
+/// The full policy decision: verdict, confidence score, tiered action, and
+/// whether shadow mode downgraded the action to record-only.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub verdict: Verdict,
+    pub score: f32,
+    pub action: Action,
+    /// True when shadow mode suppressed enforcement (action recorded only).
+    pub shadowed: bool,
+}
+
+/// Apply the rule-id exception list: findings whose `rule_id` starts with any
+/// configured prefix are downgraded to `Info` so a known false positive cannot
+/// escalate the verdict. Returns the number of suppressed findings.
+fn apply_exceptions(findings: &mut [Finding], cfg: &ScanConfig) -> usize {
+    if cfg.exception_rule_prefixes.is_empty() {
+        return 0;
+    }
+    let mut suppressed = 0;
+    for f in findings.iter_mut() {
+        let matched = cfg
+            .exception_rule_prefixes
+            .iter()
+            .any(|prefix| f.rule_id.starts_with(prefix.as_str()));
+        if matched && f.severity != Severity::Info {
+            f.severity = Severity::Info;
+            suppressed += 1;
+        }
+    }
+    suppressed
+}
+
+/// Fuse findings into a verdict plus a confidence score using probabilistic OR
+/// (independent-evidence fusion).
 ///
-/// Scoring: each finding contributes a weight by severity, total clamped to
-/// `0.0..=1.0`. The resulting ladder is predictable:
-///
-/// | Findings | Score | Verdict (default thresholds) |
-/// |---|---|---|
-/// | 1 × info | 0.1 | clean |
-/// | 3 × info | 0.3 | suspicious |
-/// | 1 × warn | 0.4 | suspicious |
-/// | 2 × warn | 0.8 | malicious |
-/// | 1 × critical | 1.0 | malicious (short-circuit) |
+/// Each finding contributes a weight by severity; the combined score is
+/// `1 - Π(1 - w_i)`, which saturates smoothly toward 1.0 as evidence
+/// accumulates — unlike a linear sum, many weak findings cannot overshoot and
+/// a single strong finding dominates. Critical findings short-circuit to
+/// `malicious`.
 pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
     if findings.is_empty() {
         return (Verdict::Clean, 0.0);
@@ -54,16 +96,17 @@ pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
         return (Verdict::Malicious, 1.0);
     }
 
-    let raw: f32 = findings
-        .iter()
-        .map(|f| match f.severity {
+    // Probabilistic OR: score = 1 - Π(1 - w_i).
+    let mut complement = 1.0f32;
+    for f in findings {
+        let w = match f.severity {
             Severity::Info => 0.1,
             Severity::Warn => 0.4,
             Severity::Critical => 1.0,
-        })
-        .sum();
-
-    let score = raw.min(1.0);
+        };
+        complement *= 1.0 - w;
+    }
+    let score = 1.0 - complement;
 
     let verdict = if score >= cfg.block_threshold {
         Verdict::Malicious
@@ -74,6 +117,45 @@ pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
     };
 
     (verdict, score)
+}
+
+/// Full policy decision: apply exceptions, fuse, map to a tiered action, and
+/// honor shadow mode (record-only, never block).
+///
+/// Exception suppression mutates the severities in `findings` (downgraded to
+/// `Info`) so downstream consumers see the suppressed finding, not a phantom
+/// hit.
+pub fn decide(findings: &mut [Finding], cfg: &ScanConfig) -> Decision {
+    apply_exceptions(findings, cfg);
+    let (verdict, score) = fuse(findings, cfg);
+
+    let action = match verdict {
+        Verdict::Clean => Action::Allow,
+        Verdict::Suspicious => Action::Monitor,
+        Verdict::Malicious => match cfg.action_malicious {
+            crate::config::ActionOnMalicious::Block => Action::Block,
+            crate::config::ActionOnMalicious::Quarantine => Action::Quarantine,
+        },
+        Verdict::Error => Action::Block,
+    };
+
+    // Shadow mode: never enforce. A blocking/quarantine action is downgraded
+    // to Monitor (record-only); Allow stays Allow.
+    let (action, shadowed) = if cfg.shadow_mode {
+        match action {
+            Action::Allow => (Action::Allow, false),
+            _ => (Action::Monitor, true),
+        }
+    } else {
+        (action, false)
+    };
+
+    Decision {
+        verdict,
+        score,
+        action,
+        shadowed,
+    }
 }
 
 #[cfg(test)]
@@ -120,5 +202,130 @@ mod tests {
         let cfg = ScanConfig::default();
         let (verdict, _) = fuse(&[finding(Severity::Info)], &cfg);
         assert_eq!(verdict, Verdict::Clean);
+    }
+
+    // ── Policy: exceptions, shadow mode, tiered action (P1-4) ───────────
+
+    /// Positive: shadow mode records a malicious verdict but never enforces —
+    /// the action is Monitor (record-only), marked shadowed.
+    #[test]
+    fn shadow_mode_downgrades_block_to_monitor() {
+        let cfg = ScanConfig {
+            shadow_mode: true,
+            ..Default::default()
+        };
+        let mut findings = vec![finding(Severity::Critical)];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.verdict, Verdict::Malicious, "verdict still computed");
+        assert_eq!(d.action, Action::Monitor, "shadow mode must not block");
+        assert!(d.shadowed);
+    }
+
+    /// Switch: with shadow mode off, a malicious payload blocks.
+    #[test]
+    fn shadow_off_blocks_malicious() {
+        let cfg = ScanConfig {
+            shadow_mode: false,
+            ..Default::default()
+        };
+        let mut findings = vec![finding(Severity::Critical)];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.action, Action::Block);
+        assert!(!d.shadowed);
+    }
+
+    /// Shadow mode does not suppress an Allow (clean stays clean).
+    #[test]
+    fn shadow_mode_keeps_allow() {
+        let cfg = ScanConfig {
+            shadow_mode: true,
+            ..Default::default()
+        };
+        let mut findings = vec![];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.action, Action::Allow);
+        assert!(!d.shadowed);
+    }
+
+    /// Positive: an exception prefix downgrades a matching finding so it no
+    /// longer blocks (FP suppression).
+    #[test]
+    fn exception_suppresses_matching_rule() {
+        let cfg = ScanConfig {
+            exception_rule_prefixes: vec!["test.rule".to_string()],
+            ..Default::default()
+        };
+        let mut findings = vec![finding(Severity::Critical)];
+        let d = decide(&mut findings, &cfg);
+        // The critical finding is downgraded to Info → verdict no longer malicious.
+        assert_eq!(
+            d.verdict,
+            Verdict::Clean,
+            "exception should suppress the hit"
+        );
+        assert_eq!(d.action, Action::Allow);
+        assert_eq!(findings[0].severity, Severity::Info);
+    }
+
+    /// Negative: a non-matching exception prefix leaves the finding intact.
+    #[test]
+    fn exception_does_not_affect_other_rules() {
+        let cfg = ScanConfig {
+            exception_rule_prefixes: vec!["other.rule".to_string()],
+            ..Default::default()
+        };
+        let mut findings = vec![finding(Severity::Critical)];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.verdict, Verdict::Malicious);
+        assert_eq!(d.action, Action::Block);
+    }
+
+    /// Tiered action: quarantine policy maps malicious → Quarantine.
+    #[test]
+    fn quarantine_action_for_malicious() {
+        let cfg = ScanConfig {
+            action_malicious: crate::config::ActionOnMalicious::Quarantine,
+            ..Default::default()
+        };
+        let mut findings = vec![finding(Severity::Critical)];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.action, Action::Quarantine);
+    }
+
+    /// Tiered action: suspicious → Monitor.
+    #[test]
+    fn suspicious_maps_to_monitor() {
+        let cfg = ScanConfig::default();
+        let mut findings = vec![finding(Severity::Warn)];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.action, Action::Monitor);
+    }
+
+    /// Confidence fusion: many weak findings saturate smoothly (probabilistic
+    /// OR) rather than overshooting a linear sum.
+    #[test]
+    fn probabilistic_or_saturates() {
+        let cfg = ScanConfig::default();
+        // 3 info findings: 1 - 0.9^3 = 0.271 < 0.3 (suspect) → clean.
+        let infos =
+            |n: usize| -> Vec<Finding> { (0..n).map(|_| finding(Severity::Info)).collect() };
+        let (v, s) = fuse(&infos(3), &cfg);
+        assert_eq!(v, Verdict::Clean);
+        assert!((s - 0.271).abs() < 0.01, "score was {s}");
+        // 6 info: 1 - 0.9^6 = 0.469 → suspicious (not malicious).
+        let (v2, s2) = fuse(&infos(6), &cfg);
+        assert_eq!(v2, Verdict::Suspicious);
+        assert!((s2 - 0.469).abs() < 0.01, "score was {s2}");
+    }
+
+    /// Boundary: empty findings → Allow, not shadowed.
+    #[test]
+    fn empty_findings_allow() {
+        let cfg = ScanConfig::default();
+        let mut findings = vec![];
+        let d = decide(&mut findings, &cfg);
+        assert_eq!(d.action, Action::Allow);
+        assert_eq!(d.verdict, Verdict::Clean);
+        assert!(!d.shadowed);
     }
 }

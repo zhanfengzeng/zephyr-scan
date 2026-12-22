@@ -328,7 +328,7 @@ async fn handle_preview(
     // with the same content type as the full body.
     let early_report = scan_body(&preview_body, content_type.as_deref(), state).await;
 
-    if early_report.is_blocking() {
+    if early_report.should_block() {
         // Hit — return directly without reading the rest.
         tracing::info!(
             id = %early_report.id,
@@ -691,7 +691,7 @@ async fn write_scan_response(
     state: &AppState,
     report: &pipeline::ScanReport,
 ) -> crate::Result<()> {
-    if report.is_blocking() {
+    if report.should_block() {
         write_blocked_response(stream, state, report).await
     } else {
         write_no_modification_response(stream, state, report).await
@@ -1088,6 +1088,8 @@ mod tests {
             )],
             elapsed_ms: 1,
             cached: false,
+            action: crate::pipeline::Action::Block,
+            shadowed: false,
         }
     }
 }

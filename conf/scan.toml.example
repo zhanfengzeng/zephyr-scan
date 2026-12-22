@@ -379,6 +379,31 @@ block_threshold = 0.8
 #   WARNING: Must not exceed block_threshold, or config loading fails
 suspect_threshold = 0.3
 
+# Shadow mode
+#   Type:    Boolean
+#   Values:
+#     true   — Compute the verdict and action but never enforce; threats are
+#              recorded as monitor-only. Use to evaluate policy changes safely.
+#     false  — Enforce (default — fail-closed when a threat is found).
+#   Default: false
+shadow_mode = false
+
+# Malicious verdict action
+#   Type:    String
+#   Values:
+#     block       — Reject the payload (default — fail-closed)
+#     quarantine  — Route to a quarantine sink instead of a hard block
+#   Default: block
+action_malicious = "block"
+
+# Rule-id exceptions (false-positive suppression)
+#   Type:    Array of strings (rule-id prefixes)
+#   Default: [] (empty)
+#   Note:    Findings whose rule_id starts with any listed prefix are downgraded
+#            to Info so a known false positive cannot block. Example:
+#            exception_rule_prefixes = ["xml.xxe.doctype"]
+exception_rule_prefixes = []
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  Binary Analysis — PE/ELF/Archive Detection                              │
 # └─────────────────────────────────────────────────────────────────────────┘

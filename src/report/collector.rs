@@ -139,6 +139,8 @@ mod tests {
             )],
             elapsed_ms: 10,
             cached: false,
+            action: crate::pipeline::Action::Monitor,
+            shadowed: false,
         }
     }
 
@@ -186,6 +188,8 @@ mod tests {
             findings: vec![],
             elapsed_ms: 3,
             cached: false,
+            action: crate::pipeline::Action::Allow,
+            shadowed: false,
         };
         let record = from_report(&report, Source::Http, "json", 16, false);
         assert_eq!(record.max_severity, "none");

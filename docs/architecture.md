@@ -260,9 +260,13 @@ Identifies unknown threats by analyzing **structural anomalies** and **content a
 
 Entropy detection principle: normal English text has entropy around 3.5–4.0; random data around 7.5–8.0. Exceeding the threshold indicates the field content may be encoded, encrypted, or obfuscated.
 
-### 5. Verdict Fusion
+### 5. Verdict Fusion and Policy
 
-Findings are weighted by severity and normalized to a `0.0..=1.0` score:
+Findings are fused with **probabilistic OR** (independent-evidence fusion):
+
+```
+score = 1 - Π(1 - weight_i)
+```
 
 | Severity | Weight |
 |---|---|
@@ -270,7 +274,33 @@ Findings are weighted by severity and normalized to a `0.0..=1.0` score:
 | `warn` | 0.4 |
 | `critical` | 1.0 |
 
-A single `critical` finding is decisive — the verdict is `malicious` regardless of score. Otherwise the score is compared against `scan.block_threshold` and `scan.suspect_threshold`.
+Unlike a linear sum, probabilistic OR saturates smoothly toward 1.0: many weak
+findings cannot overshoot, and a single strong finding dominates. A single
+`critical` finding is decisive — the verdict is `malicious` regardless of score.
+Otherwise the score is compared against `scan.block_threshold` and
+`scan.suspect_threshold`.
+
+**Tiered action.** The verdict maps to a disposition:
+
+| Verdict | Action |
+|---|---|
+| `clean` | `allow` |
+| `suspicious` | `monitor` |
+| `malicious` | `block` (or `quarantine` per `scan.action_malicious`) |
+| `error` | `block` |
+
+**Shadow mode** (`scan.shadow_mode`): the verdict and action are still computed
+and recorded, but enforcement is suppressed — a would-be `block`/`quarantine`
+is downgraded to `monitor` (record-only). This lets policy changes be evaluated
+safely before enforcement.
+
+**Exceptions** (`scan.exception_rule_prefixes`): findings whose `rule_id` starts
+with a listed prefix are downgraded to `info`, so a known false positive cannot
+escalate the verdict. This closes the false-positive loop without editing rules.
+
+The response layer decides whether to reject from `report.should_block()`
+(block/quarantine only) — so shadow mode never blocks even though the verdict is
+still reported as `malicious`.
 
 ### 4.6 Binary Analysis (L1.5)
 

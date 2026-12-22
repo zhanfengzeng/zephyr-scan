@@ -104,6 +104,20 @@ pub enum PrecheckErrorPolicy {
     Reject,
 }
 
+/// Action taken when a payload is judged [`Verdict::Malicious`].
+///
+/// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionOnMalicious {
+    /// Block the payload (default — fail-closed).
+    #[default]
+    Block,
+    /// Quarantine the payload (record as malicious but allow routing to a
+    /// quarantine sink rather than a hard block).
+    Quarantine,
+}
+
 impl Default for PrecheckErrorPolicy {
     fn default() -> Self {
         Self::Skip
@@ -192,6 +206,20 @@ pub struct ScanConfig {
     ///
     /// [`Verdict::Suspicious`]: crate::pipeline::Verdict::Suspicious
     pub suspect_threshold: f32,
+    /// Shadow mode: compute the verdict and action but never block — the scan
+    /// is recorded as monitor-only. Used to evaluate policy changes safely
+    /// before enforcement. Off by default (fail-closed when a threat is found).
+    pub shadow_mode: bool,
+    /// Rule-id exceptions: findings whose rule_id starts with any of these
+    /// prefixes are suppressed (downgraded to Info) so a known false positive
+    /// does not block. Exact prefix match against `finding.rule_id`.
+    pub exception_rule_prefixes: Vec<String>,
+    /// Tiered action ladder. The verdict maps to an action:
+    /// - `clean` → `allow`
+    /// - `suspicious` → `monitor`
+    /// - `malicious` → `quarantine` if `action_malicious` is `quarantine`,
+    ///   else `block`.
+    pub action_malicious: ActionOnMalicious,
     /// ONNX model path, used when `ai_enabled` is true.
     pub model_path: PathBuf,
     /// Run heuristic analysis (L1.5). When disabled, only rule matching
@@ -292,6 +320,9 @@ impl Default for ScanConfig {
             ai_fast_mode: false,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
+            shadow_mode: false,
+            exception_rule_prefixes: Vec::new(),
+            action_malicious: ActionOnMalicious::Block,
             model_path: PathBuf::from("models/zephyrscan-v1.onnx"),
             heuristic_enabled: true,
             heuristic_max_depth: 20,

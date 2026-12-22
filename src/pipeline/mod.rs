@@ -32,7 +32,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 pub use parser::{FieldValue, Format, Parsed};
-pub use verdict::{Severity, Verdict};
+pub use verdict::{Action, Decision, Severity, Verdict};
 
 /// Which frontend the request came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,12 +126,25 @@ pub struct ScanReport {
     pub elapsed_ms: u64,
     /// True when the result came from cache rather than being computed.
     pub cached: bool,
+    /// Tiered disposition derived from the verdict and policy.
+    pub action: Action,
+    /// True when shadow mode suppressed enforcement (recorded only).
+    pub shadowed: bool,
 }
 
 impl ScanReport {
     /// Fail-closed helper: anything not explicitly clean blocks.
     pub fn is_blocking(&self) -> bool {
         !matches!(self.verdict, Verdict::Clean)
+    }
+
+    /// Whether the policy enforces a block (or quarantine).
+    ///
+    /// Unlike [`is_blocking`](ScanReport::is_blocking), this honors shadow
+    /// mode: a shadowed threat has `Action::Monitor`, so it does **not**
+    /// enforce. Use this at the response layer to decide whether to reject.
+    pub fn should_block(&self) -> bool {
+        matches!(self.action, Action::Block | Action::Quarantine)
     }
 
     /// Build a report for a stage error. Always blocks.
@@ -148,6 +161,8 @@ impl ScanReport {
             )],
             elapsed_ms,
             cached: false,
+            action: Action::Block,
+            shadowed: false,
         }
     }
 }
@@ -285,16 +300,18 @@ fn run_at_depth(
         }
     }
 
-    // Stage 5 — verdict fusion.
-    let (verdict, score) = verdict::fuse(&findings, cfg);
+    // Stage 5 — policy decision: exceptions, fusion, tiered action, shadow.
+    let decision = verdict::decide(&mut findings, cfg);
 
     ScanReport {
         id: req.id.clone(),
-        verdict,
-        score,
+        verdict: decision.verdict,
+        score: decision.score,
         findings,
         elapsed_ms: started.elapsed().as_millis() as u64,
         cached: false,
+        action: decision.action,
+        shadowed: decision.shadowed,
     }
 }
 
@@ -312,14 +329,16 @@ fn run_binary(
     // Check if this binary type should be rejected outright.
     if let Some(rejection) = binary::should_reject(&binary_type, cfg) {
         findings.push(rejection);
-        let (verdict, score) = verdict::fuse(&findings, cfg);
+        let decision = verdict::decide(&mut findings, cfg);
         return ScanReport {
             id: req.id.clone(),
-            verdict,
-            score,
+            verdict: decision.verdict,
+            score: decision.score,
             findings,
             elapsed_ms: started.elapsed().as_millis() as u64,
             cached: false,
+            action: decision.action,
+            shadowed: decision.shadowed,
         };
     }
 
@@ -335,14 +354,16 @@ fn run_binary(
                 cfg.binary_allowed_types
             ),
         ));
-        let (verdict, score) = verdict::fuse(&findings, cfg);
+        let decision = verdict::decide(&mut findings, cfg);
         return ScanReport {
             id: req.id.clone(),
-            verdict,
-            score,
+            verdict: decision.verdict,
+            score: decision.score,
             findings,
             elapsed_ms: started.elapsed().as_millis() as u64,
             cached: false,
+            action: decision.action,
+            shadowed: decision.shadowed,
         };
     }
 
@@ -433,16 +454,18 @@ fn run_binary(
         findings.extend(ioc::match_payload(&req.body, cfg));
     }
 
-    // Verdict fusion.
-    let (verdict, score) = verdict::fuse(&findings, cfg);
+    // Policy decision: exceptions, fusion, tiered action, shadow.
+    let decision = verdict::decide(&mut findings, cfg);
 
     ScanReport {
         id: req.id.clone(),
-        verdict,
-        score,
+        verdict: decision.verdict,
+        score: decision.score,
         findings,
         elapsed_ms: started.elapsed().as_millis() as u64,
         cached: false,
+        action: decision.action,
+        shadowed: decision.shadowed,
     }
 }
 
@@ -507,9 +530,11 @@ pub async fn run_deep(
     }
 
     if !llm_cfg.enabled {
-        let (verdict, score) = verdict::fuse(&report.findings, cfg);
-        report.verdict = verdict;
-        report.score = score;
+        let decision = verdict::decide(&mut report.findings, cfg);
+        report.verdict = decision.verdict;
+        report.score = decision.score;
+        report.action = decision.action;
+        report.shadowed = decision.shadowed;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         return report;
     }
@@ -529,9 +554,11 @@ pub async fn run_deep(
                 Severity::Warn,
                 format!("LLM analyzer unavailable: {err}"),
             ));
-            let (verdict, score) = verdict::fuse(&report.findings, cfg);
-            report.verdict = verdict;
-            report.score = score;
+            let decision = verdict::decide(&mut report.findings, cfg);
+            report.verdict = decision.verdict;
+            report.score = decision.score;
+            report.action = decision.action;
+            report.shadowed = decision.shadowed;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return report;
         }
@@ -539,9 +566,11 @@ pub async fn run_deep(
 
     report.findings.extend(analyzer.analyze(&parsed).await);
 
-    let (verdict, score) = verdict::fuse(&report.findings, cfg);
-    report.verdict = verdict;
-    report.score = score;
+    let decision = verdict::decide(&mut report.findings, cfg);
+    report.verdict = decision.verdict;
+    report.score = decision.score;
+    report.action = decision.action;
+    report.shadowed = decision.shadowed;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     report
 }

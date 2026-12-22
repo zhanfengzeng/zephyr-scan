@@ -370,7 +370,7 @@ async fn read_body_streaming(
                 Bytes::copy_from_slice(&buf),
             );
             let report = pipeline::run(&req, cfg);
-            if report.is_blocking() {
+            if report.should_block() {
                 return StreamOutcome::EarlyVerdict(buf, report);
             }
         }
@@ -382,7 +382,7 @@ async fn read_body_streaming(
 /// Convert a [`ScanReport`] to an HTTP status code, for callers that
 /// prefer a status-code signal over inspecting the response body.
 pub fn status_for(report: &ScanReport) -> StatusCode {
-    if report.is_blocking() {
+    if report.should_block() {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::OK

@@ -195,6 +195,8 @@ mod tests {
             findings: Vec::new(),
             elapsed_ms: 0,
             cached: false,
+            action: crate::pipeline::Action::Allow,
+            shadowed: false,
         }
     }
 
