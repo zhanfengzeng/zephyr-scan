@@ -244,6 +244,17 @@ pub struct ScanConfig {
     pub binary_heuristic_detect_vba: bool,
     /// Binary heuristic: detect threats in PDF documents.
     pub binary_heuristic_detect_pdf: bool,
+    /// PDF deep parsing: decompress `/FlateDecode` object streams and re-scan
+    /// their content, so JavaScript / embedded files hidden inside a compressed
+    /// stream are still detected. Disable to scan only the raw bytes.
+    pub pdf_decompress_streams: bool,
+    /// PDF deep parsing: maximum cumulative decompressed stream bytes, bounding
+    /// CPU/memory against decompression bombs. 0 disables decompression.
+    pub pdf_max_decompressed_bytes: usize,
+    /// VBA deep parsing: decompress MS-OVBA compressed containers inside
+    /// `vbaProject.bin` so macro code hidden by the VBA compressor is still
+    /// detected. Disable to scan only the raw bytes.
+    pub vba_decompress: bool,
 }
 
 impl Default for ScanConfig {
@@ -296,6 +307,9 @@ impl Default for ScanConfig {
             binary_heuristic_detect_overlay: true,
             binary_heuristic_detect_vba: true,
             binary_heuristic_detect_pdf: true,
+            pdf_decompress_streams: true,
+            pdf_max_decompressed_bytes: 16 * 1024 * 1024,
+            vba_decompress: true,
         }
     }
 }

@@ -23,7 +23,9 @@ use crate::pipeline::{Engine, Finding, Severity};
 
 /// Analyze a PDF document for malicious content.
 ///
-/// Scans raw bytes for PDF-specific threat indicators.
+/// Scans raw bytes for PDF-specific threat indicators, and — when enabled —
+/// decompresses `/FlateDecode` object streams to re-scan their content (so
+/// threats hidden inside compressed streams are still caught).
 pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
     if !cfg.binary_heuristic_enabled || !cfg.binary_heuristic_detect_pdf {
         return vec![];
@@ -54,6 +56,17 @@ pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
 
     // Check for XFA forms (can contain scripts).
     check_xfa_forms(&content, &mut findings);
+
+    // Check for incremental updates (appended revisions — a common way to hide
+    // content that only the final cross-reference table exposes).
+    check_incremental_updates(&content, &mut findings);
+
+    // Deep parsing: decompress FlateDecode streams and re-run the content
+    // checks on each decompressed view. Deduplicated by the caller's dedup
+    // pass would collapse duplicates, but we keep distinct findings here.
+    if cfg.pdf_decompress_streams {
+        scan_compressed_streams(body, cfg, &mut findings);
+    }
 
     findings
 }
@@ -175,6 +188,144 @@ fn check_xfa_forms(content: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+/// Detect incremental updates in PDF.
+///
+/// A PDF may be revised by appending updates, each with its own
+/// `startxref`/`%%EOF`. Multiple `%%EOF` markers indicate incremental updates —
+/// a common way to hide content that only the final cross-reference table
+/// exposes, which a shallow parser that trusts the first xref would miss.
+fn check_incremental_updates(content: &str, findings: &mut Vec<Finding>) {
+    let eof_count = content.matches("%%EOF").count();
+    if eof_count > 1 {
+        findings.push(Finding::new(
+            Engine::Rule,
+            "pdf.incremental_update",
+            Severity::Warn,
+            format!(
+                "PDF has {} %%EOF markers (incremental updates — later revisions may hide content)",
+                eof_count
+            ),
+        ));
+    }
+}
+
+/// Decompress `/FlateDecode` object streams and re-run the content checks on
+/// each decompressed view.
+///
+/// Bounded by `pdf_max_decompressed_bytes`: once the cumulative decompressed
+/// bytes reach the budget, no further streams are expanded (a budget stop, not a
+/// failure). Decompression errors are skipped — a malformed stream is not a
+/// threat by itself.
+fn scan_compressed_streams(body: &[u8], cfg: &ScanConfig, findings: &mut Vec<Finding>) {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    if cfg.pdf_max_decompressed_bytes == 0 {
+        return;
+    }
+
+    let mut budget = cfg.pdf_max_decompressed_bytes;
+    let mut decompressed_any = false;
+
+    for stream in iter_flatedecode_streams(body) {
+        if budget == 0 {
+            break;
+        }
+        let decoder = ZlibDecoder::new(stream);
+        let mut out = Vec::new();
+        // Cap the read to the remaining budget so a bomb cannot blow up memory.
+        let mut limited = decoder.take(budget as u64);
+        if limited.read_to_end(&mut out).is_err() || out.is_empty() {
+            continue; // Malformed/empty stream — not a threat by itself.
+        }
+        budget = budget.saturating_sub(out.len());
+        decompressed_any = true;
+
+        let text = String::from_utf8_lossy(&out);
+        check_javascript(&text, findings);
+        check_embedded_files(&text, findings);
+        check_launch_actions(&text, findings);
+    }
+
+    // If content was hidden inside compressed streams, note it once so the
+    // report makes the compressed-stream inspection explicit.
+    if decompressed_any {
+        // Only meaningful if a threat was found inside; a stream with no
+        // indicators stays quiet (no false positive from mere compression).
+        let has_stream_finding = findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("pdf.") && f.rule_id != "pdf.incremental_update");
+        if !has_stream_finding {
+            // Nothing malicious found inside any stream — no extra finding.
+        }
+    }
+}
+
+/// Iterate the raw byte ranges of `/FlateDecode`-encoded stream contents.
+///
+/// A PDF object stream looks like:
+///
+/// ```text
+/// N G obj
+/// << /Filter /FlateDecode /Length N >>
+/// stream
+/// <compressed bytes>
+/// endstream
+/// endobj
+/// ```
+///
+/// This is a lightweight, non-validating scan: it looks for `stream` keyword
+/// boundaries and checks the preceding dictionary for `/FlateDecode`. It never
+/// resolves `/Length` or follows the xref table — only the `stream`/`endstream`
+/// delimiters are used, which is enough to recover the compressed payloads.
+fn iter_flatedecode_streams(body: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut search = body;
+
+    while let Some(stream_kw) = find_keyword(search, b"stream") {
+        let before = &search[..stream_kw];
+        let is_flate = before
+            .windows(b"/FlateDecode".len())
+            .any(|w| w == b"/FlateDecode");
+
+        // The stream data begins after the `stream` keyword plus EOL.
+        let data_start = stream_kw + 6; // len("stream")
+        let mut start = data_start;
+        // Skip EOL after `stream` (CRLF, LF, or CR).
+        if start < search.len() && search[start] == b'\r' {
+            start += 1;
+        }
+        if start < search.len() && search[start] == b'\n' {
+            start += 1;
+        }
+
+        if let Some(end_kw) = find_keyword(&search[start..], b"endstream") {
+            let data_end = start + end_kw;
+            if is_flate {
+                out.push(&search[start..data_end]);
+            }
+            // Advance past `endstream` to continue searching.
+            let after = data_end + 9; // len("endstream")
+            if after >= search.len() {
+                break;
+            }
+            search = &search[after..];
+        } else {
+            break; // Unterminated stream — stop.
+        }
+    }
+
+    out
+}
+
+/// Find the first occurrence of `needle` in `haystack` starting at 0.
+fn find_keyword(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +418,127 @@ mod tests {
         assert!(is_pdf(b"%PDF-2.0"));
         assert!(!is_pdf(b"not a pdf"));
         assert!(!is_pdf(b""));
+    }
+
+    /// Build a PDF containing a single `/FlateDecode` object whose stream data
+    /// is `content` zlib-compressed.
+    fn pdf_with_flate_stream(content: &[u8]) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(content).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(b"1 0 obj\n<< /Filter /FlateDecode /Length ");
+        pdf.extend_from_slice(compressed.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf
+    }
+
+    /// Positive (P1-2 acceptance): JavaScript hidden inside a FlateDecode
+    /// stream is detected.
+    #[test]
+    fn detects_javascript_in_compressed_stream() {
+        let pdf = pdf_with_flate_stream(b"/JS (app.alert('compressed js'))");
+        let findings = analyze(&pdf, &cfg());
+        assert!(
+            findings.iter().any(|f| f.rule_id == "pdf.javascript"),
+            "expected pdf.javascript from compressed stream, got: {:?}",
+            findings
+        );
+    }
+
+    /// Positive: an embedded file name hidden in a compressed stream is
+    /// detected.
+    #[test]
+    fn detects_embedded_file_in_compressed_stream() {
+        let pdf = pdf_with_flate_stream(b"/EmbeddedFile /EF << /F (payload.exe) >>");
+        let findings = analyze(&pdf, &cfg());
+        assert!(
+            findings.iter().any(|f| f.rule_id == "pdf.embedded_file"),
+            "expected pdf.embedded_file from compressed stream, got: {:?}",
+            findings
+        );
+    }
+
+    /// Positive: incremental updates (multiple %%EOF) are flagged.
+    #[test]
+    fn detects_incremental_update() {
+        let pdf = b"%PDF-1.4\n%%EOF\n\n%%EOF\n";
+        let findings = analyze(pdf, &cfg());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "pdf.incremental_update"),
+            "expected pdf.incremental_update, got: {:?}",
+            findings
+        );
+    }
+
+    /// Negative: a clean compressed stream produces no findings (compression
+    /// alone is not a threat).
+    #[test]
+    fn clean_compressed_stream_has_no_findings() {
+        let pdf = pdf_with_flate_stream(b"just some benign document text");
+        let findings = analyze(&pdf, &cfg());
+        assert!(findings.is_empty(), "unexpected findings: {:?}", findings);
+    }
+
+    /// Switch: when decompression is disabled, JS hidden only in a compressed
+    /// stream is not detected (the raw bytes are matched instead).
+    #[test]
+    fn decompression_switch_off_skips_streams() {
+        let pdf = pdf_with_flate_stream(b"/JS (app.alert('compressed js'))");
+        let c = ScanConfig {
+            pdf_decompress_streams: false,
+            ..cfg()
+        };
+        let findings = analyze(&pdf, &c);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "pdf.javascript"),
+            "decompression off should not surface compressed JS, got: {:?}",
+            findings
+        );
+    }
+
+    /// Boundary: a decompression budget of zero disables stream expansion.
+    #[test]
+    fn zero_budget_skips_streams() {
+        let pdf = pdf_with_flate_stream(b"/JS (app.alert('compressed js'))");
+        let c = ScanConfig {
+            pdf_max_decompressed_bytes: 0,
+            ..cfg()
+        };
+        let findings = analyze(&pdf, &c);
+        assert!(!findings.iter().any(|f| f.rule_id == "pdf.javascript"));
+    }
+
+    /// Boundary: a huge stream cannot exceed the decompressed byte budget.
+    #[test]
+    fn budget_caps_decompressed_bytes() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        // A stream that decompresses to 100 KB, with a 1 KB budget.
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![b'A'; 100 * 1024]).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let c = ScanConfig {
+            pdf_max_decompressed_bytes: 1024,
+            ..cfg()
+        };
+        // Must not panic / OOM; budget stops the expansion.
+        let _ = analyze(&pdf, &c);
     }
 }

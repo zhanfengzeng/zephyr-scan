@@ -55,7 +55,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Heuristic Analysis | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
 | VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
-| PDF Detection | `src/pipeline/pdf.rs` | PDF JavaScript/embedded file detection |
+| PDF Detection | `src/pipeline/pdf.rs` | PDF JS/embedded files, FlateDecode stream recovery |
 | Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
@@ -301,6 +301,12 @@ Scans Office documents for suspicious macros:
 
 Suspicious indicators: auto-execution triggers, Shell/CreateObject APIs, network download APIs, obfuscation patterns.
 
+**Compressed macro recovery:** the VBA compressor (MS-OVBA) is a proprietary RLE
+scheme, not zlib, so macro code inside a `vbaProject.bin` `CompressedContainer`
+is invisible to plain string matching. When `vba_decompress` is on (default),
+each compressed container is decompressed and the content checks re-run on the
+recovered plaintext, so compressed macros are detected.
+
 #### PDF Threat Detection
 
 Scans PDF for malicious content:
@@ -312,6 +318,15 @@ Scans PDF for malicious content:
 | Auto-action | `pdf.auto_action` | Warn |
 | Launch action | `pdf.launch_action` | Critical |
 | XFA forms | `pdf.xfa` | Warn |
+| Incremental update | `pdf.incremental_update` | Warn |
+
+**Compressed stream recovery:** PDF object streams are commonly `/FlateDecode`
+(zlib-deflate) compressed, hiding their content from raw-byte matching. When
+`pdf_decompress_streams` is on (default), each `/FlateDecode` stream is
+decompressed and the JavaScript / embedded-file / launch checks re-run on the
+decompressed content. Decompression is bounded by `pdf_max_decompressed_bytes`
+(default 16 MiB) to defeat bombs; `%%EOF` counting detects incremental updates
+(appended revisions that a shallow first-xref parser would miss).
 
 #### Archive Structural Heuristics
 

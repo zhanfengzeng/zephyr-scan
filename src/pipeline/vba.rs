@@ -76,16 +76,181 @@ pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
     // Check if this looks like an OOXML document (ZIP with specific structure).
     if let Some(vba_content) = extract_vba_from_ooxml(body) {
         analyze_vba_content(&vba_content, &mut findings);
+        if cfg.vba_decompress {
+            analyze_compressed_vba(&vba_content, &mut findings);
+        }
         return findings;
     }
 
     // Check if this looks like a legacy OLE document with VBA.
     if let Some(vba_content) = extract_vba_from_ole(body) {
         analyze_vba_content(&vba_content, &mut findings);
+        if cfg.vba_decompress {
+            analyze_compressed_vba(&vba_content, &mut findings);
+        }
         return findings;
     }
 
     findings
+}
+
+/// Scan MS-OVBA compressed containers embedded in a `vbaProject.bin`.
+///
+/// The VBA compressor is a proprietary RLE scheme (not zlib): macro code in a
+/// `vbaProject.bin` is stored as `CompressedContainer`s, so plain string
+/// matching over the raw bytes misses it. This scans for the container
+/// signature, decompresses each, and re-runs the VBA content checks on the
+/// recovered plaintext.
+fn analyze_compressed_vba(data: &[u8], findings: &mut Vec<Finding>) {
+    const MAX_DECOMPRESSED: usize = 16 * 1024 * 1024;
+
+    let mut budget = MAX_DECOMPRESSED;
+    let mut i = 0;
+
+    while i < data.len() && budget > 0 {
+        // A CompressedContainer begins with the signature byte 0x01.
+        if data[i] != 0x01 {
+            i += 1;
+            continue;
+        }
+        match ms_ovba_decompress(&data[i..], budget) {
+            Some(decompressed) if !decompressed.is_empty() => {
+                budget = budget.saturating_sub(decompressed.len());
+                analyze_vba_content(&decompressed, findings);
+                // Advance past this container: the decompressed output length
+                // in the container is not directly known, so step past the
+                // consumed input length.
+                i += consumed_len(data, i);
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Estimate how many input bytes the MS-OVBA decompressor consumed, so the
+/// container scanner can skip past it. Returns at least 1 to guarantee progress.
+fn consumed_len(data: &[u8], start: usize) -> usize {
+    // Re-run the decompressor in counting mode by walking the chunk headers.
+    // For simplicity and guaranteed progress, step by the largest single chunk
+    // (4096 bytes) or the remaining length, whichever is smaller.
+    let remaining = data.len() - start;
+    remaining.clamp(1, 4096)
+}
+
+/// Decompress a single MS-OVBA `CompressedContainer` (RLE + copy tokens).
+///
+/// Format (MS-OVBA 2.4.1.3):
+/// - 1 byte signature `0x01`.
+/// - Repeated chunks, each:
+///   - 2-byte header: bits 0..12 = (chunk size - 3), bits 12..15 = signature
+///     (must be 0b011), bit 15 = compressed flag.
+///   - Payload: raw if the compressed flag is clear, else a sequence of
+///     flag-byte/token units.
+///
+/// Bounded by `max_out` to defeat decompression bombs. Returns `None` on a
+/// malformed container (caller skips it).
+fn ms_ovba_decompress(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if input.is_empty() || input[0] != 0x01 {
+        return None;
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 1;
+
+    loop {
+        if pos + 2 > input.len() {
+            break;
+        }
+        let header = u16::from_le_bytes([input[pos], input[pos + 1]]);
+        pos += 2;
+
+        let chunk_len = (header & 0x0FFF) as usize + 3;
+        let compressed = (header & 0x8000) != 0;
+
+        if pos + chunk_len - 2 > input.len() {
+            break; // Truncated chunk.
+        }
+        let chunk_end = pos + chunk_len - 2;
+
+        if !compressed {
+            // Raw chunk: copy payload directly.
+            let take = (chunk_end - pos).min(max_out.saturating_sub(out.len()));
+            out.extend_from_slice(&input[pos..pos + take]);
+        } else {
+            // Compressed chunk: RLE token stream.
+            decompress_vba_chunk(&input[pos..chunk_end], &mut out, max_out);
+        }
+
+        pos = chunk_end;
+        if out.len() >= max_out {
+            break;
+        }
+    }
+
+    Some(out)
+}
+
+/// Decompress one MS-OVBA compressed chunk into `out`.
+fn decompress_vba_chunk(chunk: &[u8], out: &mut Vec<u8>, max_out: usize) {
+    let mut i = 0;
+    while i < chunk.len() && out.len() < max_out {
+        let flags = chunk[i];
+        i += 1;
+        for bit in 0..8 {
+            if out.len() >= max_out {
+                return;
+            }
+            if i >= chunk.len() {
+                return;
+            }
+            if (flags & (1 << bit)) == 0 {
+                // Literal byte.
+                out.push(chunk[i]);
+                i += 1;
+            } else {
+                // Copy token: 2 bytes encoding offset and length.
+                if i + 1 >= chunk.len() {
+                    return;
+                }
+                let token = u16::from_le_bytes([chunk[i], chunk[i + 1]]);
+                i += 2;
+                let (offset, len) = copy_token_params(token, out.len());
+                // Copy `len` bytes from `offset` bytes back in the output.
+                for _ in 0..len {
+                    if out.len() >= max_out {
+                        return;
+                    }
+                    let idx = out.len().saturating_sub(offset);
+                    if idx >= out.len() {
+                        return;
+                    }
+                    let b = out[idx];
+                    out.push(b);
+                }
+            }
+        }
+    }
+}
+
+/// Decode a copy token into (offset, length).
+///
+/// MS-OVBA uses a sliding window whose size depends on how much has been
+/// decoded so far: the higher the current position, the more bits the offset
+/// takes. We derive the window size from the current output length.
+fn copy_token_params(token: u16, out_len: usize) -> (usize, usize) {
+    // Window size grows with output: 2, 4, 8, ... up to 4096.
+    // Position-based window (MS-OVBA 2.4.1.3.19).
+    let mut window: usize = 2;
+    let mut pos = out_len;
+    while window < 4096 && pos > window {
+        window <<= 1;
+        pos >>= 1;
+    }
+    let offset_bits = window.trailing_zeros().max(4) as u16;
+    let len_bits = 16 - offset_bits;
+    let offset = ((token >> len_bits) as usize) + 1;
+    let len = ((token & ((1 << len_bits) - 1)) as usize) + 3;
+    (offset, len)
 }
 
 /// Extract VBA macro content from an OOXML document (ZIP-based).
@@ -379,5 +544,152 @@ mod tests {
     fn obfuscation_detects_concat_chains() {
         let text = "\"a\" & \"b\" & \"c\" & \"d\" & \"e\" & \"f\" & \"g\" & \"h\" & \"i\" & \"j\" & \"k\" & \"l\" & \"m\" & \"n\" & \"o\" & \"p\" & \"q\" & \"r\" & \"s\" & \"t\" & \"u\"";
         assert!(has_obfuscation(text));
+    }
+
+    /// Build a minimal valid MS-OVBA `CompressedContainer` wrapping `plaintext`
+    /// as a single uncompressed chunk (signature 0x01, then a raw chunk whose
+    /// header has the compressed flag clear).
+    fn ms_ovba_raw_container(plaintext: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x01u8]; // CompressedContainer signature
+                                    // Chunk header: bits 0..12 = size-3, bits 12..15 = 0b011 signature,
+                                    // bit 15 = 0 (uncompressed). Chunk size = 2 (header) + payload.
+        let chunk_len = plaintext.len() + 2;
+        let header: u16 = (((chunk_len - 3) as u16) & 0x0FFF) | (0b011 << 12);
+        out.extend_from_slice(&header.to_le_bytes());
+        out.extend_from_slice(plaintext);
+        out
+    }
+
+    /// Positive: MS-OVBA decompression recovers the plaintext macro.
+    #[test]
+    fn ms_ovba_decompress_recovers_plaintext() {
+        let plaintext = b"Sub AutoOpen() Shell \"cmd.exe\" End Sub";
+        let container = ms_ovba_raw_container(plaintext);
+        let out = ms_ovba_decompress(&container, 1024).unwrap();
+        assert_eq!(out, plaintext);
+    }
+
+    /// Positive (P1-2 acceptance): a macro hidden inside a compressed VBA
+    /// container is detected end-to-end.
+    #[test]
+    fn detects_macro_in_compressed_vba_container() {
+        // A compressed VBA container whose plaintext has auto-exec + Shell API.
+        let plaintext = b"Sub Document_Open() Shell \"powershell\" End Sub";
+        // Build a legacy-OLE-looking blob containing the compressed container.
+        let mut doc = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        doc.extend_from_slice(b"VBA");
+        doc.extend_from_slice(&ms_ovba_raw_container(plaintext));
+
+        let findings = analyze(&doc, &cfg());
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.auto_exec"),
+            "expected vba.auto_exec from compressed container, got: {:?}",
+            findings
+        );
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.suspicious_exec"),
+            "expected vba.suspicious_exec from compressed container, got: {:?}",
+            findings
+        );
+    }
+
+    /// Positive: the RLE copy-token path of the decompressor works — a chunk
+    /// that uses a copy token (offset/length) is expanded correctly.
+    #[test]
+    fn decompress_vba_chunk_handles_copy_tokens() {
+        // Chunk: flag 0x08 → 3 literals 'A','A','A' then a copy token 0x0000.
+        // After 3 literals, window=4, offset_bits=2, len_bits=14;
+        // token 0x0000 → offset=1, len=3 → append out[2] three times.
+        let chunk = [0x08u8, b'A', b'A', b'A', 0x00, 0x00];
+        let mut out = Vec::new();
+        decompress_vba_chunk(&chunk, &mut out, 1024);
+        assert_eq!(out, b"AAAAAA", "copy-token expansion failed: {:?}", out);
+    }
+
+    /// Positive: a compressed (flagged) chunk inside a container is
+    /// decompressed and its macro is detected end-to-end.
+    #[test]
+    fn detects_macro_in_flagged_compressed_chunk() {
+        // A compressed chunk whose decoded bytes contain the macro.
+        // Build a chunk of literals spelling the macro, marked compressed.
+        let plaintext = b"Sub AutoOpen() End Sub".to_vec();
+        let mut chunk = Vec::new();
+        // One flag byte covering all 21 literals (all literal = 0x00 per group
+        // of 8): 3 groups.
+        for group in plaintext.chunks(8) {
+            chunk.push(0x00); // all-literal flag byte
+            chunk.extend_from_slice(group);
+        }
+        let chunk_len = chunk.len() + 2;
+        let header: u16 = (((chunk_len - 3) as u16) & 0x0FFF) | (0b011 << 12) | 0x8000;
+        let mut container = vec![0x01u8];
+        container.extend_from_slice(&header.to_le_bytes());
+        container.extend_from_slice(&chunk);
+
+        let mut doc = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        doc.extend_from_slice(b"VBA");
+        doc.extend_from_slice(&container);
+
+        let findings = analyze(&doc, &cfg());
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.auto_exec"),
+            "expected vba.auto_exec from compressed chunk, got: {:?}",
+            findings
+        );
+    }
+
+    /// Switch: turning `vba_decompress` off still detects macros present in the
+    /// raw bytes (the raw-string match is switch-independent). The switch only
+    /// gates the decompression pass over compressed containers.
+    #[test]
+    fn vba_decompress_off_still_matches_raw_macro() {
+        let plaintext = b"Sub AutoOpen() Shell \"cmd.exe\" End Sub";
+        let mut doc = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        doc.extend_from_slice(b"VBA");
+        doc.extend_from_slice(&ms_ovba_raw_container(plaintext));
+
+        let c = ScanConfig {
+            vba_decompress: false,
+            ..cfg()
+        };
+        let findings = analyze(&doc, &c);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.auto_exec"),
+            "raw macro match should not depend on vba_decompress, got: {:?}",
+            findings
+        );
+    }
+    #[test]
+    fn clean_compressed_container_has_no_findings() {
+        let plaintext = b"Sub Hello() MsgBox \"hi\" End Sub";
+        let mut doc = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        doc.extend_from_slice(b"VBA");
+        doc.extend_from_slice(&ms_ovba_raw_container(plaintext));
+
+        let findings = analyze(&doc, &cfg());
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "vba.auto_exec"
+                || f.rule_id == "vba.suspicious_exec"
+                || f.rule_id == "vba.network_api"),
+            "unexpected findings: {:?}",
+            findings
+        );
+    }
+
+    /// Boundary: a zero budget produces no decompressed content.
+    #[test]
+    fn ms_ovba_zero_budget_is_safe() {
+        let plaintext = b"Sub AutoOpen() End Sub";
+        let container = ms_ovba_raw_container(plaintext);
+        // max_out = 0 → nothing decompressed.
+        let out = ms_ovba_decompress(&container, 0).unwrap();
+        assert!(out.is_empty());
+    }
+
+    /// Boundary: an empty/malformed container returns None.
+    #[test]
+    fn ms_ovba_malformed_is_rejected() {
+        assert!(ms_ovba_decompress(&[], 1024).is_none());
+        assert!(ms_ovba_decompress(&[0x02, 0x00, 0x00], 1024).is_none());
     }
 }

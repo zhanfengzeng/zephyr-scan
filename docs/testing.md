@@ -15,8 +15,8 @@ zephyr-scan/
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
 │   │   ├── binary.rs             # 18 binary format detection tests
 │   │   ├── unpack.rs             # 7 archive extraction tests
-│   │   ├── vba.rs                # 8 VBA macro detection tests
-│   │   ├── pdf.rs                # 9 PDF detection tests
+│   │   ├── vba.rs                # 16 VBA macro detection tests
+│   │   ├── pdf.rs                # 16 PDF detection tests
 │   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
@@ -50,7 +50,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 287; integration tests = 29 + 15 = 44.
+**Measured totals:** unit (lib) tests = 302; integration tests = 29 + 15 = 44.
 
 ## Test Coverage
 
@@ -67,8 +67,8 @@ zephyr-scan/
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
-| `vba.rs` | 8 | Office macro / VBA detection |
-| `pdf.rs` | 9 | PDF JavaScript / embedded file detection |
+| `vba.rs` | 16 | Office macro / VBA detection, MS-OVBA decompression |
+| `pdf.rs` | 16 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
 | `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |

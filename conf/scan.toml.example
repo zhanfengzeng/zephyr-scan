@@ -507,9 +507,34 @@ binary_heuristic_detect_overlay = true
 #            suspicious VBA macros (auto-execution, Shell, network APIs)
 binary_heuristic_detect_vba = true
 
+# Decompress MS-OVBA compressed VBA containers
+#   Type:    Boolean
+#   Default: true
+#   Note:    The VBA compressor is a proprietary RLE scheme (not zlib); macro
+#            code inside a vbaProject.bin CompressedContainer is invisible to
+#            plain string matching. When on, each compressed container is
+#            decompressed and re-scanned. Disable to scan only raw bytes.
+vba_decompress = true
+
 # Detect threats in PDF documents
 #   Type:    Boolean
 #   Default: true
 #   Note:    Scans PDF for JavaScript, embedded files, auto-actions,
 #            launch actions, and XFA forms
 binary_heuristic_detect_pdf = true
+
+# PDF deep parsing: decompress FlateDecode object streams
+#   Type:    Boolean
+#   Default: true
+#   Note:    PDF object streams are often /FlateDecode compressed, hiding their
+#            content from raw-byte matching. When on, each such stream is
+#            decompressed and re-scanned for JavaScript / embedded files.
+pdf_decompress_streams = true
+
+# PDF deep parsing: maximum decompressed stream bytes
+#   Type:    Integer
+#   Unit:    Bytes
+#   Default: 16777216  (16 MiB)
+#   Note:    Bounds cumulative decompressed output to defeat bombs. 0 disables
+#            stream decompression.
+pdf_max_decompressed_bytes = 16777216
