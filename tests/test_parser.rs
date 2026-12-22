@@ -296,3 +296,85 @@ fn precheck_master_switch_skips_all_guards() {
     let report = pipeline::run(&req("application/xml", bomb), &cfg);
     assert!(report.verdict != Verdict::Error, "总开关关闭时预检不应拦截");
 }
+
+// ─── 对抗绕过回归 (P0-8) ───────────────────────────────────────────────
+//
+// 这些用例锁定对抗性样本当前的行为，作为 P1-1（递归解码层）落地前的基线：
+// - 正例：简单混淆后仍必须检出（规则/启发式已覆盖的绕过）。
+// - 负例：形似恶意的良性载荷不得误报。
+// - 已知缺口：当前引擎不做编码解码，编码后的载荷会绕过；此断言锁定该行为，
+//   待 P1-1 引入解码层后需翻转该断言。
+
+#[test]
+fn xxe_with_case_and_whitespace_obfuscation_still_blocks() {
+    // 大小写与空白混淆的 XXE —— 解析器/规则必须仍能识别。
+    let doc = r#"<?xml version="1.0"?>
+<!DocType foo [
+  <!EnTiTy   xxe   SYSTEM   "file:///etc/passwd">
+]>
+<foo>&xxe;</foo>"#;
+    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
+    assert!(
+        report.is_blocking(),
+        "混淆大小写的 XXE 仍须阻断，got {:?}",
+        report.verdict
+    );
+}
+
+#[test]
+fn benign_doctype_without_entity_is_not_flagged_as_xxe() {
+    // 负例：合法的 DOCTYPE 声明（无外部实体）不应被当作 XXE 误报。
+    let doc = r#"<?xml version="1.0"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1.dtd">
+<html><body>hello</body></html>"#;
+    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("xml.xxe")),
+        "合法 DOCTYPE 不应产生 XXE 发现，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn base64_encoded_payload_is_flagged_by_entropy_heuristic() {
+    // base64(" <script>alert(1)</script> ") = PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==
+    // 该 blob 熵值高于阈值，被 heuristic.high_entropy 拦截 —— 属于正向检出。
+    let doc = r#"<?xml version="1.0"?>
+<doc><data encoding="base64">PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==</data></doc>"#;
+    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
+    assert!(
+        report.is_blocking(),
+        "高熵 base64 载荷应被启发式拦截，got {:?}",
+        report.verdict
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.high_entropy"),
+        "应命中 high_entropy，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn encoded_inner_content_is_not_decoded_currently() {
+    // 已知缺口（P1-1 基线）：当前引擎只检测"疑似编码"（熵/长度），
+    // 并不真正解码后重扫。因此低熵的、伪装成正常文本的内嵌内容不会被解码检出。
+    // 这里用一段短 hex（低于 200 字符阈值，熵不高）来锁定"不解码"的现状：
+    // P1-1 引入递归解码层后，应改为解码后检出内嵌威胁。
+    //
+    // hex("<script>") = 3c7363726970743e  (短，不触发 encoded_content 200 阈值)
+    let doc = r#"<?xml version="1.0"?>
+<doc><data>3c7363726970743e</data></doc>"#;
+    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
+    // 当前行为：不解码 hex，因此无阻断发现（记录基线，非最终期望）。
+    assert!(
+        !report.is_blocking(),
+        "基线断言：当前引擎未解码 hex 内容。若此处失败，说明 P1-1 解码层已上线，\
+         请翻转本断言并更新计划。"
+    );
+}
