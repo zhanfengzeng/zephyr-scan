@@ -58,7 +58,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | PDF Detection | `src/pipeline/pdf.rs` | PDF JavaScript/embedded file detection |
 | Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
-| Cache | `src/cache/` | Redis result cache, FNV-1a key generation |
+| Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication |
 | Config | `src/config/mod.rs` | Layered TOML + env var loading |
@@ -119,11 +119,11 @@ Runs an ONNX classifier over the parsed payload. The model contract is fixed:
 | Input | `input_ids`, `int64`, shape `[batch, 512]` |
 | Output | `malicious_prob`, `float32`, shape `[batch, 1]`, range `0..1` |
 
-Tokenization is currently **byte-level** — each byte becomes its numeric value, zero-padded and truncated to 512. This is designed to get the pipeline running before a real vocabulary is trained; Phase 3.2 will replace it with a tokenizer shipped alongside the trained model.
+Tokenization is currently **byte-level** — each byte becomes its numeric value. Long payloads are split into **overlapping windows** (stride = half a window) rather than truncated, so a threat deep in a 32 MiB payload is still scored. The window count is capped (`MAX_WINDOWS = 2048`) to bound work on pathological input; each window is scored and the highest probability across windows is used. This byte-level contract gets the pipeline running before a real vocabulary is trained; Phase 3.2 will replace it with a tokenizer shipped alongside the trained model.
 
 Payloads whose probability exceeds `scan.ai_threshold` produce a `critical` finding. Inference failure produces a `warn` finding rather than a silent pass — the layer never fails open.
 
-The model is loaded once at startup and shared immutably. If loading fails, the scanner logs a warning and runs in degraded mode; it does not refuse to start.
+**Model-missing behaviour:** when `ai_enabled = true` but no model is installed (or loading fails), the pipeline emits an `ai.model_missing` **Warn** finding instead of silently passing the payload. The model is loaded once at startup and shared immutably. If loading fails, the scanner logs a warning and runs in degraded mode; it does not refuse to start. `GET /api/v1/status` reports `ai_model_loaded`, `ai_model_version`, and `ai_fast_mode`.
 
 #### Fast Mode
 
@@ -153,6 +153,8 @@ Two backends:
 | **Built-in** | Fallback, or no rule set loaded | `src/pipeline/rules.rs` |
 
 The yara-x engine compiles every `*.yar` file in `scan.rules_dir` at startup. A rule set that fails to compile logs a warning and falls back to the built-in rules — the scanner keeps running rather than refusing to start. The active backend is reported by `GET /api/v1/status` as `rules_backend`.
+
+Each YARA scan is bounded by `scan.rules_scan_timeout_ms` (default 1000 ms) so a malicious or pathological rule cannot exhaust CPU. On timeout a `rules.scan_timeout` **Warn** finding is recorded — the payload is not silently passed through. Set to `0` to disable the timeout (not recommended).
 
 #### Rule Management and Hot Reload
 
@@ -238,6 +240,14 @@ Safety limits (all configurable):
 | Compression ratio | 100:1 | Decompression bomb protection |
 
 Encrypted entries are detected and reported as `Critical` (fail-closed).
+
+**Recursion and attribution:** nested archives are unpacked recursively up to the
+configured `binary_unpack_max_depth` (default 3); exceeding it emits a
+`binary.unpack_depth_exceeded` `Critical` finding (fail-closed) rather than
+silently stopping. Every entry's findings are prefixed with the archive entry
+path (e.g. `docs/archive.zip!/payload.exe`), so a hit can be traced to the
+offending entry. The archive **shell** (container bytes) is also run through
+YARA matching, so a rule that matches only the outer container is still caught.
 
 #### PE/ELF Structural Heuristics
 
@@ -332,7 +342,11 @@ The caller decides via the `Preview` header:
 | Send `Preview: 1024` | Read 1 KB → early verdict → hit returns 204/403 directly; miss responds `100 Continue` and continues |
 | No `Preview` | Read the complete encapsulated body → full scan |
 
-No server-side configuration needed.
+The declared preview size is clamped by `scan.icap_preview_bytes` (default 1024),
+so preview memory stays bounded. The ICAP path shares the HTTP scan pipeline:
+encapsulated `Content-Type` is fed to the precheck type check, and results flow
+through the same multi-level cache and L3 (LLM/sandbox) path. A single ICAP
+request is bounded by `scan.request_deadline_ms` (408 on expiry).
 
 ### HTTP
 
@@ -376,7 +390,7 @@ Rotated filenames follow the format `zephyr-scan.2026-01-01.log`, compressed to 
 
 ## Cache
 
-Cache keys are `{prefix}:scan:{fnv1a(body)}`. FNV-1a is used because it is stable across processes and restarts. Collisions are theoretically possible; the consequence is returning a stale verdict for another payload, so the TTL is kept short (1 hour by default).
+Cache keys are `{prefix}:scan:{sha256(body)}`, and the full SHA-256 is stored alongside the cached report. On read the stored hash is verified against the request's hash, so a key collision cannot return a verdict computed for different content — a mismatch is treated as a miss. Lookups go L1 (Redis) → L2 (persistence); an L2 hit backfills L1. A short TTL (1 hour by default) still bounds staleness when rules or models change.
 
 ## Performance Targets
 

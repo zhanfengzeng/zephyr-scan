@@ -20,6 +20,17 @@
 
 [report]
 
+# Record scan metadata on every scan
+#   Type:    Boolean
+#   Values:
+#     true   — Persist metadata (format, verdict, findings, latency) to the
+#              report store. Requires cache.persistence to be configured.
+#     false  — Do not record (default). The report table stays empty.
+#   Default: false
+#   Note:    This switch gates the collector; api_enabled below only gates
+#            whether the HTTP API can query what was recorded.
+enabled = false
+
 # Expose reporting HTTP API
 #   Type:    Boolean
 #   Values:

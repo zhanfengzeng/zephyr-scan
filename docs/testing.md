@@ -8,20 +8,31 @@ zephyr-scan/
 │   ├── pipeline/
 │   │   ├── precheck.rs           # 19 precheck tests
 │   │   ├── parser.rs             # 18 parser tests
-│   │   ├── rules.rs              # 11 rule engine tests
+│   │   ├── rules.rs              # 15 rule engine tests
 │   │   ├── verdict.rs            # 5 verdict fusion tests
-│   │   ├── analyzer.rs           # 6 AI analyzer tests
+│   │   ├── analyzer.rs           # 24 AI analyzer tests
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
-│   │   └── mod.rs                # 3 pipeline orchestration tests
+│   │   ├── binary.rs             # 18 binary format detection tests
+│   │   ├── unpack.rs             # 7 archive extraction tests
+│   │   ├── vba.rs                # 8 VBA macro detection tests
+│   │   ├── pdf.rs                # 9 PDF detection tests
+│   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
+│   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
+│   │   ├── sandbox.rs            # 25 sandbox analyzer tests
+│   │   └── mod.rs                # 18 pipeline orchestration tests
 │   ├── config/mod.rs             # 8 config loading tests
 │   ├── util/logger.rs            # 6 logging tests
+│   ├── cache/mod.rs              # 9 multi-level cache tests
+│   ├── report/
+│   │   ├── collector.rs          # 7 report collector tests
+│   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 4 HTTP API tests
-│       └── icap.rs               # 2 ICAP protocol tests
+│       ├── http.rs               # 8 HTTP API tests
+│       └── icap.rs               # 15 ICAP protocol tests
 │
 └── tests/                        # Integration tests
-    ├── test_parser.rs            # 22 end-to-end pipeline tests
-    ├── test_rules.rs             # 16 rule engine integration tests
+    ├── test_parser.rs            # 25 end-to-end pipeline tests
+    ├── test_rules.rs             # 15 rule engine integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
         │   ├── adt_a01.hl7       # HL7 ADT^A01 event message
@@ -38,6 +49,8 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
+**Measured totals:** unit (lib) tests = 274; integration tests = 25 + 15 = 40.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -46,22 +59,32 @@ zephyr-scan/
 |---|---|---|
 | `precheck.rs` | 19 | Size limit, type sniffing, bomb guard, master switch, type allowlist, timeout budget, error policy, format detection |
 | `parser.rs` | 18 | XML/HL7/JSON parsing, field extraction, depth limit, node limit, entity detection |
-| `rules.rs` | 11 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload |
+| `rules.rs` | 15 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout |
 | `verdict.rs` | 5 | Threshold scoring, critical force-block, score normalization |
-| `analyzer.rs` | 6 | ONNX loading, inference, threshold verdict |
+| `analyzer.rs` | 24 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict |
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
-| `mod.rs` | 3 | Pipeline orchestration, clean does not block, error reporting |
+| `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
+| `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
+| `vba.rs` | 8 | Office macro / VBA detection |
+| `pdf.rs` | 9 | PDF JavaScript / embedded file detection |
+| `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
+| `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
+| `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
+| `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
 | `config/mod.rs` | 8 | Defaults, threshold validation, missing file fallback, include, precedence |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
-| `http.rs` | 4 | Health check, status query, scan endpoint, rule reload |
-| `icap.rs` | 2 | OPTIONS response, RESPMOD scan |
+| `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
+| `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
+| `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
+| `http.rs` | 8 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline |
+| `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 
 ### Integration Tests
 
 | File | Tests | Coverage |
 |---|---|---|
-| `test_parser.rs` | 22 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements |
-| `test_rules.rs` | 16 | Rule matching, verdict fusion, threshold configuration |
+| `test_parser.rs` | 25 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements |
+| `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
 
 ## Test Sample Descriptions
 

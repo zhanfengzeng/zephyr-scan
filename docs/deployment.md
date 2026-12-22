@@ -119,7 +119,7 @@ The scanner is constrained by:
 - `scan.max_body_bytes` — hard payload size limit (default 32 MiB)
 - `MAX_NODES = 200_000` — parser node count limit
 - `MAX_DEPTH = 128` — parser nesting depth limit
-- `server.max_concurrency` — in-flight scan limit
+- `server.max_concurrency` — in-flight scan limit (HTTP; enforced via a concurrency layer, additional requests queue then fail with 408 on deadline)
 
 These defend against zip bombs, XML bombs, and deeply nested documents. Lower them if your traffic is more constrained.
 

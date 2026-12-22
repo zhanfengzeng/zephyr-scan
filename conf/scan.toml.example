@@ -137,6 +137,16 @@ rules_hot_reload = true
 #     Slow:          300  (5 minutes)
 rules_reload_interval_secs = 60
 
+# YARA scan timeout (per payload)
+#   Type:    Integer
+#   Unit:    Milliseconds
+#   Default: 1000
+#   Note:    Bounds each YARA scan so a malicious or pathological rule cannot
+#            exhaust CPU. On timeout a `rules.scan_timeout` finding (Warn) is
+#            recorded — the payload is not silently passed through. Set to 0 to
+#            disable the timeout (not recommended).
+rules_scan_timeout_ms = 1000
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1.5 — Heuristic Analysis                                              │
 # └─────────────────────────────────────────────────────────────────────────┘
@@ -228,6 +238,26 @@ stream_window_kb = 64
 #   Default: true
 #   Note:    When disabled, all scans use full-file mode
 stream_early_verdict = true
+
+# Per-request deadline
+#   Type:    Integer
+#   Unit:    Milliseconds
+#   Default: 30000
+#   Note:    A request (HTTP or ICAP) that does not complete within this budget
+#            is aborted: HTTP returns 408, ICAP returns 408 and closes the
+#            connection. Bounds the lifetime of a single scan so a stalled
+#            client or pathological payload cannot pin a worker. Raise for very
+#            large payloads or slow L3 (sandbox/LLM) paths.
+request_deadline_ms = 30000
+
+# ICAP maximum Preview size
+#   Type:    Integer
+#   Unit:    Bytes
+#   Default: 1024
+#   Note:    Advertised by ICAP OPTIONS and used to clamp a client-declared
+#            `Preview: N` header. Larger declared values are capped to this
+#            value so preview memory stays bounded.
+icap_preview_bytes = 1024
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L2 — AI Inference                                                      │

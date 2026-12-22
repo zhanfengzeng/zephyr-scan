@@ -21,7 +21,11 @@ Engine status and configuration summary.
   "version": "0.1.0",
   "rules_enabled": true,
   "ai_enabled": false,
+  "ai_model_version": "zephyrscan-v1",
+  "ai_model_loaded": false,
+  "ai_fast_mode": false,
   "rules_loaded": 7,
+  "rules_backend": "yara-x",
   "max_body_bytes": 33554432,
   "cache_enabled": false
 }
@@ -67,7 +71,7 @@ Scan a raw payload.
 | `malicious` | Confirmed malicious | Yes |
 | `error` | Pipeline itself failed | Yes (fail-closed) |
 
-**Engine values**: `precheck`, `parser`, `rule`, `ai`
+**Engine values**: `precheck`, `parser`, `rule`, `ai`, `sandbox`
 
 **Severity values**: `info`, `warn`, `critical`
 
@@ -114,7 +118,9 @@ ZephyrScan implements RFC 3507 on `server.icap_addr` (default `1344`).
 
 ### `OPTIONS`
 
-Capability advertisement.
+Capability advertisement. The `ISTag` is **dynamic** — it changes with the
+rule count and the configured body limit, so a client caching `OPTIONS` can
+detect a configuration change. `Preview` reflects `scan.icap_preview_bytes`.
 
 ```
 ICAP/1.0 200 OK
@@ -122,22 +128,29 @@ Methods: RESPMOD, REQMOD
 Allow: 204
 Preview: 1024
 Service: ZephyrScan
-ISTag: "zephyrscan-0.1"
+ISTag: "zephyrscan-0.1.0-42-10485760"
 Max-Connections: 256
 Options-TTL: 3600
-Transfer-Encoding: chunked
 ```
 
 ### `RESPMOD` / `REQMOD`
 
-Scan the encapsulated HTTP request/response body. ZephyrScan does not act as an HTTP proxy and never rewrites encapsulated messages.
+Scan the encapsulated HTTP request/response body. ZephyrScan does not act as an
+HTTP proxy and never rewrites encapsulated messages.
+
+The encapsulated header block is parsed far enough to extract the encapsulated
+`Content-Type`, which is fed to the precheck type-consistency check — so ICAP
+and HTTP behave identically. Caching and the L3 deep path (LLM/sandbox) run on
+the ICAP path exactly as they do on HTTP.
 
 | Response | Meaning |
 |---|---|
-| `204 No Modifications` | Clean — forward the original message |
+| `204 No Content` | Clean — forward the original message (no body, see below) |
 | `403 Forbidden` | Blocked — do not forward |
 | `400 Bad Request` | Malformed ICAP request |
 | `405 Method Not Allowed` | Unsupported method |
+| `408 Request Timeout` | Request exceeded `scan.request_deadline_ms` |
+| `500 Internal Server Error` | Handler failure |
 
 **Response headers:**
 
@@ -145,11 +158,22 @@ Scan the encapsulated HTTP request/response body. ZephyrScan does not act as an 
 |---|---|
 | `X-Scan-Verdict` | Verdict (`clean` / `suspicious` / `malicious` / `error`) |
 | `X-Infection-Found` | Threat details (403 responses only) |
-| `Encapsulated` | `null-body=0` (204) or `res-body=0` (403) |
+| `Encapsulated` | `null-body=0` (204) or `res-hdr=0, res-body=N` (403) |
+| `ISTag` | Dynamic service tag (see `OPTIONS`) |
+
+**204 responses carry no body.** Per RFC 3507 §4.3.3 a `204` declares
+`Encapsulated: null-body=0` and emits **no** `Transfer-Encoding: chunked` and
+**no** terminating `0\r\n\r\n` chunk — the absence of a body is what
+distinguishes "no modifications" from a body-carrying response.
+
+**403 responses carry a full encapsulation.** Both a `res-hdr` block and a
+`res-body` are present (`res-hdr=0, res-body=<header-length>`), so the proxy
+has a complete HTTP response to relay. The body is `Transfer-Encoding: chunked`.
 
 ### Preview Mode (Streaming)
 
-The caller decides via the `Preview: N` header; no server-side configuration needed:
+The caller decides via the `Preview: N` header; the server caps it at
+`scan.icap_preview_bytes`:
 
 | Caller behavior | Server behavior |
 |---|---|
@@ -170,7 +194,9 @@ Encapsulated: req-hdr=0, res-hdr=137, res-body=274
 ```
 ICAP/1.0 403 Forbidden
 X-Infection-Found: Type=0; Resolution=2; Threat=xml.xxe.external_entity
-Encapsulated: res-body=0
+Encapsulated: res-hdr=0, res-body=95
+Transfer-Encoding: chunked
+...
 {"verdict":"Malicious","score":1.0,"threats":["xml.xxe.external_entity"]}
 ```
 
