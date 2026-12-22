@@ -184,6 +184,22 @@ Rollback restores the most recently replaced engine and makes the reload/rollbac
 
 **YARA `meta` convention:** rule severity comes from `meta.severity` (`critical` / `warn` / `info`, default `warn`); the finding message comes from `meta.description`. Rules without these fields still load and match, but carry default severity and a generic message.
 
+#### IOC Hash Matching (L1)
+
+Matches each payload's **MD5 / SHA-1 / SHA-256** against a blocklist of known-bad
+digests — consuming the signature repository's `hashes/{md5,sha1,sha256}.txt`
+corpus (one hex digest per line). A hit produces an `ioc.hash_match` **Critical**
+finding carrying the matched algorithm and a truncated digest for attribution.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `ioc_enabled` | false | Master switch (additive signal — off by default) |
+| `ioc_dir` | `./zephyr-scan-signatures/hashes` | Corpus directory |
+
+The blocklist is loaded once at startup and shared immutably; a missing or
+malformed file is skipped with a warning and never blocks startup. `GET
+/api/v1/status` reports `ioc_loaded` (digest count) and `ioc_enabled`.
+
 Recommended community rule sources:
 
 | Repository | Description |

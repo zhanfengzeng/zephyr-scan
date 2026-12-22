@@ -426,3 +426,74 @@ fn decode_layer_off_does_not_rescan_encoded_content() {
 fn doc_hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
+
+// ─── IOC 情报匹配 (P1-3) ────────────────────────────────────────────────
+
+/// 正向：载荷摘要命中 IOC 黑名单时产生 ioc.hash_match 发现。
+#[test]
+fn ioc_blocklisted_payload_is_caught() {
+    // 写入一个临时语料：记录已知载荷的 sha256。
+    let dir = std::env::temp_dir().join(format!("zephyr-ioc-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let payload = "zephyr-scan-ioc-e2e-payload";
+    // 计算 sha256（小写 hex），与 ioc 模块一致。
+    use sha2::{Digest, Sha256};
+    let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    std::fs::write(dir.join("sha256.txt"), format!("{sha256}\n")).unwrap();
+
+    // 加载到进程全局（本测试进程内唯一加载者）。
+    zephyr_scan::pipeline::ioc::load_global(&dir);
+
+    let cfg = ScanConfig {
+        ioc_enabled: true,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/octet-stream", payload), &cfg);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ioc.hash_match"),
+        "预期 ioc.hash_match 发现，findings: {:?}",
+        report.findings
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 负向：载荷摘要不在黑名单时不产生 ioc 发现。
+#[test]
+fn ioc_unlisted_payload_is_clean() {
+    let cfg = ScanConfig {
+        ioc_enabled: true,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/octet-stream", "unlisted-payload"), &cfg);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ioc.hash_match"),
+        "未命中黑名单不应有 ioc 发现，findings: {:?}",
+        report.findings
+    );
+}
+
+/// 开关：ioc_enabled=false 时不产生 ioc 发现（即便全局已加载）。
+#[test]
+fn ioc_disabled_produces_no_findings() {
+    let cfg = ScanConfig {
+        ioc_enabled: false,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/octet-stream", "any-payload"), &cfg);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ioc.hash_match"),
+        "开关关闭时不应有 ioc 发现，findings: {:?}",
+        report.findings
+    );
+}

@@ -55,6 +55,8 @@ sevenz-rust2 = "0.13"
 # --- caching ---
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 sha2 = "0.10"
+md5 = "0.7"
+sha1 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "any", "chrono", "json"] }

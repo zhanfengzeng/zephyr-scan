@@ -133,6 +133,13 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Load the IOC hash blocklist. Additive signal — a missing corpus just means
+    // no hash matches, never a startup failure.
+    if settings.scan.ioc_enabled {
+        let count = zephyr_scan::pipeline::ioc::load_global(&settings.scan.ioc_dir);
+        tracing::info!(hashes = count, dir = %settings.scan.ioc_dir.display(), "IOC blocklist loaded");
+    }
+
     // Load AI model. A model that fails to load must not fail open —
     // the pipeline records the failure and runs degraded.
     if settings.scan.ai_enabled {

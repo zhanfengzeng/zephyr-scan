@@ -162,6 +162,8 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "rules_backend": pipeline::rules::backend(),
         "rules_version": pipeline::rules::global_version(),
         "rules_history": pipeline::rules::history_len(),
+        "ioc_enabled": scan.ioc_enabled,
+        "ioc_loaded": pipeline::ioc::loaded_count(),
         "max_body_bytes": scan.max_body_bytes,
         "cache_enabled": state.settings.cache.enabled,
     }))

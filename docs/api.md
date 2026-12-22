@@ -28,6 +28,8 @@ Engine status and configuration summary.
   "rules_backend": "yara-x",
   "rules_version": "a1b2c3d4e5f60718",
   "rules_history": 1,
+  "ioc_enabled": false,
+  "ioc_loaded": 0,
   "max_body_bytes": 33554432,
   "cache_enabled": false
 }

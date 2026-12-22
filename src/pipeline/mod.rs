@@ -15,6 +15,7 @@ pub mod binary;
 pub mod binary_heuristic;
 pub mod decode;
 pub mod heuristic;
+pub mod ioc;
 pub mod llm;
 pub mod parser;
 pub mod pdf;
@@ -264,6 +265,12 @@ fn run_at_depth(
         findings.extend(rules::match_all(&req.body));
     }
 
+    // Stage 4.1 — IOC hash matching (L1). Checks the payload digest against the
+    // blocklist of known-bad hashes.
+    if cfg.ioc_enabled {
+        findings.extend(ioc::match_payload(&req.body, cfg));
+    }
+
     // Stage 4.2 — decode / normalization (L1). Re-scans encoded views of the
     // payload (base64/hex/url) so a single encoding pass cannot bypass the
     // raw-byte rules. Bounded by decode_max_layers / decode_max_total_bytes.
@@ -418,6 +425,12 @@ fn run_binary(
             prefix_findings(&mut rule_findings, prefix);
         }
         findings.extend(rule_findings);
+    }
+
+    // IOC hash matching (L1) — a known-bad digest is exactly what applies to
+    // binary payloads, so the blocklist is checked here too.
+    if cfg.ioc_enabled {
+        findings.extend(ioc::match_payload(&req.body, cfg));
     }
 
     // Verdict fusion.

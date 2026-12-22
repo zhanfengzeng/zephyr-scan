@@ -13,6 +13,7 @@ zephyr-scan/
 │   │   ├── verdict.rs            # 5 verdict fusion tests
 │   │   ├── analyzer.rs           # 24 AI analyzer tests
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
+│   │   ├── ioc.rs                # 7 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
 │   │   ├── unpack.rs             # 7 archive extraction tests
 │   │   ├── vba.rs                # 16 VBA macro detection tests
@@ -32,7 +33,7 @@ zephyr-scan/
 │       └── icap.rs               # 15 ICAP protocol tests
 │
 └── tests/                        # Integration tests
-    ├── test_parser.rs            # 25 end-to-end pipeline tests
+    ├── test_parser.rs            # 34 end-to-end pipeline tests
     ├── test_rules.rs             # 15 rule engine integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
@@ -50,7 +51,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 310; integration tests = 29 + 15 = 44.
+**Measured totals:** unit (lib) tests = 317; integration tests = 34 + 15 = 49.
 
 ## Test Coverage
 
@@ -65,6 +66,7 @@ zephyr-scan/
 | `verdict.rs` | 5 | Threshold scoring, critical force-block, score normalization |
 | `analyzer.rs` | 24 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict |
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
+| `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
 | `vba.rs` | 16 | Office macro / VBA detection, MS-OVBA decompression |
@@ -85,7 +87,7 @@ zephyr-scan/
 
 | File | Tests | Coverage |
 |---|---|---|
-| `test_parser.rs` | 25 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements |
+| `test_parser.rs` | 34 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements, decode layer, IOC matching |
 | `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
 
 ## Test Sample Descriptions

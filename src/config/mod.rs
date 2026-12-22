@@ -137,6 +137,13 @@ pub struct ScanConfig {
     pub rules_enabled: bool,
     /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
     pub rules_dir: PathBuf,
+    /// Enable IOC (hash) matching. When on, the payload's MD5/SHA-1/SHA-256 is
+    /// checked against the loaded hash blocklist and a hit produces an
+    /// `ioc.hash_match` finding.
+    pub ioc_enabled: bool,
+    /// Directory containing IOC hash files (`md5.txt`, `sha1.txt`,
+    /// `sha256.txt`), one hex digest per line.
+    pub ioc_dir: PathBuf,
     /// Enable automatic hot-reload of YARA rules when files change.
     pub rules_hot_reload: bool,
     /// Polling interval for hot-reload check (seconds).
@@ -269,6 +276,8 @@ impl Default for ScanConfig {
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
+            ioc_enabled: false,
+            ioc_dir: PathBuf::from("./zephyr-scan-signatures/hashes"),
             rules_hot_reload: true,
             rules_reload_interval_secs: 60,
             rules_scan_timeout_ms: crate::pipeline::rules::DEFAULT_SCAN_TIMEOUT_MS,

@@ -147,6 +147,22 @@ rules_reload_interval_secs = 60
 #            disable the timeout (not recommended).
 rules_scan_timeout_ms = 1000
 
+# IOC (hash) matching master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Match each payload's MD5/SHA-1/SHA-256 against the loaded
+#              blocklist; a hit raises an `ioc.hash_match` Critical finding
+#     false  — Skip IOC matching (default)
+#   Default: false
+#   Note:    Additive signal; a missing corpus simply yields no matches.
+ioc_enabled = false
+
+# IOC hash corpus directory
+#   Type:    String (path)
+#   Default: "./zephyr-scan-signatures/hashes"
+#   Note:    Expects md5.txt / sha1.txt / sha256.txt, one hex digest per line.
+ioc_dir = "./zephyr-scan-signatures/hashes"
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1 — Decode / Normalization Layer (multi-view re-scan)                 │
 # └─────────────────────────────────────────────────────────────────────────┘
