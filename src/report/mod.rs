@@ -47,6 +47,12 @@ pub struct ScanRecord {
     pub elapsed_ms: u64,
     /// Payload size (bytes).
     pub body_size: usize,
+    /// Highest severity across findings (`info` / `warn` / `critical` / `none`).
+    pub max_severity: String,
+    /// Engines that contributed findings (comma-separated).
+    pub engines: String,
+    /// Payload SHA-256 (hex). Used to correlate identical payloads.
+    pub payload_hash: String,
 }
 
 /// Summary statistics.
@@ -145,4 +151,88 @@ pub struct TrendPoint {
     pub suspicious: u64,
     /// Cache hit count.
     pub cache_hits: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record() -> ScanRecord {
+        ScanRecord {
+            id: "scan-42".to_string(),
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            source: "http".to_string(),
+            format: "xml".to_string(),
+            verdict: "suspicious".to_string(),
+            score: 0.7,
+            finding_count: 2,
+            rule_ids: "rule.a,rule.b".to_string(),
+            cache_hit: false,
+            precheck_rejected: false,
+            elapsed_ms: 12,
+            body_size: 2048,
+            max_severity: "critical".to_string(),
+            engines: "ai,rule".to_string(),
+            payload_hash: "deadbeef".to_string(),
+        }
+    }
+
+    /// Positive: new fields survive a full JSON round-trip.
+    #[test]
+    fn scan_record_new_fields_round_trip() {
+        let record = sample_record();
+        let json = serde_json::to_string(&record).expect("serialize");
+        let back: ScanRecord = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(back.max_severity, "critical");
+        assert_eq!(back.engines, "ai,rule");
+        assert_eq!(back.payload_hash, "deadbeef");
+    }
+
+    /// Positive: new fields appear in the serialized form under their names.
+    #[test]
+    fn scan_record_serializes_new_field_names() {
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&sample_record()).unwrap()).unwrap();
+        assert_eq!(value["max_severity"], "critical");
+        assert_eq!(value["engines"], "ai,rule");
+        assert_eq!(value["payload_hash"], "deadbeef");
+    }
+
+    /// Boundary: empty optional strings serialize and deserialize cleanly.
+    #[test]
+    fn scan_record_empty_new_fields_round_trip() {
+        let mut record = sample_record();
+        record.max_severity = "none".to_string();
+        record.engines = String::new();
+        record.payload_hash = String::new();
+
+        let back: ScanRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(back.max_severity, "none");
+        assert!(back.engines.is_empty());
+        assert!(back.payload_hash.is_empty());
+    }
+
+    /// Boundary: a legacy record without the new fields fails to deserialize
+    /// (documents that the schema is strict — the store handles the DB migration
+    /// with `DEFAULT ''` columns).
+    #[test]
+    fn scan_record_missing_new_fields_is_rejected() {
+        let legacy = serde_json::json!({
+            "id": "scan-1",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "source": "http",
+            "format": "xml",
+            "verdict": "clean",
+            "score": 0.0,
+            "finding_count": 0,
+            "rule_ids": "",
+            "cache_hit": false,
+            "precheck_rejected": false,
+            "elapsed_ms": 1,
+            "body_size": 0
+        });
+        assert!(serde_json::from_value::<ScanRecord>(legacy).is_err());
+    }
 }

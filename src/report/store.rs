@@ -49,12 +49,25 @@ impl ReportStore {
                 cache_hit INTEGER NOT NULL,
                 precheck_rejected INTEGER NOT NULL,
                 elapsed_ms INTEGER NOT NULL,
-                body_size INTEGER NOT NULL
+                body_size INTEGER NOT NULL,
+                max_severity VARCHAR(16) NOT NULL DEFAULT 'none',
+                engines TEXT NOT NULL DEFAULT '',
+                payload_hash VARCHAR(64) NOT NULL DEFAULT ''
             )",
         )
         .execute(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to create report table: {e}")))?;
+
+        // Upgrade pre-existing tables that lack the newer columns. Errors are
+        // ignored: the column already exists on a fresh schema.
+        for column in [
+            "ALTER TABLE scan_records ADD COLUMN max_severity VARCHAR(16) NOT NULL DEFAULT 'none'",
+            "ALTER TABLE scan_records ADD COLUMN engines TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE scan_records ADD COLUMN payload_hash VARCHAR(64) NOT NULL DEFAULT ''",
+        ] {
+            sqlx::query(column).execute(&self.pool).await.ok();
+        }
 
         // Indexes (ignore errors if they already exist)
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_scan_ts ON scan_records (timestamp)")
@@ -74,8 +87,9 @@ impl ReportStore {
         sqlx::query(
             "INSERT INTO scan_records
                 (id, timestamp, source, format, verdict, score, finding_count,
-                 rule_ids, cache_hit, precheck_rejected, elapsed_ms, body_size)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 rule_ids, cache_hit, precheck_rejected, elapsed_ms, body_size,
+                 max_severity, engines, payload_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.timestamp)
@@ -89,6 +103,9 @@ impl ReportStore {
         .bind(record.precheck_rejected as i64)
         .bind(record.elapsed_ms as i64)
         .bind(record.body_size as i64)
+        .bind(&record.max_severity)
+        .bind(&record.engines)
+        .bind(&record.payload_hash)
         .execute(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to insert report record: {e}")))?;
@@ -327,6 +344,9 @@ impl ReportStore {
                 precheck_rejected: row.get::<i64, _>("precheck_rejected") != 0,
                 elapsed_ms: row.get::<i64, _>("elapsed_ms") as u64,
                 body_size: row.get::<i64, _>("body_size") as usize,
+                max_severity: row.try_get("max_severity").unwrap_or_default(),
+                engines: row.try_get("engines").unwrap_or_default(),
+                payload_hash: row.try_get("payload_hash").unwrap_or_default(),
             });
         }
 

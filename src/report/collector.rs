@@ -15,6 +15,18 @@ pub fn from_report(
     body_size: usize,
     cache_hit: bool,
 ) -> ScanRecord {
+    from_report_with_hash(report, source, format, body_size, cache_hit, "")
+}
+
+/// Build a report record, carrying the payload hash for correlation.
+pub fn from_report_with_hash(
+    report: &ScanReport,
+    source: Source,
+    format: &str,
+    body_size: usize,
+    cache_hit: bool,
+    payload_hash: &str,
+) -> ScanRecord {
     let rule_ids: String = report
         .findings
         .iter()
@@ -26,6 +38,26 @@ pub fn from_report(
         .findings
         .iter()
         .any(|f| f.rule_id == "pipeline.error" || f.engine == crate::pipeline::Engine::Precheck);
+
+    // Highest severity across findings.
+    let max_severity = report
+        .findings
+        .iter()
+        .map(|f| f.severity)
+        .max()
+        .map(|s| match s {
+            crate::pipeline::Severity::Info => "info",
+            crate::pipeline::Severity::Warn => "warn",
+            crate::pipeline::Severity::Critical => "critical",
+        })
+        .unwrap_or("none")
+        .to_string();
+
+    // Distinct engines that contributed, in a stable order.
+    let mut engines: Vec<&'static str> = report.findings.iter().map(|f| engine_str(f)).collect();
+    engines.sort_unstable();
+    engines.dedup();
+    let engines = engines.join(",");
 
     ScanRecord {
         id: report.id.clone(),
@@ -43,6 +75,9 @@ pub fn from_report(
         precheck_rejected,
         elapsed_ms: report.elapsed_ms,
         body_size,
+        max_severity,
+        engines,
+        payload_hash: payload_hash.to_string(),
     }
 }
 
@@ -119,6 +154,43 @@ mod tests {
         assert_eq!(record.rule_ids, "test.rule");
         assert!(!record.cache_hit);
         assert_eq!(record.body_size, 1024);
+    }
+
+    /// Positive: max_severity reflects the highest finding severity and engines
+    /// are recorded.
+    #[test]
+    fn from_report_computes_max_severity_and_engines() {
+        let report = make_report(crate::pipeline::Verdict::Suspicious);
+        let record = from_report(&report, Source::Http, "xml", 1024, false);
+        // Single Warn-severity Rule finding.
+        assert_eq!(record.max_severity, "warn");
+        assert_eq!(record.engines, "rule");
+    }
+
+    /// Positive: the payload hash is carried through by the _with_hash variant.
+    #[test]
+    fn from_report_with_hash_carries_hash() {
+        let report = make_report(crate::pipeline::Verdict::Clean);
+        let record = from_report_with_hash(&report, Source::Http, "json", 512, true, "abc123");
+        assert_eq!(record.payload_hash, "abc123");
+    }
+
+    /// Negative: no findings → max_severity is "none" and engines is empty.
+    #[test]
+    fn from_report_no_findings_none_severity() {
+        let report = ScanReport {
+            id: "empty-1".to_string(),
+            verdict: crate::pipeline::Verdict::Clean,
+            score: 0.0,
+            findings: vec![],
+            elapsed_ms: 3,
+            cached: false,
+        };
+        let record = from_report(&report, Source::Http, "json", 16, false);
+        assert_eq!(record.max_severity, "none");
+        assert!(record.engines.is_empty());
+        assert!(record.rule_ids.is_empty());
+        assert_eq!(record.finding_count, 0);
     }
 
     #[test]
