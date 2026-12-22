@@ -361,20 +361,68 @@ fn base64_encoded_payload_is_flagged_by_entropy_heuristic() {
 }
 
 #[test]
-fn encoded_inner_content_is_not_decoded_currently() {
-    // 已知缺口（P1-1 基线）：当前引擎只检测"疑似编码"（熵/长度），
-    // 并不真正解码后重扫。因此低熵的、伪装成正常文本的内嵌内容不会被解码检出。
-    // 这里用一段短 hex（低于 200 字符阈值，熵不高）来锁定"不解码"的现状：
-    // P1-1 引入递归解码层后，应改为解码后检出内嵌威胁。
-    //
-    // hex("<script>") = 3c7363726970743e  (短，不触发 encoded_content 200 阈值)
-    let doc = r#"<?xml version="1.0"?>
-<doc><data>3c7363726970743e</data></doc>"#;
-    let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
-    // 当前行为：不解码 hex，因此无阻断发现（记录基线，非最终期望）。
+fn hex_encoded_threat_is_caught_by_decode_layer() {
+    // P1-1：解码层开启后，hex 编码的威胁应被解码并重扫检出。
+    // hex("<script>alert(1)</script>")
+    let hex = doc_hex("<script>alert(1)</script>");
+    let doc = format!(r#"<?xml version="1.0"?><doc><data>{hex}</data></doc>"#);
+    let cfg = ScanConfig {
+        decode_enabled: true,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/xml", &doc), &cfg);
     assert!(
-        !report.is_blocking(),
-        "基线断言：当前引擎未解码 hex 内容。若此处失败，说明 P1-1 解码层已上线，\
-         请翻转本断言并更新计划。"
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("decoder.")),
+        "hex 编码威胁应产生 decoder.* 发现，findings: {:?}",
+        report.findings
     );
+}
+
+#[test]
+fn base64_encoded_threat_is_caught_by_decode_layer() {
+    // P1-1：base64 编码的威胁经解码重扫后被 decoder.* 规则命中。
+    // base64(" <script>alert(1)</script> ")
+    let b64 = "PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==";
+    let doc = format!(r#"<?xml version="1.0"?><doc><data>{b64}</data></doc>"#);
+    let cfg = ScanConfig {
+        decode_enabled: true,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/xml", &doc), &cfg);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("decoder.")),
+        "base64 编码威胁应产生 decoder.* 发现，findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn decode_layer_off_does_not_rescan_encoded_content() {
+    // 开关测试：解码层关闭时，不产生 decoder.* 发现（仅原始字节扫描）。
+    let b64 = "PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==";
+    let doc = format!(r#"<?xml version="1.0"?><doc><data>{b64}</data></doc>"#);
+    let cfg = ScanConfig {
+        decode_enabled: false,
+        ..Default::default()
+    };
+    let report = pipeline::run(&req("application/xml", &doc), &cfg);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id.starts_with("decoder.")),
+        "解码层关闭时不应产生 decoder.* 发现，findings: {:?}",
+        report.findings
+    );
+}
+
+/// 将字符串编码为十六进制（测试辅助）。
+fn doc_hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
 }

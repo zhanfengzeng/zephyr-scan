@@ -13,6 +13,7 @@ pub mod analyzer;
 pub mod archive_heuristic;
 pub mod binary;
 pub mod binary_heuristic;
+pub mod decode;
 pub mod heuristic;
 pub mod llm;
 pub mod parser;
@@ -80,6 +81,9 @@ pub enum Engine {
     Rule,
     Ai,
     Sandbox,
+    /// The decode/normalization layer produced the finding (a threat matched
+    /// only after an encoded view of the payload was decoded and re-scanned).
+    Decoder,
 }
 
 /// A single concrete observation about the payload.
@@ -258,6 +262,13 @@ fn run_at_depth(
     // Stage 4 — rule matching (L1). Runs on raw bytes regardless of parse result.
     if cfg.rules_enabled {
         findings.extend(rules::match_all(&req.body));
+    }
+
+    // Stage 4.2 — decode / normalization (L1). Re-scans encoded views of the
+    // payload (base64/hex/url) so a single encoding pass cannot bypass the
+    // raw-byte rules. Bounded by decode_max_layers / decode_max_total_bytes.
+    if cfg.decode_enabled {
+        findings.extend(decode::scan_views(&req.body, cfg));
     }
 
     // Stage 4.5 — heuristic analysis (L1.5). Needs parse result; skipped if unavailable.

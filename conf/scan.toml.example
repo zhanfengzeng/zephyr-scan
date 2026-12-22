@@ -148,6 +148,45 @@ rules_reload_interval_secs = 60
 rules_scan_timeout_ms = 1000
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
+# │  L1 — Decode / Normalization Layer (multi-view re-scan)                 │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Decode layer master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Decode base64/hex/URL-encoded views and re-scan each, so a
+#              single encoding pass cannot bypass the raw-byte rules
+#     false  — Match only the raw bytes (default)
+#   Default: false
+#   Note:    Strictly budgeted (see below). Findings are tagged decoder.* and
+#            attributed to the decoding path, never the payload bytes.
+decode_enabled = false
+
+# Decode layer: maximum nesting depth
+#   Type:    Integer
+#   Unit:    Layers
+#   Default: 3
+#   Note:    Nested encoding deeper than this is not decoded further (a budget
+#            stop, not a failure).
+decode_max_layers = 3
+
+# Decode layer: maximum cumulative decoded bytes
+#   Type:    Integer
+#   Unit:    Bytes
+#   Default: 8388608  (8 MiB)
+#   Note:    Bounds worst-case CPU/memory against decode bombs. The layer stops
+#            adding views once the budget is exhausted.
+decode_max_total_bytes = 8388608
+
+# Decode layer: minimum encoded run length
+#   Type:    Integer
+#   Unit:    Characters
+#   Default: 16
+#   Note:    Shorter runs are not decoded, avoiding false positives on ordinary
+#            short words that happen to be valid base64/hex.
+decode_min_run = 16
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
 # │  L1.5 — Heuristic Analysis                                              │
 # └─────────────────────────────────────────────────────────────────────────┘
 

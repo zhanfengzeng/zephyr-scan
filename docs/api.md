@@ -71,7 +71,7 @@ Scan a raw payload.
 | `malicious` | Confirmed malicious | Yes |
 | `error` | Pipeline itself failed | Yes (fail-closed) |
 
-**Engine values**: `precheck`, `parser`, `rule`, `ai`, `sandbox`
+**Engine values**: `precheck`, `parser`, `rule`, `ai`, `sandbox`, `decoder`
 
 **Severity values**: `info`, `warn`, `critical`
 

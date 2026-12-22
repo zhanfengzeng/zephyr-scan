@@ -151,6 +151,22 @@ pub struct ScanConfig {
     /// ICAP: maximum `Preview` size (bytes) advertised by OPTIONS and accepted
     /// from clients. A larger client-declared preview is clamped to this value.
     pub icap_preview_bytes: usize,
+    /// Decode/normalization layer: enable multi-view re-scanning. When on, the
+    /// payload is decoded (base64, hex, URL/percent) up to `decode_max_layers`
+    /// deep and each decoded view is scanned independently, so an encoded
+    /// threat is still matched. Off by default.
+    pub decode_enabled: bool,
+    /// Decode layer: maximum nesting depth of recursive decoding. A payload
+    /// nested deeper than this is not decoded further (budget, not failure).
+    pub decode_max_layers: usize,
+    /// Decode layer: maximum cumulative decoded bytes across all layers and
+    /// views. Bounds worst-case CPU/memory on decode bombs. The layer stops
+    /// adding views once the budget is exhausted.
+    pub decode_max_total_bytes: usize,
+    /// Decode layer: minimum length of an encoded run (base64/hex) worth
+    /// attempting to decode. Short runs are skipped to avoid false positives
+    /// on ordinary content.
+    pub decode_min_run: usize,
     /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
     /// The AI layer flags a payload when its malicious probability
@@ -247,6 +263,10 @@ impl Default for ScanConfig {
             rules_scan_timeout_ms: crate::pipeline::rules::DEFAULT_SCAN_TIMEOUT_MS,
             request_deadline_ms: 30_000,
             icap_preview_bytes: 1024,
+            decode_enabled: false,
+            decode_max_layers: 3,
+            decode_max_total_bytes: 8 * 1024 * 1024,
+            decode_min_run: 16,
             ai_enabled: false,
             ai_threshold: 0.5,
             ai_fast_mode: false,

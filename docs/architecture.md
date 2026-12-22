@@ -179,6 +179,35 @@ Recommended community rule sources:
 
 Severity comes from each rule's `meta.severity`; `meta.description` becomes the finding message.
 
+### 4.4.1 Decode / Normalization Layer (L1)
+
+Raw-byte matching is bypassed by a single encoding pass — base64, hex, or
+URL-encoding a payload hides it from every rule. The decode layer reverses that:
+it recursively decodes the payload into alternate **views** and re-scans each
+one with the same rule engine.
+
+| Encoding | Detection |
+|---|---|
+| base64 | Longest base64-alphabet run ≥ `decode_min_run` |
+| hex | Longest hex run ≥ `decode_min_run`, even length |
+| URL | Any `%XX` sequence |
+
+Each decoded view is scanned independently; a hit produces a `decoder.<rule_id>`
+finding tagged with the **decoding path** (e.g. `raw -> base64 -> hex`) so the
+encoded source is traceable. Findings never contain the decoded payload bytes.
+
+Decoding is attacker-controlled, so it is strictly budgeted:
+
+| Limit | Config | Default | Purpose |
+|---|---|---|---|
+| Layer depth | `decode_max_layers` | 3 | Nested encoding deeper than this is left undecoded (budget stop, not failure) |
+| Total bytes | `decode_max_total_bytes` | 8 MiB | Bounds cumulative decoded output, defeating decode bombs |
+| Min run | `decode_min_run` | 16 | Shorter runs are skipped, avoiding false positives on ordinary words |
+
+Master switch `decode_enabled` is **off by default**; enable it to close the
+single-encoding bypass. The layer runs after the raw rule stage and produces
+`Engine::Decoder` findings.
+
 ### 4.5 Heuristic Analysis (L1.5)
 
 Identifies unknown threats by analyzing **structural anomalies** and **content anomalies**, without relying on known signatures. Master switch `heuristic_enabled` is on by default.
