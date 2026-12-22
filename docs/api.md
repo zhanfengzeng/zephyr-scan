@@ -26,6 +26,8 @@ Engine status and configuration summary.
   "ai_fast_mode": false,
   "rules_loaded": 7,
   "rules_backend": "yara-x",
+  "rules_version": "a1b2c3d4e5f60718",
+  "rules_history": 1,
   "max_body_bytes": 33554432,
   "cache_enabled": false
 }
@@ -111,6 +113,50 @@ Hot-reload YARA rules. Recompiles all `.yar` files from `scan.rules_dir`. On com
 python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
 ```
+
+### `POST /api/v1/rules/rollback`
+
+Revert to the most recently replaced rule engine. Each successful reload
+retains the outgoing engine in a bounded history; rollback restores it
+atomically, so a bad rule update can be undone without a restart. The
+restored version is returned.
+
+**Response** (success)
+
+```json
+{
+  "status": "ok",
+  "rules_version": "a1b2c3d4e5f60718",
+  "rules_loaded": 42
+}
+```
+
+**Errors**
+
+| Code | Meaning |
+|---|---|
+| `409 Conflict` | No previous rule set is available to roll back to |
+
+### `POST /api/v1/rules/redo`
+
+Re-apply the most recently rolled-back rule engine (the inverse of rollback).
+A fresh reload clears the redo stack, since it forks history.
+
+**Response** (success)
+
+```json
+{
+  "status": "ok",
+  "rules_version": "a1b2c3d4e5f60718",
+  "rules_loaded": 42
+}
+```
+
+**Errors**
+
+| Code | Meaning |
+|---|---|
+| `409 Conflict` | No rolled-back rule set is available to redo |
 
 ## ICAP
 

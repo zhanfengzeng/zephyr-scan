@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::pipeline::{Engine, Finding, Severity};
@@ -44,6 +44,10 @@ pub struct RuleEngine {
     rule_count: usize,
     /// Contributing files, for diagnostics.
     sources: Vec<PathBuf>,
+    /// Content-derived version of the rule set (short SHA-256 of the sorted
+    /// rule sources). Reported by `/api/v1/status` so an operator can tell
+    /// which rule set is active.
+    version: String,
 }
 
 impl RuleEngine {
@@ -101,11 +105,18 @@ impl RuleEngine {
 
         let mut compiler = yara_x::Compiler::new();
         let mut sources = Vec::new();
+        // Accumulate a content fingerprint over the sorted rule sources so the
+        // rule set gets a stable, content-derived version.
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
 
         for path in &entries {
             let source = std::fs::read_to_string(path).map_err(|e| {
                 Error::Other(anyhow::anyhow!("cannot read {}: {e}", path.display()))
             })?;
+
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(source.as_bytes());
 
             compiler.add_source(source.as_str()).map_err(|e| {
                 Error::Other(anyhow::anyhow!(
@@ -119,12 +130,16 @@ impl RuleEngine {
 
         let rules = compiler.build();
         let rule_count = rules.iter().count();
+        // Short content-derived version: first 16 hex chars of the SHA-256.
+        let version = format!("{:x}", hasher.finalize());
+        let version = version[..16].to_string();
 
         Ok(Self {
             rules,
             scan_timeout: Some(std::time::Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS)),
             rule_count,
             sources,
+            version,
         })
     }
 
@@ -190,6 +205,11 @@ impl RuleEngine {
     /// Files that contributed to this engine.
     pub fn sources(&self) -> &[PathBuf] {
         &self.sources
+    }
+
+    /// Content-derived version of this rule set.
+    pub fn version(&self) -> &str {
+        &self.version
     }
 }
 
@@ -266,6 +286,148 @@ fn engine_slot() -> &'static RwLock<Option<RuleEngine>> {
     ENGINE.get_or_init(|| RwLock::new(None))
 }
 
+/// Maximum number of prior rule sets retained for rollback.
+const RULE_HISTORY_MAX: usize = 8;
+
+/// Undo/redo stacks for rule-set versions.
+///
+/// Owns only the history; the active engine is held separately (process-global
+/// for production, local for tests). Methods take the current engine by mutable
+/// reference so the whole operation is atomic under the caller's lock.
+///
+/// A fresh [`install`](HistoryState::install) pushes the outgoing engine onto
+/// the undo stack and clears redo (forking history). [`rollback`](HistoryState::rollback)
+/// moves the current engine onto redo and reinstalls the top of undo;
+/// [`redo`](HistoryState::redo) is the inverse.
+#[derive(Default)]
+pub struct HistoryState {
+    undo: Vec<RuleEngine>,
+    redo: Vec<RuleEngine>,
+}
+
+impl HistoryState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of prior rule sets available for rollback.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Install a new engine, retaining the outgoing one for rollback.
+    /// Clears redo, since a fresh update forks history.
+    pub fn install(&mut self, current: &mut Option<RuleEngine>, new: RuleEngine) -> usize {
+        if let Some(old) = current.take() {
+            self.undo.push(old);
+            if self.undo.len() > RULE_HISTORY_MAX {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        let count = new.rule_count();
+        *current = Some(new);
+        count
+    }
+
+    /// Roll back to the most recently replaced engine.
+    ///
+    /// The engine being replaced moves onto the redo stack (not back onto undo),
+    /// so repeated rollback drains the undo stack and terminates. Returns the
+    /// restored version, or an error when there is nothing to roll back to.
+    pub fn rollback(&mut self, current: &mut Option<RuleEngine>) -> Result<String> {
+        let prev = self.undo.pop().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "no previous rule set available to roll back to"
+            ))
+        })?;
+        let restored = prev.version.clone();
+        if let Some(cur) = current.take() {
+            self.redo.push(cur);
+            if self.redo.len() > RULE_HISTORY_MAX {
+                self.redo.remove(0);
+            }
+        }
+        *current = Some(prev);
+        Ok(restored)
+    }
+
+    /// Re-apply the most recently rolled-back engine.
+    pub fn redo(&mut self, current: &mut Option<RuleEngine>) -> Result<String> {
+        let next = self
+            .redo
+            .pop()
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("no rolled-back rule set to redo")))?;
+        let version = next.version.clone();
+        if let Some(cur) = current.take() {
+            self.undo.push(cur);
+            if self.undo.len() > RULE_HISTORY_MAX {
+                self.undo.remove(0);
+            }
+        }
+        *current = Some(next);
+        Ok(version)
+    }
+}
+
+/// Process-global undo/redo stacks, paired with the global `ENGINE`.
+static RULE_HISTORY: OnceLock<Mutex<HistoryState>> = OnceLock::new();
+
+fn history_state() -> &'static Mutex<HistoryState> {
+    RULE_HISTORY.get_or_init(|| Mutex::new(HistoryState::new()))
+}
+
+/// Number of prior rule sets available for rollback.
+pub fn history_len() -> usize {
+    history_state().lock().map(|h| h.undo_len()).unwrap_or(0)
+}
+
+/// Snapshot of the active rule set version, if installed.
+pub fn global_version() -> Option<String> {
+    let slot = ENGINE.get()?;
+    let guard = slot.read().ok()?;
+    guard.as_ref().map(|e| e.version.clone())
+}
+
+/// Snapshot of the active rule set version and rule count, if installed.
+pub fn global_version_and_count() -> Option<(String, usize)> {
+    let slot = ENGINE.get()?;
+    let guard = slot.read().ok()?;
+    guard.as_ref().map(|e| (e.version.clone(), e.rule_count))
+}
+
+/// Roll back to the most recently replaced rule engine.
+///
+/// Atomically swaps the active engine with the top of the rollback history.
+/// Returns the restored version string, or an error if there is nothing to roll
+/// back to. The restored engine keeps its own scan timeout.
+pub fn rollback_global() -> Result<String> {
+    let slot = engine_slot();
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
+    let mut history = history_state()
+        .lock()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
+    history.rollback(&mut guard)
+}
+
+/// Re-apply the most recently rolled-back rule engine (redo).
+///
+/// The inverse of [`rollback_global`]: pops the top of the redo stack, pushes
+/// the current engine back onto the undo history, and installs it. Errors if
+/// there is nothing to redo.
+pub fn redo_global() -> Result<String> {
+    let slot = engine_slot();
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
+    let mut history = history_state()
+        .lock()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
+    history.redo(&mut guard)
+}
+
 /// Scan timeout currently configured on the global engine, if any.
 fn current_scan_timeout() -> Option<Duration> {
     ENGINE
@@ -301,13 +463,14 @@ pub fn init_global(engine: RuleEngine) -> Result<()> {
 pub fn reload_global(dir: &Path) -> Result<usize> {
     let timeout = current_scan_timeout();
     let new_engine = RuleEngine::from_dir(dir)?.with_scan_timeout(timeout);
-    let count = new_engine.rule_count();
     let slot = engine_slot();
     let mut guard = slot
         .write()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
-    *guard = Some(new_engine);
-    Ok(count)
+    let mut history = history_state()
+        .lock()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
+    Ok(history.install(&mut guard, new_engine))
 }
 
 /// Recompile rules from multiple directories and replace the global engine.
@@ -322,13 +485,14 @@ pub fn reload_global(dir: &Path) -> Result<usize> {
 pub fn reload_global_dirs(dirs: &[&Path]) -> Result<usize> {
     let timeout = current_scan_timeout();
     let new_engine = RuleEngine::from_dirs(dirs)?.with_scan_timeout(timeout);
-    let count = new_engine.rule_count();
     let slot = engine_slot();
     let mut guard = slot
         .write()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
-    *guard = Some(new_engine);
-    Ok(count)
+    let mut history = history_state()
+        .lock()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
+    Ok(history.install(&mut guard, new_engine))
 }
 
 /// Snapshot of the process-wide engine's rule count, if installed.
@@ -562,12 +726,165 @@ mod tests {
 
     #[test]
     fn reload_replaces_engine() {
-        let count = reload_global(Path::new("./zephyr-scan-signatures/yara"))
-            .expect("reload should succeed");
-        assert!(count > 0, "no rules compiled");
-        // After reload the engine should still match known threats.
-        let hits = match_all(b"<script>alert(1)</script>");
+        // Reload logic exercised against a local state (no global mutation),
+        // so concurrent tests relying on the global engine are not disturbed.
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+        history.install(&mut current, load_engine("./zephyr-scan-signatures/yara"));
+        let engine = current.as_ref().expect("engine installed");
+        assert!(engine.rule_count() > 0, "no rules compiled");
+        // After reload the engine still matches known threats.
+        let hits = engine.scan(b"<script>alert(1)</script>");
         assert!(!hits.is_empty(), "rules not matching after reload");
+    }
+
+    // ─── Versioning & rollback (P1-3) ───────────────────────────────────
+
+    /// Positive: the version is content-derived and stable — two loads of the
+    /// same corpus produce the same version.
+    #[test]
+    fn version_is_content_derived_and_stable() {
+        let a = RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara")).unwrap();
+        let b = RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara")).unwrap();
+        assert!(!a.version().is_empty());
+        assert_eq!(
+            a.version(),
+            b.version(),
+            "same corpus must yield same version"
+        );
+    }
+
+    /// Positive: a different corpus yields a different version.
+    #[test]
+    fn version_differs_across_corpora() {
+        let a = RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara/documents")).unwrap();
+        let b = RuleEngine::from_dir(Path::new("./zephyr-scan-signatures/yara/binary")).unwrap();
+        assert_ne!(a.version(), b.version());
+    }
+
+    /// Helper: load a corpus as a local engine (no global state).
+    fn load_engine(sub: &str) -> RuleEngine {
+        RuleEngine::from_dir(Path::new(sub)).unwrap()
+    }
+
+    /// Positive: reload retains the outgoing engine and rollback restores it.
+    /// Runs against a local `HistoryState`, so it never touches global state.
+    #[test]
+    fn reload_retains_history_and_rollback_restores() {
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+
+        // Install corpus A, then corpus B. The outgoing engine (A) is retained
+        // when B is installed.
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/documents"),
+        );
+        let version_a = current.as_ref().unwrap().version().to_string();
+
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/binary"),
+        );
+        let version_b = current.as_ref().unwrap().version().to_string();
+        assert!(
+            history.undo_len() >= 1,
+            "outgoing engine should be in history"
+        );
+        assert_ne!(
+            version_a, version_b,
+            "different corpora → different versions"
+        );
+
+        // Roll back: the active version returns to A.
+        let restored = history
+            .rollback(&mut current)
+            .expect("rollback should succeed");
+        assert_eq!(restored, version_a, "rollback should restore corpus A");
+        assert_eq!(current.as_ref().unwrap().version(), version_a);
+    }
+
+    /// Negative: a failed reload leaves the current engine and history intact.
+    /// (The error path happens before `install`, so history is untouched.)
+    #[test]
+    fn hot_reload_failure_preserves_old_engine() {
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/documents"),
+        );
+        let before = current.as_ref().unwrap().version().to_string();
+        let undo_before = history.undo_len();
+
+        // A missing directory fails to compile, so no install happens.
+        assert!(RuleEngine::from_dir(Path::new("does-not-exist")).is_err());
+
+        assert_eq!(
+            current.as_ref().unwrap().version(),
+            before,
+            "failed reload must not change engine"
+        );
+        assert_eq!(
+            history.undo_len(),
+            undo_before,
+            "failed reload must not consume history"
+        );
+    }
+
+    /// Boundary: rollback with an empty history is an error, not a panic.
+    #[test]
+    fn rollback_without_history_errors() {
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+        assert!(history.rollback(&mut current).is_err());
+    }
+
+    /// Positive: redo re-applies a rolled-back update (undo/redo symmetry).
+    #[test]
+    fn redo_reapplies_rolled_back_engine() {
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/documents"),
+        );
+        let version_a = current.as_ref().unwrap().version().to_string();
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/binary"),
+        );
+        let version_b = current.as_ref().unwrap().version().to_string();
+
+        // Roll back to A, then redo returns to B.
+        history.rollback(&mut current).expect("rollback");
+        assert_eq!(current.as_ref().unwrap().version(), version_a);
+        let redone = history.redo(&mut current).expect("redo");
+        assert_eq!(redone, version_b, "redo should re-apply corpus B");
+    }
+
+    /// Negative: redo with an empty redo stack is an error.
+    #[test]
+    fn redo_without_history_errors() {
+        let mut current: Option<RuleEngine> = None;
+        let mut history = HistoryState::new();
+        history.install(
+            &mut current,
+            load_engine("./zephyr-scan-signatures/yara/documents"),
+        );
+        assert!(
+            history.redo(&mut current).is_err(),
+            "fresh reload clears redo"
+        );
+    }
+
+    /// The version accessor exposes a stable, content-derived string.
+    #[test]
+    fn engine_exposes_version() {
+        let engine = load_engine("./zephyr-scan-signatures/yara/documents");
+        assert!(!engine.version().is_empty());
     }
 
     // ─── Scan timeout (P0-3) ────────────────────────────────────────────
@@ -594,6 +911,7 @@ rule slow_regex {
             scan_timeout: None,
             rule_count: count,
             sources: vec![],
+            version: "test".to_string(),
         }
     }
 

@@ -170,6 +170,20 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 
 Hot-reload uses a `RwLock` to swap the global engine. On compilation failure the old engine is preserved unchanged — an update must never weaken existing protection.
 
+#### Rule Set Versioning and Rollback
+
+Each rule set gets a **content-derived version** (a short SHA-256 over the sorted rule sources) — two loads of the same corpus yield the same version, a different corpus yields a different one. The active version and rule count are reported by `GET /api/v1/status` (`rules_version`, `rules_loaded`, `rules_history`).
+
+Every successful hot-reload retains the outgoing engine in a bounded history (8 deep). A bad rule update is reverted atomically, without a restart:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/rules/rollback
+```
+
+Rollback restores the most recently replaced engine and makes the reload/rollback pair reversible (the engine being replaced becomes the new history head). Rolling back with an empty history returns `409 Conflict`.
+
+**YARA `meta` convention:** rule severity comes from `meta.severity` (`critical` / `warn` / `info`, default `warn`); the finding message comes from `meta.description`. Rules without these fields still load and match, but carry default severity and a generic message.
+
 Recommended community rule sources:
 
 | Repository | Description |

@@ -8,7 +8,7 @@ zephyr-scan/
 │   ├── pipeline/
 │   │   ├── precheck.rs           # 19 precheck tests
 │   │   ├── parser.rs             # 18 parser tests
-│   │   ├── rules.rs              # 15 rule engine tests
+│   │   ├── rules.rs              # 23 rule engine tests
 │   │   ├── decode.rs             # 9 decode / multi-view tests
 │   │   ├── verdict.rs            # 5 verdict fusion tests
 │   │   ├── analyzer.rs           # 24 AI analyzer tests
@@ -50,7 +50,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 302; integration tests = 29 + 15 = 44.
+**Measured totals:** unit (lib) tests = 310; integration tests = 29 + 15 = 44.
 
 ## Test Coverage
 
@@ -60,7 +60,7 @@ zephyr-scan/
 |---|---|---|
 | `precheck.rs` | 19 | Size limit, type sniffing, bomb guard, master switch, type allowlist, timeout budget, error policy, format detection |
 | `parser.rs` | 18 | XML/HL7/JSON parsing, field extraction, depth limit, node limit, entity detection |
-| `rules.rs` | 15 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout |
+| `rules.rs` | 23 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout, versioning, rollback/redo |
 | `decode.rs` | 9 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap |
 | `verdict.rs` | 5 | Threshold scoring, critical force-block, score normalization |
 | `analyzer.rs` | 24 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict |

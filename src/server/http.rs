@@ -35,7 +35,9 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/scan", post(scan))
-        .route("/api/v1/rules/reload", post(rules_reload));
+        .route("/api/v1/rules/reload", post(rules_reload))
+        .route("/api/v1/rules/rollback", post(rules_rollback))
+        .route("/api/v1/rules/redo", post(rules_redo));
 
     // Report API — only registered when report.api_enabled = true.
     if state.settings.report.api_enabled {
@@ -158,6 +160,8 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "ai_fast_mode": scan.ai_fast_mode,
         "rules_loaded": pipeline::rules::rule_count(),
         "rules_backend": pipeline::rules::backend(),
+        "rules_version": pipeline::rules::global_version(),
+        "rules_history": pipeline::rules::history_len(),
         "max_body_bytes": scan.max_body_bytes,
         "cache_enabled": state.settings.cache.enabled,
     }))
@@ -403,6 +407,51 @@ async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
             tracing::error!(error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": err.to_string() })),
+            )
+        }
+    }
+}
+
+/// Roll back to the most recently replaced rule engine.
+///
+/// Restores the prior rule set atomically — a bad rule update can be reverted
+/// without a restart. Returns the restored rule-set version.
+async fn rules_rollback() -> impl IntoResponse {
+    match pipeline::rules::rollback_global() {
+        Ok(version) => {
+            let count = pipeline::rules::rule_count();
+            tracing::info!(version = %version, rules = count, "rule engine rolled back");
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "ok", "rules_version": version, "rules_loaded": count })),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "rule rollback failed");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "status": "error", "message": err.to_string() })),
+            )
+        }
+    }
+}
+
+/// Re-apply the most recently rolled-back rule engine.
+async fn rules_redo() -> impl IntoResponse {
+    match pipeline::rules::redo_global() {
+        Ok(version) => {
+            let count = pipeline::rules::rule_count();
+            tracing::info!(version = %version, rules = count, "rule engine redone");
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "ok", "rules_version": version, "rules_loaded": count })),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "rule redo failed");
+            (
+                StatusCode::CONFLICT,
                 Json(json!({ "status": "error", "message": err.to_string() })),
             )
         }
