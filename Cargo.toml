@@ -22,7 +22,7 @@ path = "src/main.rs"
 # --- async runtime & networking ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"] }
 axum = "0.8"
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 bytes = "1"
 
 # --- serialization & configuration ---
@@ -80,6 +80,7 @@ anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"
+hyper = "1"
 
 [profile.release]
 opt-level = 3

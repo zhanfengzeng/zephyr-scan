@@ -141,6 +141,16 @@ pub struct ScanConfig {
     pub rules_hot_reload: bool,
     /// Polling interval for hot-reload check (seconds).
     pub rules_reload_interval_secs: u64,
+    /// Per-scan time budget for the YARA engine (milliseconds). On expiry the
+    /// scan is aborted and a `rules.scan_timeout` finding is raised — never a
+    /// silent pass. 0 disables the timeout.
+    pub rules_scan_timeout_ms: u64,
+    /// Hard per-request deadline for the HTTP API (milliseconds). Requests
+    /// exceeding it are aborted with 408. 0 disables the deadline.
+    pub request_deadline_ms: u64,
+    /// ICAP: maximum `Preview` size (bytes) advertised by OPTIONS and accepted
+    /// from clients. A larger client-declared preview is clamped to this value.
+    pub icap_preview_bytes: usize,
     /// Run the L2 AI analyzer. Requires a loaded model.
     pub ai_enabled: bool,
     /// The AI layer flags a payload when its malicious probability
@@ -234,6 +244,9 @@ impl Default for ScanConfig {
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
             rules_hot_reload: true,
             rules_reload_interval_secs: 60,
+            rules_scan_timeout_ms: crate::pipeline::rules::DEFAULT_SCAN_TIMEOUT_MS,
+            request_deadline_ms: 30_000,
+            icap_preview_bytes: 1024,
             ai_enabled: false,
             ai_threshold: 0.5,
             ai_fast_mode: false,
@@ -530,6 +543,8 @@ pub enum LogFormat {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ReportConfig {
+    /// Whether to record scan metadata. Off by default.
+    pub enabled: bool,
     /// Whether to expose the report HTTP API. Off by default.
     pub api_enabled: bool,
     /// Number of days to retain data. 0 means keep forever.
@@ -539,6 +554,7 @@ pub struct ReportConfig {
 impl Default for ReportConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             api_enabled: false,
             retention_days: 90,
         }
