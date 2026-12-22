@@ -1,3 +1,5 @@
 //! Shared utilities.
 
+pub mod audit;
 pub mod logger;
+pub mod metrics;

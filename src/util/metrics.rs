@@ -1,0 +1,307 @@
+//! Lightweight scan metrics, exposed in Prometheus text exposition format.
+//!
+//! Tracks scan counts by verdict and action, cache hits, and a latency
+//! histogram. All counters are lock-free (`AtomicU64`) and safe to update from
+//! the request hot path. The process-global registry is rendered by the
+//! `/metrics` endpoint.
+//!
+//! # Format
+//!
+//! The renderer emits the [Prometheus text exposition format][prom] directly,
+//! so no metrics library is required:
+//!
+//! ```text
+//! # TYPE zephyrscan_scans_total counter
+//! zephyrscan_scans_total{verdict="clean"} 42
+//! ```
+//!
+//! [prom]: https://prometheus.io/docs/instrumenting/exposition_formats/
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use crate::pipeline::{Action, ScanReport, Verdict};
+
+/// Global metrics registry.
+static METRICS: OnceLock<Metrics> = OnceLock::new();
+
+/// Access the process-global metrics, initializing on first use.
+pub fn global() -> &'static Metrics {
+    METRICS.get_or_init(Metrics::default)
+}
+
+/// Latency histogram bucket upper bounds (milliseconds).
+const LATENCY_BUCKETS_MS: [u64; 12] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
+
+/// Aggregated scan metrics.
+pub struct Metrics {
+    scans_total: AtomicU64,
+    verdict_clean: AtomicU64,
+    verdict_suspicious: AtomicU64,
+    verdict_malicious: AtomicU64,
+    verdict_error: AtomicU64,
+    action_allow: AtomicU64,
+    action_monitor: AtomicU64,
+    action_quarantine: AtomicU64,
+    action_block: AtomicU64,
+    shadowed: AtomicU64,
+    cache_hits: AtomicU64,
+    /// Per-bucket cumulative latency counts (non-cumulative; render sums).
+    latency_buckets: [AtomicU64; LATENCY_BUCKETS_MS.len()],
+    latency_sum_ms: AtomicU64,
+    latency_count: AtomicU64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            scans_total: AtomicU64::new(0),
+            verdict_clean: AtomicU64::new(0),
+            verdict_suspicious: AtomicU64::new(0),
+            verdict_malicious: AtomicU64::new(0),
+            verdict_error: AtomicU64::new(0),
+            action_allow: AtomicU64::new(0),
+            action_monitor: AtomicU64::new(0),
+            action_quarantine: AtomicU64::new(0),
+            action_block: AtomicU64::new(0),
+            shadowed: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency_sum_ms: AtomicU64::new(0),
+            latency_count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Metrics {
+    /// Record a completed scan.
+    pub fn record(&self, report: &ScanReport, cache_hit: bool) {
+        self.scans_total.fetch_add(1, Ordering::Relaxed);
+
+        match report.verdict {
+            Verdict::Clean => &self.verdict_clean,
+            Verdict::Suspicious => &self.verdict_suspicious,
+            Verdict::Malicious => &self.verdict_malicious,
+            Verdict::Error => &self.verdict_error,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+
+        match report.action {
+            Action::Allow => &self.action_allow,
+            Action::Monitor => &self.action_monitor,
+            Action::Quarantine => &self.action_quarantine,
+            Action::Block => &self.action_block,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+
+        if report.shadowed {
+            self.shadowed.fetch_add(1, Ordering::Relaxed);
+        }
+        if cache_hit {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Latency histogram.
+        let ms = report.elapsed_ms;
+        self.latency_sum_ms.fetch_add(ms, Ordering::Relaxed);
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+            if ms <= *bound {
+                self.latency_buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Total scans recorded (for tests).
+    pub fn scans_total(&self) -> u64 {
+        self.scans_total.load(Ordering::Relaxed)
+    }
+
+    /// Cache hits recorded (for tests).
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Verdict count for a given verdict (for tests).
+    pub fn verdict_count(&self, verdict: Verdict) -> u64 {
+        let c = match verdict {
+            Verdict::Clean => &self.verdict_clean,
+            Verdict::Suspicious => &self.verdict_suspicious,
+            Verdict::Malicious => &self.verdict_malicious,
+            Verdict::Error => &self.verdict_error,
+        };
+        c.load(Ordering::Relaxed)
+    }
+
+    /// Render all metrics in Prometheus text exposition format.
+    pub fn render_prometheus(&self) -> String {
+        let mut out = String::new();
+
+        out.push_str("# HELP zephyrscan_scans_total Total scans completed.\n");
+        out.push_str("# TYPE zephyrscan_scans_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_scans_total",
+            &[],
+            self.scans_total.load(Ordering::Relaxed),
+        );
+
+        out.push_str("# HELP zephyrscan_verdict_total Scans by verdict.\n");
+        out.push_str("# TYPE zephyrscan_verdict_total counter\n");
+        for (label, c) in [
+            ("clean", &self.verdict_clean),
+            ("suspicious", &self.verdict_suspicious),
+            ("malicious", &self.verdict_malicious),
+            ("error", &self.verdict_error),
+        ] {
+            counter(
+                &mut out,
+                "zephyrscan_verdict_total",
+                &[("verdict", label)],
+                c.load(Ordering::Relaxed),
+            );
+        }
+
+        out.push_str("# HELP zephyrscan_action_total Scans by disposition action.\n");
+        out.push_str("# TYPE zephyrscan_action_total counter\n");
+        for (label, c) in [
+            ("allow", &self.action_allow),
+            ("monitor", &self.action_monitor),
+            ("quarantine", &self.action_quarantine),
+            ("block", &self.action_block),
+        ] {
+            counter(
+                &mut out,
+                "zephyrscan_action_total",
+                &[("action", label)],
+                c.load(Ordering::Relaxed),
+            );
+        }
+
+        out.push_str("# HELP zephyrscan_shadowed_total Scans downgraded by shadow mode.\n");
+        out.push_str("# TYPE zephyrscan_shadowed_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_shadowed_total",
+            &[],
+            self.shadowed.load(Ordering::Relaxed),
+        );
+
+        out.push_str("# HELP zephyrscan_cache_hits_total Scans served from cache.\n");
+        out.push_str("# TYPE zephyrscan_cache_hits_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_cache_hits_total",
+            &[],
+            self.cache_hits.load(Ordering::Relaxed),
+        );
+
+        // Latency histogram (cumulative buckets + sum + count).
+        out.push_str("# HELP zephyrscan_scan_duration_ms Scan latency histogram (ms).\n");
+        out.push_str("# TYPE zephyrscan_scan_duration_ms histogram\n");
+        let mut cumulative = 0u64;
+        for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+            cumulative += self.latency_buckets[i].load(Ordering::Relaxed);
+            out.push_str(&format!(
+                "zephyrscan_scan_duration_ms_bucket{{le=\"{bound}\"}} {cumulative}\n"
+            ));
+        }
+        let total = self.latency_count.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "zephyrscan_scan_duration_ms_bucket{{le=\"+Inf\"}} {total}\n"
+        ));
+        counter(
+            &mut out,
+            "zephyrscan_scan_duration_ms_sum",
+            &[],
+            self.latency_sum_ms.load(Ordering::Relaxed),
+        );
+        counter(&mut out, "zephyrscan_scan_duration_ms_count", &[], total);
+
+        out
+    }
+}
+
+/// Append a single counter line.
+fn counter(out: &mut String, name: &str, labels: &[(&str, &str)], value: u64) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (i, (k, v)) in labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push_str("=\"");
+            out.push_str(v);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push_str(&format!(" {value}\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{Engine, Finding, Severity};
+
+    fn report(verdict: Verdict, action: Action, elapsed_ms: u64) -> ScanReport {
+        ScanReport {
+            id: "m1".into(),
+            verdict,
+            score: 0.0,
+            findings: vec![Finding::new(Engine::Rule, "r", Severity::Info, "m")],
+            elapsed_ms,
+            cached: false,
+            action,
+            shadowed: action == Action::Monitor && verdict == Verdict::Malicious,
+        }
+    }
+
+    /// Positive: recording a scan increments the relevant counters.
+    #[test]
+    fn record_increments_counters() {
+        let m = Metrics::default();
+        m.record(&report(Verdict::Malicious, Action::Block, 12), false);
+        m.record(&report(Verdict::Clean, Action::Allow, 3), true);
+        assert_eq!(m.scans_total(), 2);
+        assert_eq!(m.verdict_count(Verdict::Malicious), 1);
+        assert_eq!(m.verdict_count(Verdict::Clean), 1);
+        assert_eq!(m.cache_hits(), 1);
+    }
+
+    /// Positive: the Prometheus render contains expected metric names and
+    /// labels.
+    #[test]
+    fn render_contains_metrics() {
+        let m = Metrics::default();
+        m.record(&report(Verdict::Malicious, Action::Block, 1200), false);
+        let text = m.render_prometheus();
+        assert!(text.contains("zephyrscan_scans_total 1"));
+        assert!(text.contains("zephyrscan_verdict_total{verdict=\"malicious\"} 1"));
+        assert!(text.contains("zephyrscan_action_total{action=\"block\"} 1"));
+        assert!(text.contains("zephyrscan_scan_duration_ms_bucket{le=\"2500\"} 1"));
+        assert!(text.contains("zephyrscan_scan_duration_ms_count 1"));
+    }
+
+    /// Negative: a fresh registry renders zeroed metrics (no panics).
+    #[test]
+    fn empty_registry_renders() {
+        let m = Metrics::default();
+        let text = m.render_prometheus();
+        assert!(text.contains("zephyrscan_scans_total 0"));
+        assert!(text.contains("zephyrscan_scan_duration_ms_count 0"));
+    }
+
+    /// Boundary: a huge latency lands only in the +Inf / highest buckets.
+    #[test]
+    fn latency_buckets_are_cumulative() {
+        let m = Metrics::default();
+        m.record(&report(Verdict::Clean, Action::Allow, 999_999), false);
+        let text = m.render_prometheus();
+        // The +Inf bucket must be 1; the 10s bucket is 0.
+        assert!(text.contains("zephyrscan_scan_duration_ms_bucket{le=\"+Inf\"} 1"));
+        assert!(text.contains("zephyrscan_scan_duration_ms_bucket{le=\"10000\"} 0"));
+    }
+}

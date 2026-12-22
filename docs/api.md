@@ -184,6 +184,22 @@ an error for that slot without failing the whole batch.
 
 OpenAPI 3.0 description of the HTTP scan API.
 
+### `GET /metrics`
+
+Prometheus text exposition format. Exposes scan counts by verdict and action,
+cache hits, shadowed counts, and a scan-latency histogram. Intended to be
+scraped by Prometheus (or any compatible collector).
+
+```text
+# TYPE zephyrscan_scans_total counter
+zephyrscan_scans_total 42
+# TYPE zephyrscan_verdict_total counter
+zephyrscan_verdict_total{verdict="malicious"} 3
+zephyrscan_action_total{action="block"} 2
+# TYPE zephyrscan_scan_duration_ms histogram
+zephyrscan_scan_duration_ms_bucket{le="100"} 30
+```
+
 ### `POST /api/v1/rules/reload`
 
 Hot-reload YARA rules. Recompiles all `.yar` files from `scan.rules_dir`. On compilation failure the old engine is preserved unchanged — an update must never weaken existing protection.

@@ -24,12 +24,14 @@ zephyr-scan/
 │   │   └── mod.rs                # 18 pipeline orchestration tests
 │   ├── config/mod.rs             # 8 config loading tests
 │   ├── util/logger.rs            # 6 logging tests
+│   ├── util/metrics.rs           # 4 metrics tests
+│   └── util/audit.rs             # 3 audit event tests
 │   ├── cache/mod.rs              # 9 multi-level cache tests
 │   ├── report/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 18 HTTP API tests
+│       ├── http.rs               # 19 HTTP API tests
 │       ├── icap.rs               # 15 ICAP protocol tests
 │       └── tasks.rs              # 4 async task registry tests
 │
@@ -52,7 +54,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 336; integration tests = 34 + 15 = 49.
+**Measured totals:** unit (lib) tests = 346; integration tests = 34 + 15 = 49.
 
 ## Test Coverage
 
@@ -78,10 +80,12 @@ zephyr-scan/
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
 | `config/mod.rs` | 8 | Defaults, threshold validation, missing file fallback, include, precedence |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
+| `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
+| `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
 | `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 18 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI |
+| `http.rs` | 19 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 

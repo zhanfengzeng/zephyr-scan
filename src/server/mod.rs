@@ -52,6 +52,13 @@ impl AppState {
         cache_hit: bool,
         payload_hash: &str,
     ) {
+        let format = crate::report::collector::format_from_content_type(content_type);
+
+        // Observability (always on): metrics + structured audit event. These
+        // are cheap and independent of whether the report store is configured.
+        crate::util::metrics::global().record(report, cache_hit);
+        crate::util::audit::scan_event(report, source, &format, body_size, cache_hit);
+
         if !self.settings.report.enabled {
             return;
         }
@@ -59,7 +66,6 @@ impl AppState {
             return;
         };
 
-        let format = crate::report::collector::format_from_content_type(content_type);
         let record = crate::report::collector::from_report_with_hash(
             report,
             source,

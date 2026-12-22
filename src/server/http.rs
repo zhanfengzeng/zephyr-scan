@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
+        .route("/metrics", get(metrics))
         .route("/api/v1/scan", post(scan))
         .route("/api/v1/scan/async", post(scan_async))
         .route("/api/v1/scan/async/{id}", get(scan_async_status))
@@ -151,6 +152,21 @@ async fn acl_middleware(
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+/// Prometheus metrics endpoint (text exposition format).
+///
+/// Exposes scan counts by verdict/action, cache hits, and a latency histogram.
+/// Intended to be scraped by Prometheus (or any compatible collector).
+async fn metrics() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        crate::util::metrics::global().render_prometheus(),
+    )
 }
 
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
@@ -820,6 +836,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Positive: the /metrics endpoint serves Prometheus text format.
+    #[tokio::test]
+    async fn metrics_endpoint_serves_prometheus() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("zephyrscan_scans_total"), "got: {text}");
+        assert!(
+            text.contains("zephyrscan_verdict_total{verdict=\"clean\"}"),
+            "got: {text}"
+        );
     }
 
     #[tokio::test]
