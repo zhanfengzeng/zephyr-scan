@@ -89,23 +89,61 @@ struct IcapRequest {
 
 async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<()> {
     let mut reader = BufReader::new(stream);
+    let deadline = std::time::Duration::from_millis(state.settings.scan.request_deadline_ms);
 
     // Loop to handle multiple requests on the same connection (keep-alive).
     loop {
-        let req = match parse_request(&mut reader).await? {
-            Some(r) => r,
-            None => return Ok(()), // Connection closed
+        let req = match parse_request(&mut reader).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()), // Connection closed cleanly
+            Err(err) => {
+                tracing::warn!(error = %err, "ICAP request parse failed");
+                let _ = write_error_response(
+                    reader.get_mut(),
+                    &state,
+                    400,
+                    "Bad Request",
+                    &err.to_string(),
+                )
+                .await;
+                return Ok(());
+            }
         };
 
         let close = req.close_connection;
-        let result = dispatch_request(&mut reader, &req, &state).await;
+        // A single request must finish within the deadline; a stalled client
+        // must not hold a connection open indefinitely (mirrors the HTTP 408).
+        let result =
+            match tokio::time::timeout(deadline, dispatch_request(&mut reader, &req, &state)).await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!("ICAP request exceeded deadline");
+                    let _ = write_error_response(
+                        reader.get_mut(),
+                        &state,
+                        408,
+                        "Request Timeout",
+                        "request exceeded deadline",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
 
         match result {
             Ok(()) => {}
             Err(err) => {
                 tracing::warn!(error = %err, "ICAP request handling failed");
                 // Attempt to return an error response
-                let _ = write_error_response(reader.get_mut(), 500, "Internal Server Error").await;
+                let _ = write_error_response(
+                    reader.get_mut(),
+                    &state,
+                    500,
+                    "Internal Server Error",
+                    &err.to_string(),
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -182,7 +220,7 @@ async fn dispatch_request(
     state: &AppState,
 ) -> crate::Result<()> {
     match req.method.as_str() {
-        "OPTIONS" => handle_options(reader).await,
+        "OPTIONS" => handle_options(reader, state).await,
         "RESPMOD" | "REQMOD" => handle_scan(reader, req, state).await,
         _ => {
             write_simple_response(
@@ -197,17 +235,19 @@ async fn dispatch_request(
 }
 
 /// OPTIONS — capability advertisement.
-async fn handle_options(reader: &mut BufReader<TcpStream>) -> crate::Result<()> {
-    let headers = "\
-        Methods: RESPMOD, REQMOD\r\n\
-        Allow: 204\r\n\
-        Preview: 1024\r\n\
-        Service: ZephyrScan\r\n\
-        ISTag: \"zephyrscan-0.1\"\r\n\
-        Max-Connections: 256\r\n\
-        Options-TTL: 3600\r\n\
-        Transfer-Encoding: chunked\r\n";
-    write_simple_response(reader.get_mut(), 200, "OK", headers).await
+async fn handle_options(reader: &mut BufReader<TcpStream>, state: &AppState) -> crate::Result<()> {
+    let headers = format!(
+        "Methods: RESPMOD, REQMOD\r\n\
+         Allow: 204\r\n\
+         Preview: {}\r\n\
+         Service: ZephyrScan\r\n\
+         ISTag: \"{}\"\r\n\
+         Max-Connections: 256\r\n\
+         Options-TTL: 3600\r\n",
+        state.settings.scan.icap_preview_bytes,
+        escape_header_value(&istag(state)),
+    );
+    write_simple_response(reader.get_mut(), 200, "OK", &headers).await
 }
 
 /// RESPMOD / REQMOD — scan the encapsulated body.
@@ -218,21 +258,19 @@ async fn handle_scan(
 ) -> crate::Result<()> {
     let started = Instant::now();
 
-    // Skip the encapsulated headers and locate the request body.
-    let body_offset = parse_body_offset(req.encapsulated.as_deref());
-    if body_offset > 0 {
-        let mut discard = vec![0u8; body_offset];
-        reader.read_exact(&mut discard).await?;
-    }
+    // Read (and discard) the encapsulated header block, extracting the
+    // Content-Type so the precheck type-consistency check behaves identically
+    // to the HTTP path.
+    let content_type = skip_encapsulated_headers(reader, req).await?;
 
     // If the caller declared Preview, attempt an early verdict.
     if let Some(preview_size) = req.preview_size {
-        return handle_preview(reader, req, state, preview_size, started).await;
+        return handle_preview(reader, req, state, content_type, preview_size, started).await;
     }
 
     // No Preview — read the complete encapsulated body, then scan.
     let body = read_chunked(reader, state.settings.scan.max_body_bytes).await?;
-    let report = scan_body(&body, req, state);
+    let report = scan_body(&body, content_type.as_deref(), state).await;
 
     tracing::info!(
         id = %report.id,
@@ -244,7 +282,19 @@ async fn handle_scan(
         "ICAP scan completed"
     );
 
-    write_scan_response(reader.get_mut(), &report, &body).await
+    let payload_hash = crate::cache::hash_payload(&body);
+    state
+        .record_scan(
+            &report,
+            Source::Icap,
+            content_type.as_deref(),
+            body.len(),
+            report.cached,
+            &payload_hash,
+        )
+        .await;
+
+    write_scan_response(reader.get_mut(), state, &report).await
 }
 
 /// Preview mode — read N bytes and attempt an early verdict.
@@ -255,10 +305,11 @@ async fn handle_preview(
     reader: &mut BufReader<TcpStream>,
     req: &IcapRequest,
     state: &AppState,
+    content_type: Option<String>,
     preview_size: usize,
     started: Instant,
 ) -> crate::Result<()> {
-    let preview_size = preview_size.min(state.settings.scan.max_body_bytes);
+    let preview_size = preview_size.min(state.settings.scan.icap_preview_bytes);
 
     // Read preview-sized chunks of data.
     let mut preview_body = Vec::with_capacity(preview_size);
@@ -273,8 +324,9 @@ async fn handle_preview(
         remaining = remaining.saturating_sub(chunk.len());
     }
 
-    // Early verdict: reuse precheck + rule matching.
-    let early_report = scan_body(&preview_body, req, state);
+    // Early verdict: reuse precheck + rule matching. The preview is scanned
+    // with the same content type as the full body.
+    let early_report = scan_body(&preview_body, content_type.as_deref(), state).await;
 
     if early_report.is_blocking() {
         // Hit — return directly without reading the rest.
@@ -290,7 +342,19 @@ async fn handle_preview(
         // Drain remaining data (skip up to 64KB to avoid blocking).
         let _ = drain_remaining(reader, 64 * 1024).await;
 
-        return write_scan_response(reader.get_mut(), &early_report, &preview_body).await;
+        let payload_hash = crate::cache::hash_payload(&preview_body);
+        state
+            .record_scan(
+                &early_report,
+                Source::Icap,
+                content_type.as_deref(),
+                preview_body.len(),
+                early_report.cached,
+                &payload_hash,
+            )
+            .await;
+
+        return write_scan_response(reader.get_mut(), state, &early_report).await;
     }
 
     // Miss — respond with 100 Continue, continue receiving complete content.
@@ -302,7 +366,7 @@ async fn handle_preview(
     full_body.extend_from_slice(&rest);
 
     // Full scan.
-    let report = scan_body(&full_body, req, state);
+    let report = scan_body(&full_body, content_type.as_deref(), state).await;
 
     tracing::info!(
         id = %report.id,
@@ -314,13 +378,103 @@ async fn handle_preview(
         "ICAP full scan completed (preview miss)"
     );
 
-    write_scan_response(reader.get_mut(), &report, &full_body).await
+    let payload_hash = crate::cache::hash_payload(&full_body);
+    state
+        .record_scan(
+            &report,
+            Source::Icap,
+            content_type.as_deref(),
+            full_body.len(),
+            report.cached,
+            &payload_hash,
+        )
+        .await;
+
+    write_scan_response(reader.get_mut(), state, &report).await
 }
 
-/// Scan the request body.
-fn scan_body(body: &[u8], req: &IcapRequest, state: &AppState) -> pipeline::ScanReport {
-    let scan_req = ScanRequest::new(Source::Icap, None, Bytes::copy_from_slice(body));
-    pipeline::run(&scan_req, &state.settings.scan)
+/// Scan the request body with full HTTP-path parity (cache + L3).
+///
+/// Mirrors `http::scan`: cache lookup first, then the deep path when LLM or
+/// sandbox is enabled, then cache write-back. Cache errors are non-fatal.
+async fn scan_body(
+    body: &[u8],
+    content_type: Option<&str>,
+    state: &AppState,
+) -> pipeline::ScanReport {
+    let scan_req = ScanRequest::new(
+        Source::Icap,
+        content_type.map(|c| c.to_owned()),
+        Bytes::copy_from_slice(body),
+    );
+
+    let key = crate::cache::key_for(&state.settings.cache.key_prefix, &scan_req.body);
+    let payload_hash = crate::cache::hash_payload(&scan_req.body);
+
+    if state.cache.is_enabled() {
+        if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
+            tracing::debug!(id = %scan_req.id, "ICAP cache hit");
+            report.cached = true;
+            return report;
+        }
+    }
+
+    let report = if state.settings.llm.enabled || state.settings.sandbox.enabled {
+        pipeline::run_deep(
+            &scan_req,
+            &state.settings.scan,
+            &state.settings.llm,
+            &state.settings.sandbox,
+            &key,
+        )
+        .await
+    } else {
+        pipeline::run(&scan_req, &state.settings.scan)
+    };
+
+    if state.cache.is_enabled() {
+        let entry = crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
+        state.cache.set(&key, &entry).await;
+    }
+
+    report
+}
+
+/// Read and discard the encapsulated HTTP header block, returning the
+/// `Content-Type` value found in it (if any).
+///
+/// The encapsulated block is a raw HTTP header section terminated by an empty
+/// line. We parse it only to find `Content-Type` — enough to make the precheck
+/// type-consistency check behave the same as the HTTP path — and drop the rest.
+async fn skip_encapsulated_headers(
+    reader: &mut BufReader<TcpStream>,
+    req: &IcapRequest,
+) -> crate::Result<Option<String>> {
+    let body_offset = parse_body_offset(req.encapsulated.as_deref());
+    if body_offset == 0 {
+        return Ok(None);
+    }
+
+    // The encapsulated headers are the bytes before the body offset.
+    let mut headers = vec![0u8; body_offset];
+    reader.read_exact(&mut headers).await?;
+
+    // Parse the header block: lines until the first empty line.
+    let text = String::from_utf8_lossy(&headers);
+    let mut content_type = None;
+    for line in text.split("\r\n") {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break; // End of header block
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.trim().to_owned());
+            }
+        }
+    }
+
+    Ok(content_type)
 }
 
 /// Parse the body offset from the `Encapsulated` header.
@@ -419,6 +573,32 @@ async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) ->
 
 // ─── Response writers ─────────────────────────────────────────────────
 
+/// Build the dynamic ISTag advertised by OPTIONS and every scan response.
+///
+/// The tag must change whenever the scanning configuration changes, otherwise a
+/// client caching the OPTIONS response would keep treating the service as
+/// unchanged. The value is derived from the crate version, the active rule
+/// count, and the body limit — all of which alter scan behaviour.
+fn istag(state: &AppState) -> String {
+    let rules = pipeline::rules::rule_count();
+    let max_body = state.settings.scan.max_body_bytes;
+    format!(
+        "zephyrscan-{}-{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        rules,
+        max_body
+    )
+}
+
+/// Escape a value for safe inclusion inside a quoted ICAP header.
+///
+/// ICAP header values are CRLF-delimited; a raw `"` would terminate the quoted
+/// string early. Backslashes and quotes are the only characters that can break
+/// out of the quoted form.
+fn escape_header_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Write a simple response (no body).
 async fn write_simple_response(
     stream: &mut TcpStream,
@@ -426,7 +606,7 @@ async fn write_simple_response(
     reason: &str,
     headers: &str,
 ) -> crate::Result<()> {
-    let mut response = format!("ICAP/1.0 {code} {reason}\r\n{headers}\r\n");
+    let response = format!("ICAP/1.0 {code} {reason}\r\n{headers}\r\n");
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
@@ -440,65 +620,122 @@ async fn write_continue(stream: &mut TcpStream) -> crate::Result<()> {
 }
 
 /// Write an error response.
+///
+/// Carries an encapsulated `res-hdr` + `res-body` so the proxy has a complete
+/// HTTP response to relay, consistent with the blocked response.
 async fn write_error_response(
     stream: &mut TcpStream,
+    state: &AppState,
     code: u16,
     reason: &str,
+    detail: &str,
 ) -> crate::Result<()> {
-    let body = format!("{{\"error\":\"{reason}\"}}");
-    let headers = format!(
-        "Content-Type: application/json\r\n\
-         Encapsulated: res-body=0\r\n\
-         Transfer-Encoding: chunked\r\n\
-         \r\n{:x}\r\n{}\r\n0\r\n\r\n",
-        body.len(),
-        body
+    // Never echo the parser detail verbatim into the body without quoting —
+    // it may contain control bytes from a malformed peer.
+    let body = format!("{{\"error\":\"{}\"}}", escape_json_string(detail));
+    let res_hdr = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n",
+        body.len()
     );
-    write_simple_response(stream, code, reason, &headers).await
+
+    let mut encapsulated = res_hdr.clone().into_bytes();
+    encapsulated.extend_from_slice(body.as_bytes());
+    let encapsulated_header = format!("res-hdr=0, res-body={}", res_hdr.len());
+
+    let headers = format!(
+        "ISTag: \"{}\"\r\n\
+         Encapsulated: {}\r\n\
+         Transfer-Encoding: chunked\r\n",
+        escape_header_value(&istag(state)),
+        encapsulated_header,
+    );
+
+    let mut wire = format!("ICAP/1.0 {code} {reason}\r\n{headers}\r\n").into_bytes();
+    for chunk in encapsulated.chunks(4096) {
+        wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    stream.write_all(&wire).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Escape a string for embedding in a JSON string literal.
+///
+/// Control characters are dropped (they cannot appear in a JSON string) and the
+/// two structural characters are backslash-escaped.
+fn escape_json_string(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '"' => "\\\"".to_string(),
+            '\\' => "\\\\".to_string(),
+            other => other.to_string(),
+        })
+        .collect()
 }
 
 /// Write a scan result response.
 ///
-/// - Clean: 204 + `Encapsulated: null-body=0`
-/// - Blocked: 403 + `X-Infection-Found` + explanation body
+/// - Clean: 204 + `Encapsulated: null-body=0` (no body, per RFC 3507 §4.3.3)
+/// - Blocked: 403 + `res-hdr`/`res-body` encapsulation + `X-Infection-Found`
 async fn write_scan_response(
     stream: &mut TcpStream,
+    state: &AppState,
     report: &pipeline::ScanReport,
-    _body: &[u8],
 ) -> crate::Result<()> {
     if report.is_blocking() {
-        write_blocked_response(stream, report).await
+        write_blocked_response(stream, state, report).await
     } else {
-        write_no_modification_response(stream, report).await
+        write_no_modification_response(stream, state, report).await
     }
 }
 
-/// Write a `204 No Modifications` response.
+/// Write a `204 No Content` response.
+///
+/// Per RFC 3507 §4.3.3 a 204 carries **no body at all**: no
+/// `Transfer-Encoding: chunked`, and no terminating chunk. The encapsulated
+/// section is declared `null-body=0` (zero-length). Some proxies rely on the
+/// absence of a body to distinguish "no modifications" from a body-carrying
+/// response, so emitting a stray `0\r\n\r\n` is a protocol violation.
 async fn write_no_modification_response(
     stream: &mut TcpStream,
+    state: &AppState,
     report: &pipeline::ScanReport,
 ) -> crate::Result<()> {
     let headers = format!(
-        "ISTag: \"zephyrscan-0.1\"\r\n\
+        "ISTag: \"{}\"\r\n\
          X-Scan-Verdict: {:?}\r\n\
-         Encapsulated: null-body=0\r\n\
-         Transfer-Encoding: chunked\r\n\
-         \r\n0\r\n\r\n",
+         Encapsulated: null-body=0\r\n",
+        escape_header_value(&istag(state)),
         report.verdict
     );
     stream
-        .write_all(format!("ICAP/1.0 204 No Modifications\r\n{headers}").as_bytes())
+        .write_all(format!("ICAP/1.0 204 No Content\r\n{headers}\r\n").as_bytes())
         .await?;
     stream.flush().await?;
     Ok(())
 }
 
-/// Write a `403 Forbidden` response (blocked).
-async fn write_blocked_response(
-    stream: &mut TcpStream,
-    report: &pipeline::ScanReport,
-) -> crate::Result<()> {
-    // Build threat summary
+/// Build the encapsulated section for a blocked (403) response.
+///
+/// RFC 3507 §4.3.3 requires the encapsulated HTTP message of a modification
+/// response to carry a response header block (`res-hdr`) **and** a response
+/// body (`res-body`), even when the body is empty. The current implementation
+/// returns a JSON explanation body, so the offsets are `res-hdr=0` followed by
+/// the body at the header length.
+///
+/// Returns the encoded encapsulated bytes, the `Encapsulated` header value, and
+/// the `Transfer-Encoding` value to advertise.
+fn build_blocked_encapsulation(report: &pipeline::ScanReport) -> (Vec<u8>, String) {
+    // The explanation the proxy will surface to the client.
     let threat_names: Vec<&str> = report
         .findings
         .iter()
@@ -524,23 +761,72 @@ async fn write_blocked_response(
         report.id
     );
 
-    let headers = format!(
-        "ISTag: \"zephyrscan-0.1\"\r\n\
-         X-Scan-Verdict: {:?}\r\n\
-         X-Infection-Found: Type=0; Resolution=2; Threat={}\r\n\
+    // Minimal response header block for the encapsulated body.
+    let res_hdr = format!(
+        "HTTP/1.1 403 Forbidden\r\n\
          Content-Type: application/json\r\n\
-         Encapsulated: res-body=0\r\n\
-         Transfer-Encoding: chunked\r\n\
-         \r\n{:x}\r\n{}\r\n0\r\n\r\n",
-        report.verdict,
-        threat_name,
-        body.len(),
-        body
+         X-ZephyrScan-Id: {}\r\n\
+         Content-Length: {}\r\n\
+         \r\n",
+        report.id,
+        body.len()
     );
 
-    stream
-        .write_all(format!("ICAP/1.0 403 Forbidden\r\n{headers}").as_bytes())
-        .await?;
+    // Encapsulated layout: res-hdr first, then res-body at the header length.
+    let mut encapsulated = res_hdr.clone().into_bytes();
+    encapsulated.extend_from_slice(body.as_bytes());
+
+    let encapsulated_header = format!("res-hdr=0, res-body={}", res_hdr.len());
+    let _ = threat_name; // surfaced via X-Infection-Found by the caller
+    (encapsulated, encapsulated_header)
+}
+
+/// Write a `403 Forbidden` response (blocked).
+///
+/// The response carries a real `res-hdr` + `res-body` encapsulation so the
+/// proxy has a complete HTTP response to relay, and the body is
+/// `Transfer-Encoding: chunked`.
+async fn write_blocked_response(
+    stream: &mut TcpStream,
+    state: &AppState,
+    report: &pipeline::ScanReport,
+) -> crate::Result<()> {
+    let threat_names: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity >= pipeline::Severity::Warn)
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    let threat_name = if threat_names.is_empty() {
+        "Unknown Threat".to_string()
+    } else {
+        threat_names.join(", ")
+    };
+
+    let (encapsulated, encapsulated_header) = build_blocked_encapsulation(report);
+
+    let headers = format!(
+        "ISTag: \"{}\"\r\n\
+         X-Scan-Verdict: {:?}\r\n\
+         X-Infection-Found: Type=0; Resolution=2; Threat={}\r\n\
+         Encapsulated: {}\r\n\
+         Transfer-Encoding: chunked\r\n",
+        escape_header_value(&istag(state)),
+        report.verdict,
+        escape_header_value(&threat_name),
+        encapsulated_header,
+    );
+
+    // Chunked framing of the encapsulated section.
+    let mut wire = format!("ICAP/1.0 403 Forbidden\r\n{headers}\r\n").into_bytes();
+    for chunk in encapsulated.chunks(4096) {
+        wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    stream.write_all(&wire).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -548,6 +834,10 @@ async fn write_blocked_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::CacheManager;
+    use crate::config::Settings;
+
+    // ── Pure helpers ────────────────────────────────────────────────────
 
     #[test]
     fn parses_body_offset() {
@@ -568,100 +858,236 @@ mod tests {
     }
 
     #[test]
-    fn parses_preview_size() {
-        // Simulate parsing the Preview header
-        let header = "Preview: 1024";
-        let value = header.strip_prefix("Preview:").unwrap().trim();
-        assert_eq!(value.parse::<usize>().unwrap(), 1024);
+    fn null_body_only_returns_zero() {
+        // null-body is the zero-length section, never a real body offset.
+        assert_eq!(parse_body_offset(Some("res-hdr=0, null-body=137")), 0);
     }
 
     #[test]
-    fn options_advertises_204_and_preview() {
-        // OPTIONS response should include Allow: 204 and Preview
-        let headers = "\
-            Methods: RESPMOD, REQMOD\r\n\
-            Allow: 204\r\n\
-            Preview: 1024\r\n";
-        assert!(headers.contains("Allow: 204"));
-        assert!(headers.contains("Preview:"));
-    }
-
-    #[test]
-    fn infection_found_header_format() {
-        let header = "X-Infection-Found: Type=0; Resolution=2; Threat=xml.xxe.external_entity";
-        assert!(header.contains("Type=0"));
-        assert!(header.contains("Resolution=2"));
-        assert!(header.contains("Threat="));
-    }
-
-    #[test]
-    fn no_modification_response_has_null_body() {
-        let headers = "ISTag: \"zephyrscan-0.1\"\r\n\
-             X-Scan-Verdict: Clean\r\n\
-             Encapsulated: null-body=0\r\n\
-             Transfer-Encoding: chunked\r\n\
-             \r\n0\r\n\r\n";
-        assert!(headers.contains("Encapsulated: null-body=0"));
-        assert!(headers.contains("Transfer-Encoding: chunked"));
-    }
-
-    #[test]
-    fn blocked_response_has_infection_found() {
-        let headers = "ISTag: \"zephyrscan-0.1\"\r\n\
-             X-Scan-Verdict: Malicious\r\n\
-             X-Infection-Found: Type=0; Resolution=2; Threat=test.rule\r\n\
-             Content-Type: application/json\r\n\
-             Encapsulated: res-body=0\r\n\
-             Transfer-Encoding: chunked\r\n";
-        assert!(headers.contains("X-Infection-Found:"));
-        assert!(headers.contains("Encapsulated: res-body=0"));
-        assert!(headers.contains("Transfer-Encoding: chunked"));
-    }
-
-    #[test]
-    fn continue_response_format() {
-        let response = "ICAP/1.0 100 Continue\r\n\r\n";
-        assert!(response.starts_with("ICAP/1.0 100 Continue"));
-        assert!(response.ends_with("\r\n\r\n"));
-    }
-
-    #[test]
-    fn preview_size_is_capped_by_max_body() {
+    fn preview_size_is_capped_by_configured_max() {
         let max_body = 1024;
         let preview_size = 2048usize;
-        let capped = preview_size.min(max_body);
-        assert_eq!(capped, 1024);
+        assert_eq!(preview_size.min(max_body), 1024);
     }
 
     #[test]
-    fn parse_connection_close() {
-        let header = "Connection: close";
-        let value = header.strip_prefix("Connection:").unwrap().trim();
-        assert!(value.eq_ignore_ascii_case("close"));
+    fn escape_header_value_quotes_are_escaped() {
+        assert_eq!(escape_header_value("a\"b\\c"), "a\\\"b\\\\c");
     }
 
     #[test]
-    fn parse_connection_keepalive() {
-        let header = "Connection: keep-alive";
-        let value = header.strip_prefix("Connection:").unwrap().trim();
-        assert!(!value.eq_ignore_ascii_case("close"));
+    fn escape_json_string_drops_control_chars() {
+        assert_eq!(escape_json_string("ok\n\"x\""), "ok\\\"x\\\"");
     }
 
     #[test]
-    fn threat_names_joined_correctly() {
-        let names = vec!["rule.a", "rule.b", "rule.c"];
-        let joined = names.join(", ");
-        assert_eq!(joined, "rule.a, rule.b, rule.c");
+    fn istag_is_dynamic() {
+        let state = state_with(Settings::default());
+        let tag = istag(&state);
+        assert!(tag.starts_with("zephyrscan-"));
+        assert!(tag.contains(env!("CARGO_PKG_VERSION")));
+        // The tag must change when the config changes (rule count / body size).
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 42;
+        let other = istag(&state_with(cfg));
+        assert_ne!(tag, other);
     }
 
+    // ── Protocol-level tests (real wire bytes / TCP round-trips) ─────────
+
+    fn state_with(cfg: Settings) -> AppState {
+        AppState::new(cfg, CacheManager::disabled())
+    }
+
+    /// Start a listener on an ephemeral port, returning its address and a
+    /// handle that can accept exactly one connection and run the ICAP server
+    /// on it.
+    async fn serve_one(state: AppState) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = handle_connection(stream, state).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    /// Read the full ICAP response from a client stream.
+    async fn read_response(stream: &mut TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut buf),
+        )
+        .await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Send a raw request to a one-shot server and return the full response.
+    async fn round_trip(state: AppState, request: &str) -> String {
+        let (addr, _h) = serve_one(state).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        read_response(&mut client).await
+    }
+
+    fn options_request() -> String {
+        "OPTIONS icap://localhost/service ICAP/1.0\r\n\
+         Host: localhost\r\n\
+         Connection: close\r\n\
+         \r\n"
+            .to_string()
+    }
+
+    /// Positive: OPTIONS advertises the service with a dynamic ISTag and
+    /// `Allow: 204`.
+    #[tokio::test]
+    async fn options_advertises_capabilities() {
+        let resp = round_trip(state_with(Settings::default()), &options_request()).await;
+        assert!(resp.starts_with("ICAP/1.0 200 OK"), "got: {resp}");
+        assert!(resp.contains("Allow: 204"), "got: {resp}");
+        assert!(resp.contains("Methods: RESPMOD, REQMOD"), "got: {resp}");
+        assert!(resp.contains("ISTag: \"zephyrscan-"), "got: {resp}");
+    }
+
+    /// Positive: a 204 response carries no body — no chunked framing and no
+    /// terminating chunk (RFC 3507 §4.3.3).
+    #[tokio::test]
+    async fn no_modification_response_has_no_body() {
+        let state = state_with(Settings::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            // Directly exercise the writer with a clean report.
+            let report = crate::pipeline::ScanReport::failed("t", "unused", 0);
+            let _ = write_no_modification_response(reader.get_mut(), &state, &report).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let resp = read_response(&mut client).await;
+        srv.await.unwrap();
+
+        assert!(resp.starts_with("ICAP/1.0 204"), "got: {resp}");
+        assert!(resp.contains("Encapsulated: null-body=0"), "got: {resp}");
+        assert!(
+            !resp.contains("Transfer-Encoding"),
+            "204 must not advertise a body, got: {resp}"
+        );
+        assert!(
+            !resp.contains("\r\n0\r\n\r\n"),
+            "204 must not emit a terminating chunk, got: {resp}"
+        );
+    }
+
+    /// Positive: a blocked response carries both `res-hdr` and `res-body`
+    /// encapsulation offsets and a `X-Infection-Found` header.
+    #[tokio::test]
+    async fn blocked_response_has_res_hdr_and_res_body() {
+        let state = state_with(Settings::default());
+        let report = blocking_report();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = write_blocked_response(reader.get_mut(), &state, &report).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let resp = read_response(&mut client).await;
+        srv.await.unwrap();
+
+        assert!(resp.starts_with("ICAP/1.0 403"), "got: {resp}");
+        assert!(resp.contains("X-Infection-Found:"), "got: {resp}");
+        assert!(
+            resp.contains("Encapsulated: res-hdr=0, res-body="),
+            "403 must encapsulate res-hdr, got: {resp}"
+        );
+        assert!(resp.contains("Transfer-Encoding: chunked"), "got: {resp}");
+    }
+
+    /// Positive: an unknown method gets 405 with an `Allow` header.
+    #[tokio::test]
+    async fn unknown_method_returns_405() {
+        let resp = round_trip(
+            state_with(Settings::default()),
+            "FOO icap://localhost/service ICAP/1.0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("ICAP/1.0 405"), "got: {resp}");
+        assert!(resp.contains("Allow:"), "got: {resp}");
+    }
+
+    /// Switch: when a client declares `Preview` and the preview is clean, the
+    /// server answers `100 Continue` then scans the full body (protocol-level
+    /// interaction, not a string assertion).
+    #[tokio::test]
+    async fn preview_miss_continues_then_scans() {
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 1024;
+        let state = state_with(cfg);
+
+        let req = "RESPMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Encapsulated: res-hdr=0, res-body=1\r\n\
+                   Preview: 8\r\n\
+                   Connection: close\r\n\
+                   \r\n\
+                   A\r\n\
+                   4\r\n\
+                   SAFE\r\n\
+                   0\r\n\r\n";
+        let resp = round_trip(state, req).await;
+        assert!(resp.starts_with("ICAP/1.0 100 Continue"), "got: {resp}");
+        // After the continue, the full clean body yields a 204.
+        assert!(resp.contains("ICAP/1.0 204"), "got: {resp}");
+    }
+
+    /// Boundary: a malformed request line (missing method) is rejected with a
+    /// 4xx rather than crashing the connection handler.
+    #[tokio::test]
+    async fn malformed_request_is_rejected() {
+        let resp = round_trip(state_with(Settings::default()), "garbage\r\n\r\n").await;
+        // Either 405 (unknown method) or 400 — never a hang or panic.
+        assert!(
+            resp.starts_with("ICAP/1.0 4"),
+            "expected a 4xx rejection, got: {resp}"
+        );
+    }
+
+    /// Boundary: the encapsulated `res-hdr` offset must point past the header
+    /// block (body offset == header length).
     #[test]
-    fn empty_threat_names_fallback() {
-        let names: Vec<&str> = vec![];
-        let result = if names.is_empty() {
-            "Unknown Threat".to_string()
-        } else {
-            names.join(", ")
-        };
-        assert_eq!(result, "Unknown Threat");
+    fn blocked_encapsulation_offsets_are_consistent() {
+        let report = blocking_report();
+        let (encapsulated, header) = build_blocked_encapsulation(&report);
+        let body_offset: usize = header.rsplit_once('=').unwrap().1.trim().parse().unwrap();
+        // The bytes at the body offset must start the HTTP response body, and
+        // everything before it must end with the blank line terminating headers.
+        assert!(encapsulated[..body_offset].ends_with(b"\r\n\r\n"));
+        assert!(encapsulated.len() > body_offset);
+    }
+
+    fn blocking_report() -> crate::pipeline::ScanReport {
+        use crate::pipeline::{Engine, Finding, ScanReport, Severity, Verdict};
+        ScanReport {
+            id: "icap-test".into(),
+            verdict: Verdict::Malicious,
+            score: 0.95,
+            findings: vec![Finding::new(
+                Engine::Rule,
+                "test.rule",
+                Severity::Critical,
+                "blocked",
+            )],
+            elapsed_ms: 1,
+            cached: false,
+        }
     }
 }
