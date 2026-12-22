@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod icap;
+pub mod tasks;
 
 use std::sync::Arc;
 
@@ -17,6 +18,8 @@ pub struct AppState {
     /// Report database. `None` when reporting is disabled or no persistence
     /// store is configured — recording is then a no-op.
     pub report_store: Option<Arc<ReportStore>>,
+    /// Registry of asynchronous scan tasks.
+    pub task_store: tasks::TaskStore,
 }
 
 impl AppState {
@@ -25,6 +28,7 @@ impl AppState {
             settings: Arc::new(settings),
             cache: Arc::new(cache),
             report_store: None,
+            task_store: tasks::TaskStore::new(std::time::Duration::from_secs(300)),
         }
     }
 

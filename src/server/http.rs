@@ -11,7 +11,7 @@
 //! | GET    | `/api/v1/report/trend`  | Trend data (requires enable)             |
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,6 +35,10 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/scan", post(scan))
+        .route("/api/v1/scan/async", post(scan_async))
+        .route("/api/v1/scan/async/{id}", get(scan_async_status))
+        .route("/api/v1/scan/batch", post(scan_batch))
+        .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/rules/reload", post(rules_reload))
         .route("/api/v1/rules/rollback", post(rules_rollback))
         .route("/api/v1/rules/redo", post(rules_redo));
@@ -310,6 +314,205 @@ async fn scan(
         .await;
 
     Json(report).into_response()
+}
+
+// ─── Async task API & batch (P1-5) ────────────────────────────────────
+
+/// Submit a payload for asynchronous scanning.
+///
+/// Returns `202 Accepted` with the task id; poll `GET /api/v1/scan/async/{id}`
+/// for the result. Identical payloads are not re-scanned (cache dedup).
+async fn scan_async(
+    State(state): State<AppState>,
+    Json(req): Json<crate::server::tasks::AsyncScanRequest>,
+) -> impl IntoResponse {
+    // Reject an empty body up front.
+    if req.body_b64.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "body_b64 is required" })),
+        )
+            .into_response();
+    }
+
+    let cfg = std::sync::Arc::new(state.settings.scan.clone());
+    let id = crate::server::tasks::submit(&state.task_store, &state, &cfg, req).await;
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "task_id": id, "status": "pending" })),
+    )
+        .into_response()
+}
+
+/// Query an asynchronous scan task's status and result.
+async fn scan_async_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.task_store.get(&id).await {
+        Some(task) => (StatusCode::OK, Json(task)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "task not found", "task_id": id })),
+        )
+            .into_response(),
+    }
+}
+
+/// Scan a batch of payloads, returning one result per item in request order.
+///
+/// Each item is scanned independently (with cache dedup); a malformed item
+/// yields an error for that slot without failing the whole batch.
+async fn scan_batch(
+    State(state): State<AppState>,
+    Json(req): Json<crate::server::tasks::BatchScanRequest>,
+) -> impl IntoResponse {
+    if req.items.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "items must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.items.len() > crate::server::tasks::MAX_BATCH_ITEMS {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "batch too large",
+                "max_items": crate::server::tasks::MAX_BATCH_ITEMS
+            })),
+        )
+            .into_response();
+    }
+
+    let results = crate::server::tasks::scan_batch(&state, &state.settings.scan, &req.items).await;
+    (StatusCode::OK, Json(json!({ "results": results }))).into_response()
+}
+
+/// OpenAPI 3.0 description of the scan API.
+async fn openapi() -> impl IntoResponse {
+    (StatusCode::OK, Json(openapi_spec())).into_response()
+}
+
+/// The OpenAPI 3.0 specification document.
+fn openapi_spec() -> serde_json::Value {
+    json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "ZephyrScan Scan API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Content security scanning engine (HTTP + async tasks)."
+        },
+        "paths": {
+            "/health": { "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } },
+            "/api/v1/status": { "get": { "summary": "Engine status", "responses": { "200": { "description": "OK" } } } },
+            "/api/v1/scan": {
+                "post": {
+                    "summary": "Scan a raw payload (inline result)",
+                    "requestBody": { "content": { "*/*": {} } },
+                    "responses": {
+                        "200": { "description": "Scan report", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ScanReport" } } } },
+                        "400": { "description": "Body stream read error" },
+                        "413": { "description": "Payload exceeds max_body_bytes" }
+                    }
+                }
+            },
+            "/api/v1/scan/async": {
+                "post": {
+                    "summary": "Submit a payload for asynchronous scanning",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AsyncScanRequest" } } }
+                    },
+                    "responses": {
+                        "202": { "description": "Task accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TaskAccepted" } } } },
+                        "400": { "description": "Missing body_b64" }
+                    }
+                }
+            },
+            "/api/v1/scan/async/{id}": {
+                "get": {
+                    "summary": "Query async task status and result",
+                    "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ],
+                    "responses": {
+                        "200": { "description": "Task status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Task" } } } },
+                        "404": { "description": "Unknown task" }
+                    }
+                }
+            },
+            "/api/v1/scan/batch": {
+                "post": {
+                    "summary": "Scan a batch of payloads",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BatchScanRequest" } } }
+                    },
+                    "responses": {
+                        "200": { "description": "Per-item results" },
+                        "400": { "description": "Empty batch" },
+                        "413": { "description": "Batch too large" }
+                    }
+                }
+            },
+            "/api/v1/rules/reload": { "post": { "summary": "Hot-reload YARA rules", "responses": { "200": { "description": "OK" } } } },
+            "/api/v1/rules/rollback": { "post": { "summary": "Roll back to the previous rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to roll back" } } } },
+            "/api/v1/rules/redo": { "post": { "summary": "Re-apply a rolled-back rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to redo" } } } },
+            "/api/v1/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OK" } } } }
+        },
+        "components": {
+            "schemas": {
+                "AsyncScanRequest": {
+                    "type": "object",
+                    "required": ["body_b64"],
+                    "properties": {
+                        "body_b64": { "type": "string", "description": "Base64-encoded payload" },
+                        "content_type": { "type": "string" },
+                        "callback_url": { "type": "string", "description": "Optional result callback" }
+                    }
+                },
+                "BatchScanRequest": {
+                    "type": "object",
+                    "required": ["items"],
+                    "properties": {
+                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/BatchItem" } }
+                    }
+                },
+                "BatchItem": {
+                    "type": "object",
+                    "properties": {
+                        "body_b64": { "type": "string" },
+                        "content_type": { "type": "string" }
+                    }
+                },
+                "TaskAccepted": {
+                    "type": "object",
+                    "properties": { "task_id": { "type": "string" }, "status": { "type": "string" } }
+                },
+                "Task": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "status": { "type": "string", "enum": ["pending", "running", "completed", "failed"] },
+                        "report": { "$ref": "#/components/schemas/ScanReport" },
+                        "error": { "type": "string" }
+                    }
+                },
+                "ScanReport": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "verdict": { "type": "string", "enum": ["clean", "suspicious", "malicious", "error"] },
+                        "score": { "type": "number" },
+                        "findings": { "type": "array", "items": { "type": "object" } },
+                        "action": { "type": "string", "enum": ["allow", "monitor", "quarantine", "block"] },
+                        "shadowed": { "type": "boolean" },
+                        "cached": { "type": "boolean" }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Outcome of a streaming body read.
@@ -712,6 +915,180 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // ── Async task API & batch (P1-5) ───────────────────────────────────
+
+    fn json_request(uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn json_body(res: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Positive: submitting an async task returns 202 with a task id, and
+    /// polling eventually yields a completed report.
+    #[tokio::test]
+    async fn async_scan_submit_then_poll_completes() {
+        let app = app();
+        let submit = app
+            .clone()
+            .oneshot(json_request(
+                "/api/v1/scan/async",
+                json!({ "body_b64": base64_of("<patient><name>ok</name></patient>") }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(submit.status(), StatusCode::ACCEPTED);
+        let accepted = json_body(submit).await;
+        let task_id = accepted["task_id"].as_str().unwrap().to_string();
+
+        // Poll until the task completes (bounded).
+        let mut done = false;
+        for _ in 0..50 {
+            let status = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/scan/async/{task_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status.status(), StatusCode::OK);
+            let task = json_body(status).await;
+            if task["status"] == "completed" {
+                assert!(
+                    task["report"].is_object(),
+                    "completed task should carry a report"
+                );
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done, "async task should complete");
+    }
+
+    /// Negative: polling an unknown task id yields 404.
+    #[tokio::test]
+    async fn async_scan_unknown_task_is_404() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/scan/async/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Boundary: an async submit with an empty body is rejected with 400.
+    #[tokio::test]
+    async fn async_scan_empty_body_is_400() {
+        let res = app()
+            .oneshot(json_request(
+                "/api/v1/scan/async",
+                json!({ "body_b64": "" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Positive: a batch returns one result per item, in order.
+    #[tokio::test]
+    async fn batch_scan_returns_per_item_results() {
+        let res = app()
+            .oneshot(json_request(
+                "/api/v1/scan/batch",
+                json!({
+                    "items": [
+                        { "body_b64": base64_of("<patient><name>ok</name></patient>") },
+                        { "body_b64": base64_of("<doc><script>alert(1)</script></doc>") }
+                    ]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["index"], 0);
+        assert_eq!(results[1]["index"], 1);
+        // The clean item has a report; the script item is blocking.
+        assert!(results[0]["result"]["report"].is_object());
+        assert_eq!(results[1]["result"]["report"]["verdict"], "malicious");
+    }
+
+    /// Boundary: an empty batch is rejected with 400.
+    #[tokio::test]
+    async fn batch_scan_empty_is_400() {
+        let res = app()
+            .oneshot(json_request("/api/v1/scan/batch", json!({ "items": [] })))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Positive: the OpenAPI spec endpoint returns a valid document.
+    #[tokio::test]
+    async fn openapi_spec_is_served() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let spec = json_body(res).await;
+        assert_eq!(spec["openapi"], "3.0.3");
+        assert!(spec["paths"]["/api/v1/scan/async"].is_object());
+    }
+
+    /// Base64-encode a string (test helper, uses the pipeline decoder's twin).
+    fn base64_of(s: &str) -> String {
+        // Encode using a tiny standard-alphabet encoder.
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let input = s.as_bytes();
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                T[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 
     /// Build a scan request for the concurrency tests.

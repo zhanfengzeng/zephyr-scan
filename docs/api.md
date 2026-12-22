@@ -95,6 +95,95 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   --data-binary @sample.xml | jq
 ```
 
+### `POST /api/v1/scan/async`
+
+Submit a payload for **asynchronous** scanning. Returns `202 Accepted` with a
+`task_id`; poll the status endpoint for the result. Suitable for large payloads
+or slow L3 (sandbox/LLM) analysis.
+
+**Request** (`application/json`)
+
+```json
+{
+  "body_b64": "PHBhdGllbnQ+...",
+  "content_type": "application/xml",
+  "callback_url": "https://caller.example/hook"
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `body_b64` | yes | Base64-encoded payload |
+| `content_type` | no | Caller-declared content type |
+| `callback_url` | no | URL the finished result is POSTed to (best-effort) |
+
+**Response** (`202 Accepted`)
+
+```json
+{ "task_id": "abc123", "status": "pending" }
+```
+
+Identical payloads are **not re-scanned**: the task runner consults the cache
+first (keyed by payload SHA-256) and reuses a cached report when present.
+
+### `GET /api/v1/scan/async/{id}`
+
+Query an asynchronous task.
+
+| Status | Meaning |
+|---|---|
+| `pending` | Accepted, not yet started |
+| `running` | Executing |
+| `completed` | Done — `report` holds the result |
+| `failed` | Terminal error — `error` holds the message |
+
+```json
+{
+  "id": "abc123",
+  "status": "completed",
+  "report": { "verdict": "clean", "score": 0.0, "action": "allow", "shadowed": false }
+}
+```
+
+Returns `404` for an unknown or expired task.
+
+### `POST /api/v1/scan/batch`
+
+Scan multiple payloads in one request, returning one result per item in order.
+Each item is scanned independently (with cache dedup); a malformed item yields
+an error for that slot without failing the whole batch.
+
+**Request** (`application/json`)
+
+```json
+{
+  "items": [
+    { "body_b64": "PHBhdGllbnQ+...", "content_type": "application/xml" },
+    { "body_b64": "PGRvYz4..." }
+  ]
+}
+```
+
+**Response** (`200 OK`)
+
+```json
+{
+  "results": [
+    { "index": 0, "result": { "report": { "verdict": "clean" } } },
+    { "index": 1, "result": { "error": "invalid base64 body" } }
+  ]
+}
+```
+
+| Code | Meaning |
+|---|---|
+| `400` | Empty batch |
+| `413` | Batch exceeds 100 items |
+
+### `GET /api/v1/openapi.json`
+
+OpenAPI 3.0 description of the HTTP scan API.
+
 ### `POST /api/v1/rules/reload`
 
 Hot-reload YARA rules. Recompiles all `.yar` files from `scan.rules_dir`. On compilation failure the old engine is preserved unchanged — an update must never weaken existing protection.

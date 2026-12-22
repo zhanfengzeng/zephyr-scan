@@ -240,7 +240,7 @@ fn longest_run<F: Fn(u8) -> bool>(input: &[u8], pred: F) -> &[u8] {
 /// both `/` and `_` for 63, and ignores whitespace. Invalid characters make the
 /// whole decode fail (returns `None`) so a non-base64 run never produces a
 /// misleading view.
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),

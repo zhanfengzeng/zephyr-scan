@@ -575,6 +575,11 @@ pub async fn run_deep(
     report
 }
 
+/// Public entry to the correlation-id generator (used by the async task API).
+pub fn new_id() -> String {
+    uuid_v4()
+}
+
 /// Minimal unique-id generator. Avoids pulling in `uuid` for a correlation
 /// id that only needs to be unique within a process.
 fn uuid_v4() -> String {

@@ -29,8 +29,9 @@ zephyr-scan/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 8 HTTP API tests
-│       └── icap.rs               # 15 ICAP protocol tests
+│       ├── http.rs               # 18 HTTP API tests
+│       ├── icap.rs               # 15 ICAP protocol tests
+│       └── tasks.rs              # 4 async task registry tests
 │
 └── tests/                        # Integration tests
     ├── test_parser.rs            # 34 end-to-end pipeline tests
@@ -51,7 +52,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 326; integration tests = 34 + 15 = 49.
+**Measured totals:** unit (lib) tests = 336; integration tests = 34 + 15 = 49.
 
 ## Test Coverage
 
@@ -80,8 +81,9 @@ zephyr-scan/
 | `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 8 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline |
+| `http.rs` | 18 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
+| `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 
 ### Integration Tests
 
