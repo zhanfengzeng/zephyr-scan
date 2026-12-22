@@ -267,9 +267,7 @@ impl HttpSandboxClient {
     /// Create a new HTTP sandbox client.
     pub fn new(cfg: &SandboxConfig) -> Result<Self> {
         if cfg.endpoint.is_empty() {
-            return Err(Error::Other(anyhow::anyhow!(
-                "sandbox endpoint is empty"
-            )));
+            return Err(Error::Other(anyhow::anyhow!("sandbox endpoint is empty")));
         }
 
         let client = reqwest::Client::builder()
@@ -366,7 +364,11 @@ impl HttpSandboxClient {
                     return body
                         .get("task_id")
                         .or_else(|| body.get("webid"))
-                        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| Some(v.to_string())))
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| Some(v.to_string()))
+                        })
                         .ok_or_else(|| {
                             Error::Other(anyhow::anyhow!("sandbox submit response missing task id"))
                         });
@@ -668,7 +670,10 @@ fn parse_joe_report(v: &serde_json::Value, task_id: &str) -> Result<SandboxRepor
 
     let mut behaviors = Vec::new();
     for (key, severity) in [("malware", "high"), ("suspicious", "medium")] {
-        if let Some(items) = v.pointer(&format!("/behavior/{key}")).and_then(serde_json::Value::as_array) {
+        if let Some(items) = v
+            .pointer(&format!("/behavior/{key}"))
+            .and_then(serde_json::Value::as_array)
+        {
             for item in items.iter().filter_map(serde_json::Value::as_str) {
                 behaviors.push(BehaviorIndicator {
                     category: key.to_string(),
@@ -695,7 +700,9 @@ fn parse_joe_report(v: &serde_json::Value, task_id: &str) -> Result<SandboxRepor
 
 /// Parse `behavior.summary` (category → list of observed actions).
 fn parse_behavior_summary(v: &serde_json::Value) -> Vec<BehaviorIndicator> {
-    let Some(summary) = v.pointer("/behavior/summary").and_then(serde_json::Value::as_object)
+    let Some(summary) = v
+        .pointer("/behavior/summary")
+        .and_then(serde_json::Value::as_object)
     else {
         return Vec::new();
     };
@@ -733,7 +740,10 @@ fn parse_behavior_summary(v: &serde_json::Value) -> Vec<BehaviorIndicator> {
 fn parse_network(v: &serde_json::Value) -> Vec<NetworkActivity> {
     let mut out = Vec::new();
 
-    if let Some(dns) = v.pointer("/network/dns").and_then(serde_json::Value::as_array) {
+    if let Some(dns) = v
+        .pointer("/network/dns")
+        .and_then(serde_json::Value::as_array)
+    {
         for entry in dns {
             let request = entry
                 .get("request")
@@ -751,7 +761,10 @@ fn parse_network(v: &serde_json::Value) -> Vec<NetworkActivity> {
         }
     }
 
-    if let Some(http) = v.pointer("/network/http").and_then(serde_json::Value::as_array) {
+    if let Some(http) = v
+        .pointer("/network/http")
+        .and_then(serde_json::Value::as_array)
+    {
         for entry in http {
             let host = entry
                 .get("host")
@@ -779,7 +792,10 @@ fn parse_network(v: &serde_json::Value) -> Vec<NetworkActivity> {
 /// Parse observed file system activity (action → paths).
 fn parse_filesystem(v: &serde_json::Value) -> Vec<FileActivity> {
     let mut out = Vec::new();
-    let Some(files) = v.pointer("/behavior/files").and_then(serde_json::Value::as_object) else {
+    let Some(files) = v
+        .pointer("/behavior/files")
+        .and_then(serde_json::Value::as_object)
+    else {
         return out;
     };
 
@@ -802,7 +818,9 @@ fn parse_filesystem(v: &serde_json::Value) -> Vec<FileActivity> {
 /// `behavior.summary` categories containing "registry".
 fn parse_registry(v: &serde_json::Value) -> Vec<RegistryActivity> {
     let mut out = Vec::new();
-    let Some(summary) = v.pointer("/behavior/summary").and_then(serde_json::Value::as_object)
+    let Some(summary) = v
+        .pointer("/behavior/summary")
+        .and_then(serde_json::Value::as_object)
     else {
         return out;
     };
@@ -959,11 +977,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Poll every pending task once. Extracted from the poller loop so tests can
 /// drive it directly.
-pub async fn poll_once(
-    sandbox: &dyn SandboxAnalyzer,
-    cache: &CacheManager,
-    task_ttl: Duration,
-) {
+pub async fn poll_once(sandbox: &dyn SandboxAnalyzer, cache: &CacheManager, task_ttl: Duration) {
     let task_ids: Vec<String> = {
         let Some(tasks) = PENDING_TASKS.get() else {
             return;
@@ -1072,11 +1086,7 @@ fn merge_findings(
 }
 
 /// Record a sandbox failure against the original report and re-fuse.
-fn merge_failure(
-    task: &PendingTask,
-    rule_id: &str,
-    message: &str,
-) -> crate::pipeline::ScanReport {
+fn merge_failure(task: &PendingTask, rule_id: &str, message: &str) -> crate::pipeline::ScanReport {
     let mut report = task.scan_report.clone();
     report.findings.push(Finding::new(
         Engine::Sandbox,
@@ -1284,7 +1294,10 @@ mod tests {
             task_id: "123".to_string(),
         };
         let findings = to_findings(&report);
-        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("persistence")).unwrap();
+        let behavior_finding = findings
+            .iter()
+            .find(|f| f.rule_id.contains("persistence"))
+            .unwrap();
         assert_eq!(behavior_finding.severity, Severity::Critical);
 
         // medium → Warn
@@ -1304,7 +1317,10 @@ mod tests {
             task_id: "123".to_string(),
         };
         let findings = to_findings(&report);
-        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("evasion")).unwrap();
+        let behavior_finding = findings
+            .iter()
+            .find(|f| f.rule_id.contains("evasion"))
+            .unwrap();
         assert_eq!(behavior_finding.severity, Severity::Warn);
 
         // low → Info
@@ -1324,7 +1340,10 @@ mod tests {
             task_id: "123".to_string(),
         };
         let findings = to_findings(&report);
-        let behavior_finding = findings.iter().find(|f| f.rule_id.contains("collection")).unwrap();
+        let behavior_finding = findings
+            .iter()
+            .find(|f| f.rule_id.contains("collection"))
+            .unwrap();
         assert_eq!(behavior_finding.severity, Severity::Info);
     }
 
@@ -1364,7 +1383,10 @@ mod tests {
             .behaviors
             .iter()
             .any(|b| b.category == "executes_commands" && b.severity == "high"));
-        assert!(report.behaviors.iter().any(|b| b.category == "registry_written"));
+        assert!(report
+            .behaviors
+            .iter()
+            .any(|b| b.category == "registry_written"));
         assert!(report
             .network
             .iter()
@@ -1474,9 +1496,9 @@ mod tests {
             Ok(self.state)
         }
         async fn get_report(&self, task_id: &str) -> Result<SandboxReport> {
-            self.report.clone().ok_or_else(|| {
-                Error::Other(anyhow::anyhow!("report fetch failed for {task_id}"))
-            })
+            self.report
+                .clone()
+                .ok_or_else(|| Error::Other(anyhow::anyhow!("report fetch failed for {task_id}")))
         }
         fn backend_name(&self) -> &str {
             "mock"
