@@ -99,12 +99,16 @@ async fn main() -> Result<()> {
     // Load YARA rule corpus. A corpus that fails to compile is a deployment
     // error — fail loudly rather than silently running with weaker rules.
     if settings.scan.rules_enabled {
+        let scan_timeout =
+            zephyr_scan::pipeline::rules::timeout_from_ms(settings.scan.rules_scan_timeout_ms);
         match zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir) {
             Ok(engine) => {
+                let engine = engine.with_scan_timeout(scan_timeout);
                 tracing::info!(
                     rules = engine.rule_count(),
                     files = engine.sources().len(),
                     dir = %settings.scan.rules_dir.display(),
+                    scan_timeout_ms = settings.scan.rules_scan_timeout_ms,
                     "yara-x rule engine loaded"
                 );
                 zephyr_scan::pipeline::rules::init_global(engine)?;
@@ -125,10 +129,7 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 rules_hot_reload_task(rules_dir, interval).await;
             });
-            tracing::info!(
-                interval_secs = interval,
-                "YARA rules hot-reload enabled"
-            );
+            tracing::info!(interval_secs = interval, "YARA rules hot-reload enabled");
         }
     }
 
@@ -179,6 +180,34 @@ async fn main() -> Result<()> {
     }
 
     let state = AppState::new(settings.clone(), cache);
+
+    // Report store. Reuses the persistence connection; absent when reporting
+    // is disabled or no persistence store is configured.
+    let state = {
+        let store = if settings.report.enabled {
+            match &settings.cache.persistence {
+                Some(p) => match zephyr_scan::report::store::ReportStore::connect(&p.url).await {
+                    Ok(s) => {
+                        tracing::info!("report store connected");
+                        Some(std::sync::Arc::new(s))
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "report store unavailable; scan metadata will not be recorded");
+                        None
+                    }
+                },
+                None => {
+                    tracing::warn!(
+                        "report.enabled=true but cache.persistence is not configured; scan metadata will not be recorded"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        state.with_report_store(store)
+    };
 
     // Start sandbox background poller if enabled. Pending tasks that outlive
     // the configured timeout are expired with a warning finding.
@@ -237,10 +266,7 @@ async fn rules_hot_reload_task(rules_dir: PathBuf, interval_secs: u64) {
             );
             match zephyr_scan::pipeline::rules::reload_global(&rules_dir) {
                 Ok(count) => {
-                    tracing::info!(
-                        rules = count,
-                        "YARA rules hot-reloaded"
-                    );
+                    tracing::info!(rules = count, "YARA rules hot-reloaded");
                     last_modified = current_modified;
                 }
                 Err(err) => {
