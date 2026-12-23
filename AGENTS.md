@@ -110,6 +110,7 @@ See `docs/testing.md` for details.
 | `docs/api.md` | HTTP/ICAP API reference |
 | `docs/deployment.md` | Deployment guide |
 | `docs/testing.md` | Testing documentation |
+| `docs/supply-chain.md` | SBOM and robustness regression |
 | `.skills/` | AI agent skill definitions |
 
 ## Environment Constraints

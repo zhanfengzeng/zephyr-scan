@@ -41,6 +41,19 @@ jobs:
       - name: Test
         run: cargo test --verbose
 
+      - name: Robustness regression (fuzz-style no-panic baseline)
+        run: cargo test --test test_robustness --verbose
+
+      - name: Generate SBOM (CycloneDX)
+        run: python3 scripts/generate_sbom.py --output sbom.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest

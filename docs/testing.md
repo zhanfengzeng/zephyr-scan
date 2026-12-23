@@ -38,6 +38,7 @@ zephyr-scan/
 └── tests/                        # Integration tests
     ├── test_parser.rs            # 34 end-to-end pipeline tests
     ├── test_rules.rs             # 15 rule engine integration tests
+    ├── test_robustness.rs        # 7 fuzz-style no-panic robustness tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
         │   ├── adt_a01.hl7       # HL7 ADT^A01 event message
@@ -54,7 +55,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 346; integration tests = 34 + 15 = 49.
+**Measured totals:** unit (lib) tests = 346; integration tests = 34 + 15 + 7 = 56.
 
 ## Test Coverage
 
@@ -95,6 +96,7 @@ zephyr-scan/
 |---|---|---|
 | `test_parser.rs` | 34 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements, decode layer, IOC matching |
 | `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
+| `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 
 ## Test Sample Descriptions
 
