@@ -216,17 +216,30 @@ async fn main() -> Result<()> {
         state.with_report_store(store)
     };
 
+    // SIEM export. The background task owns the socket and drains a bounded
+    // queue; a slow or unreachable collector drops events rather than
+    // stalling the scan path. No-op unless siem.enabled = true.
+    zephyr_scan::util::siem::start(settings.siem.clone());
+
+    if settings.slo.enabled {
+        tracing::info!(
+            latency_p99_ms = settings.slo.latency_p99_ms,
+            max_error_rate = settings.slo.max_error_rate,
+            max_block_rate = settings.slo.max_block_rate,
+            window = settings.slo.window,
+            "SLO alerting enabled"
+        );
+    }
+
     // Start sandbox background poller if enabled. Pending tasks that outlive
     // the configured timeout are expired with a warning finding.
-    if settings.sandbox.enabled {
-        if zephyr_scan::pipeline::sandbox::global().is_some() {
-            let cache_clone = state.cache.clone();
-            let task_ttl = std::time::Duration::from_secs(settings.sandbox.timeout_secs);
-            tokio::spawn(async move {
-                zephyr_scan::pipeline::sandbox::start_poller(cache_clone, task_ttl).await;
-            });
-            tracing::info!("sandbox poller started");
-        }
+    if settings.sandbox.enabled && zephyr_scan::pipeline::sandbox::global().is_some() {
+        let cache_clone = state.cache.clone();
+        let task_ttl = std::time::Duration::from_secs(settings.sandbox.timeout_secs);
+        tokio::spawn(async move {
+            zephyr_scan::pipeline::sandbox::start_poller(cache_clone, task_ttl).await;
+        });
+        tracing::info!("sandbox poller started");
     }
 
     // ICAP runs as a background task; if it dies the process keeps serving

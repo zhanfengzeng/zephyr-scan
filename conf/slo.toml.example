@@ -1,0 +1,87 @@
+# =============================================================================
+#  ZephyrScan — SLO Alerting
+# =============================================================================
+#
+#  Metrics tell you what happened. An SLO tells you whether that was
+#  acceptable. This module watches a bounded sliding window of recent scans
+#  and raises an alert when a service-level objective is breached.
+#
+#  Objectives
+#  ----------
+#    latency    — p99 scan latency above `latency_p99_ms`
+#    error_rate — fraction of scans ending in Verdict::Error above
+#                 `max_error_rate`. Errors mean the engine could not vouch for
+#                 the payload at all, which in a fail-closed gateway is also an
+#                 availability problem.
+#    block_rate — fraction of blocked scans above `max_block_rate`. A sudden
+#                 jump means either an attack in progress, or a rule set that
+#                 has started false-positive on ordinary traffic.
+#
+#  Behaviour
+#  ---------
+#    - Alerts are OBSERVABILITY ONLY. A breach never changes a verdict, an
+#      action, or a response.
+#    - Nothing is evaluated below `min_samples`, so a cold start cannot page
+#      anyone on three requests.
+#    - Each alert kind has its own cooldown, so a sustained breach produces
+#      one alert per cooldown period instead of one per scan.
+#    - Alerts are logged on the `slo` target, counted on /metrics as
+#      zephyrscan_slo_alerts_total, emitted on the `audit` target, and — when
+#      SIEM export is enabled — forwarded to the collector.
+#
+#  Why not just use the Prometheus histogram?
+#  -----------------------------------------
+#  The histogram on /metrics is cumulative since process start and bucketed,
+#  so it cannot answer "what is p99 right now". SLO evaluation keeps its own
+#  fixed-size ring of the most recent `window` scans and computes p99 from it
+#  exactly. The ring is bounded, so it cannot grow without limit.
+# =============================================================================
+
+[slo]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+enabled = false
+
+# Latency objective: maximum acceptable p99 scan latency
+#   Type:    Integer (milliseconds)
+#   Default: 1000
+#   Range:   0 disables the latency objective
+#   Note:    Cached scans are fast; a sustained breach here usually means a
+#            rule set has grown expensive, or AI inference is timing out.
+latency_p99_ms = 1000
+
+# Error-rate objective: maximum fraction of scans ending in Verdict::Error
+#   Type:    Float, 0.0 ~ 1.0
+#   Default: 0.01 (1%)
+#   Range:   0.0 disables the error-rate objective
+max_error_rate = 0.01
+
+# Block-rate objective: maximum fraction of scans ending in a block
+#   Type:    Float, 0.0 ~ 1.0
+#   Default: 0.5 (50%)
+#   Range:   0.0 disables the block-rate objective
+#   Note:    Tune to your traffic. A clean integration gateway should sit far
+#            below this; if it trips, either you are under attack or a rule
+#            has started firing on legitimate documents.
+max_block_rate = 0.5
+
+# Minimum observations before any objective is evaluated
+#   Type:    Integer
+#   Default: 100
+#   Note:    Guards against alerting on a cold, statistically meaningless
+#            window right after a restart.
+min_samples = 100
+
+# Sliding window size (number of most recent scans)
+#   Type:    Integer
+#   Default: 512
+#   Note:    Bounded memory. Larger windows are more stable but slower to
+#            reflect a change in behaviour.
+window = 512
+
+# Cooldown between two alerts of the same kind
+#   Type:    Integer (seconds)
+#   Default: 300 (5 minutes)
+cooldown_secs = 300

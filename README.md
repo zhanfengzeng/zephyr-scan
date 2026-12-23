@@ -36,6 +36,8 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🧼 Disarm and reconstruct (CDR)** — strip scripts, macros, XXE and PDF actions, then deliver the rebuilt copy only if it re-scans clean
 - **⚡ Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
 - **🔥 Hot-reload** — update YARA rules at runtime without restarting
+- **📡 SIEM native** — CEF, LEEF and RFC 5424 Syslog export over UDP/TCP, on a bounded queue so a dead collector can never stall a scan
+- **📈 SLO alerting** — p99 latency, error-rate and block-rate objectives with cooldown and no cold-start paging
 
 ## 🧬 Detection Layers
 

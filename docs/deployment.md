@@ -51,6 +51,8 @@ Config is layered — built-in defaults, TOML file, environment variables. For t
 | `scan.max_body_bytes` | As low as traffic allows | Caps worst-case memory usage |
 | `server.max_concurrency` | Set per CPU core count | Prevents queue collapse under load |
 | `cdr.enabled` | `false` unless deliberately wanted | CDR changes the bytes a recipient receives |
+| `siem.enabled` | `true` in production, with `min_severity` set | Gets verdicts into the SIEM without exporting every clean scan |
+| `slo.enabled` | `true` in production | Turns metrics into alerts instead of dashboards nobody watches |
 
 ### Enabling CDR (content disarm and reconstruction)
 
@@ -83,6 +85,69 @@ Operational notes:
 - **CDR is not wired into ICAP yet.** It is reachable only through
   `POST /api/v1/scan/cdr`; ICAP REQMOD/RESPMOD still blocks or passes whole
   payloads.
+
+## SIEM Export
+
+Ships one structured event per completed scan to a SIEM collector. Off by
+default — it sends scan metadata off-box, which is a deliberate decision. See
+`conf/siem.toml.example`.
+
+```toml
+# conf/siem.toml
+[siem]
+enabled = true
+format = "cef"              # or "leef" (QRadar) / "syslog" (RFC 5424)
+transport = "udp"           # or "tcp"
+addr = "siem.internal:514"
+min_severity = 4            # skip clean scans, keep SIEM volume down
+```
+
+What to expect in production:
+
+- **The scanner cannot be taken down by your SIEM.** Events go through a
+  bounded queue drained by a background task. If the collector is slow or
+  down, events are dropped and counted — scans are never blocked and verdicts
+  are never affected. Watch `zephyrscan_siem_events_total{outcome="dropped"}`;
+  a non-zero and climbing value means you are losing visibility, not traffic.
+- **No payload bytes leave the box.** Only ids, sizes, verdicts, actions,
+  scores and rule ids — the same fields as the JSON audit stream.
+- **Use `min_severity` to control volume.** `0` exports every scan including
+  clean ones, which on a busy gateway is a lot of events and, on licensed
+  SIEMs, a lot of money. `4` or `8` keeps only actionable events.
+- **Prefer UDP for syslog, TCP when you need delivery guarantees.** TCP
+  reconnects automatically if the collector restarts.
+
+## SLO Alerting
+
+Evaluates latency, error-rate and block-rate objectives over a bounded sliding
+window of recent scans. Off by default. See `conf/slo.toml.example`.
+
+```toml
+# conf/slo.toml
+[slo]
+enabled = true
+latency_p99_ms = 1000
+max_error_rate = 0.01      # 1% of scans ending in Verdict::Error
+max_block_rate = 0.5       # >50% blocked = attack, or a bad rule
+min_samples = 100          # no evaluation on a cold window
+window = 512
+cooldown_secs = 300
+```
+
+Operational notes:
+
+- **Alerts are observability only.** A breach never changes a verdict, an
+  action, or a response.
+- **`error_rate` deserves the tightest target.** In a fail-closed gateway a
+  rising error rate is both a correctness signal and an availability problem,
+  since errors block.
+- **`block_rate` is a policy alarm, not a threat alarm by itself.** A jump
+  means either an attack in progress or a rule set that has begun
+  false-positive on legitimate traffic. Check the rule ids in the audit stream
+  before assuming either.
+- **Wire `zephyrscan_slo_alerts_total` into your alertmanager** alongside the
+  `slo` log target, and set `min_samples` high enough that a restart does not
+  page anyone.
 
 ## Signatures Repository
 

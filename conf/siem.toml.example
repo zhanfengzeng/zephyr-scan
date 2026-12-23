@@ -1,0 +1,88 @@
+# =============================================================================
+#  ZephyrScan — SIEM Export
+# =============================================================================
+#
+#  Ships one structured event per completed scan to a SIEM collector, in a
+#  format the collector already understands.
+#
+#  What is sent
+#  ------------
+#  The same fields as the JSON audit event: scan id, source (icap/http),
+#  format, verdict, action, shadowed flag, score, finding count, rule ids,
+#  body size, cache hit, and latency. **Payload bytes are never sent** — the
+#  no-payload-in-logs invariant applies to SIEM export exactly as it does to
+#  logging.
+#
+#  It cannot take the scanner down
+#  -------------------------------
+#  Events go onto a bounded queue drained by a background task. If the
+#  collector is slow, unreachable, or down, the queue fills and events are
+#  DROPPED AND COUNTED (zephyrscan_siem_events_total{outcome="dropped"}) —
+#  the scan path never blocks and a scan verdict is never affected. A dead
+#  collector degrades your visibility, not your availability.
+#
+#  All three formats are rendered by hand, so no extra dependency is required.
+# =============================================================================
+
+[siem]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+#   Note:    Export sends scan metadata off-box. That is a deliberate
+#            deployment decision, so it is opt-in.
+enabled = false
+
+# Wire format
+#   Type:    String
+#   Values:  "cef"    — ArcSight Common Event Format (most widely accepted)
+#            "leef"   — IBM QRadar Log Event Extended Format
+#            "syslog" — RFC 5424 syslog with structured data
+format = "cef"
+
+# Transport
+#   Type:    String
+#   Values:  "udp" — connectionless datagrams, the usual syslog choice
+#            "tcp" — stream connection, reconnects automatically on failure
+transport = "udp"
+
+# Collector address
+#   Type:    String ("host:port")
+#   Example: "siem.internal:514", "127.0.0.1:514", "[::1]:514"
+addr = "127.0.0.1:514"
+
+# CEF / LEEF header identity
+#   Type:    String
+#   Note:    These identify the event source in the SIEM, and are what
+#            correlation rules are usually written against. Change them if
+#            your SIEM onboarding document requires specific values.
+vendor = "ZephyrScan"
+product = "zephyr-scan"
+product_version = "0.1.0"
+
+# Syslog APP-NAME (RFC 5424)
+#   Type:    String
+#   Note:    Only used when format = "syslog".
+app_name = "zephyrscan"
+
+# Syslog facility
+#   Type:    Integer, 0 ~ 23
+#   Default: 13 (log audit)
+#   Note:    Only used when format = "syslog". Combined with the per-verdict
+#            severity to form the PRI value.
+facility = 13
+
+# Minimum severity worth exporting
+#   Type:    Integer, 0 ~ 10 (the CEF severity scale)
+#   Default: 0 — export every scan, including clean ones
+#   Mapping: clean = 0, suspicious = 4, malicious = 8, error = 10
+#   Note:    Set to 4 or 8 to export only actionable events and keep SIEM
+#            volume (and licensing cost) down.
+min_severity = 0
+
+# Event queue depth
+#   Type:    Integer
+#   Default: 1024
+#   Meaning: Bounds memory if the collector is slow. When full, new events
+#            are dropped and counted rather than blocking the scan path.
+queue_capacity = 1024

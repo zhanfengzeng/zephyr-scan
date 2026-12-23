@@ -34,6 +34,10 @@ pub struct Settings {
     pub report: ReportConfig,
     #[serde(default)]
     pub acl: AclConfig,
+    #[serde(default)]
+    pub siem: crate::util::siem::SiemConfig,
+    #[serde(default)]
+    pub slo: crate::util::slo::SloConfig,
 }
 
 /// Network listener settings.
@@ -727,6 +731,28 @@ impl Settings {
                 "server.max_concurrency must be greater than 0"
             )));
         }
+        if self.siem.enabled && self.siem.addr.trim().is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "siem.addr must be set when siem.enabled is true"
+            )));
+        }
+        if self.slo.enabled {
+            if self.slo.window == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "slo.window must be greater than 0 when slo.enabled is true"
+                )));
+            }
+            for (name, rate) in [
+                ("max_error_rate", self.slo.max_error_rate),
+                ("max_block_rate", self.slo.max_block_rate),
+            ] {
+                if !(0.0..=1.0).contains(&rate) {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "slo.{name} ({rate}) must be between 0.0 and 1.0"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -747,6 +773,21 @@ impl Settings {
         }
         if raw.get_table("logging").is_err() {
             self.logging = LoggingConfig::default();
+        }
+        if raw.get_table("report").is_err() {
+            self.report = ReportConfig::default();
+        }
+        if raw.get_table("acl").is_err() {
+            self.acl = AclConfig::default();
+        }
+        if raw.get_table("cdr").is_err() {
+            self.cdr = crate::pipeline::cdr::CdrConfig::default();
+        }
+        if raw.get_table("siem").is_err() {
+            self.siem = crate::util::siem::SiemConfig::default();
+        }
+        if raw.get_table("slo").is_err() {
+            self.slo = crate::util::slo::SloConfig::default();
         }
     }
 }
@@ -828,6 +869,25 @@ mod tests {
         assert!(s.cdr.max_archive_entries > 0);
     }
 
+    /// Switch: SIEM export is off by default — it ships scan metadata off-box.
+    #[test]
+    fn siem_is_disabled_by_default() {
+        let s = Settings::default();
+        assert!(!s.siem.enabled);
+        assert!(!s.siem.addr.is_empty());
+        assert!(s.siem.queue_capacity > 0);
+    }
+
+    /// Switch: SLO alerting is off by default and ships usable targets.
+    #[test]
+    fn slo_is_disabled_by_default_with_usable_targets() {
+        let s = Settings::default();
+        assert!(!s.slo.enabled);
+        assert!(s.slo.latency_p99_ms > 0);
+        assert!(s.slo.window > 0);
+        assert!(s.slo.min_samples > 0);
+    }
+
     /// Boundary: CDR limits are representable at their smallest meaningful
     /// value and still validate.
     #[test]
@@ -849,6 +909,39 @@ mod tests {
         s.scan.ai_drift_threshold_delta = 0.0;
         s.scan.feedback_enabled = false;
         assert!(s.validate().is_ok());
+    }
+
+    /// Negative: enabling SIEM export without a collector address is rejected
+    /// at load time rather than failing silently at runtime.
+    #[test]
+    fn siem_enabled_without_address_is_rejected() {
+        let mut s = Settings::default();
+        s.siem.enabled = true;
+        s.siem.addr = String::new();
+        assert!(s.validate().is_err());
+    }
+
+    /// Negative: an SLO rate outside 0.0–1.0 is rejected.
+    #[test]
+    fn slo_rate_out_of_range_is_rejected() {
+        let mut s = Settings::default();
+        s.slo.enabled = true;
+        s.slo.max_error_rate = 1.5;
+        assert!(s.validate().is_err());
+
+        let mut s = Settings::default();
+        s.slo.enabled = true;
+        s.slo.max_block_rate = -0.1;
+        assert!(s.validate().is_err());
+    }
+
+    /// Boundary: a zero-length SLO window is rejected when alerting is on.
+    #[test]
+    fn slo_zero_window_is_rejected() {
+        let mut s = Settings::default();
+        s.slo.enabled = true;
+        s.slo.window = 0;
+        assert!(s.validate().is_err());
     }
 
     #[test]

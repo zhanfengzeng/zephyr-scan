@@ -13,7 +13,9 @@
 # ║   ├── logging.toml.example      ← Logging config                         ║
 # ║   ├── report.toml.example       ← Reporting config                       ║
 # ║   ├── acl.toml.example           ← Access control (IP + API key)         ║
-# ║   └── cdr.toml.example           ← Content disarm and reconstruction     ║
+# ║   ├── cdr.toml.example           ← Content disarm and reconstruction     ║
+# ║   ├── siem.toml.example          ← SIEM export (CEF / LEEF / Syslog)     ║
+# ║   └── slo.toml.example           ← SLO alerting                         ║
 # ║                                                                          ║
 # ║ Usage:                                                                   ║
 # ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                    ║
@@ -23,6 +25,8 @@
 # ║   cp conf/logging.toml.example    conf/logging.toml                       ║
 # ║   cp conf/report.toml.example     conf/report.toml                        ║
 # ║   cp conf/cdr.toml.example        conf/cdr.toml                           ║
+# ║   cp conf/siem.toml.example       conf/siem.toml                          ║
+# ║   cp conf/slo.toml.example        conf/slo.toml                           ║
 # ║                                                                          ║
 # ║ Precedence (lowest to highest):                                          ║
 # ║   1. Included config files                                               ║
@@ -36,7 +40,7 @@
 #   Format:  Relative path (relative to this file) or absolute path
 #   Note:    Included files have lower precedence — keys in this file
 #            override included files
-include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml"]
+include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════

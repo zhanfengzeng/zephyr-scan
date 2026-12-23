@@ -60,6 +60,8 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
 | CDR | `src/pipeline/cdr.rs` | Content disarm and reconstruction, mandatory re-scan gate |
+| SIEM Export | `src/util/siem.rs` | CEF / LEEF / RFC 5424 Syslog export over UDP or TCP |
+| SLO Alerting | `src/util/slo.rs` | Sliding-window SLO evaluation and breach alerts |
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication |
@@ -539,6 +541,45 @@ File output supports automatic rotation, designed to industry standards:
 | Compress history | `logging.file.compress` | `true` (gzip) |
 
 Rotated filenames follow the format `zephyr-scan.2026-01-01.log`, compressed to `zephyr-scan.2026-01-01.log.gz`. Historical logs exceeding the retained count or age are deleted automatically. When the rotation switch is off, logs append to a single file forever.
+
+## SIEM Export and SLO Alerting
+
+The JSON audit stream on the `audit` tracing target is the low-effort integration path. Two optional components sit alongside it.
+
+### SIEM Export
+
+`siem.enabled` ships one structured event per completed scan to an off-box collector. The **same** fields as the audit event are sent — scan id, source, format, verdict, action, shadowed, score, finding count, rule ids, body size, cache hit, latency — and **payload bytes are never included**. The JSON stream and the SIEM stream cannot drift apart in what they disclose, because both are built from the same payload-free event shape.
+
+| Format | Rendered as | Typical target |
+|---|---|---|
+| `cef` | `CEF:0\|Vendor\|Product\|Version\|SignatureID\|Name\|Severity\|extension` | ArcSight and most SIEMs |
+| `leef` | `LEEF:2.0\|Vendor\|Product\|Version\|EventID\|0x09\|key=value…` | IBM QRadar |
+| `syslog` | RFC 5424 `<PRI>1 TIMESTAMP HOST APP - MSGID [SD] MSG` | rsyslog, syslog-ng, Splunk |
+
+Severity is mapped from the verdict on both scales: CEF `clean=0, suspicious=4, malicious=8, error=10`; RFC 5424 `clean=info, suspicious=warning, malicious=critical, error=error`. All three formats are rendered by hand — no new dependency. Header and value escaping is applied in each format (`\|`/`\\` in CEF headers, `\=` in CEF extensions, `"`/`]` in syslog structured data) so a crafted scan id cannot inject fields into the record.
+
+**Export cannot take the scanner down.** Events go onto a bounded `mpsc` queue drained by a background task that owns the socket. `export()` uses `try_send` and returns immediately: if the queue is full — because the collector is slow, unreachable, or down — the event is **dropped and counted**, and the scan continues unaffected. A send failure is likewise counted and logged, never propagated. TCP reconnects on the next event rather than permanently disabling export. The trade-off is explicit and deliberate: a dead collector degrades *visibility*, never *availability*. Drops are never silent — they appear as `zephyrscan_siem_events_total{outcome="dropped"}` and are logged periodically.
+
+### SLO Alerting
+
+`slo.enabled` evaluates three objectives over a bounded sliding window of recent scans:
+
+| Objective | Config | Alert id |
+|---|---|---|
+| p99 scan latency | `slo.latency_p99_ms` | `slo.latency_breach` |
+| Fraction of `Verdict::Error` scans | `slo.max_error_rate` | `slo.error_rate_breach` |
+| Fraction of blocked scans | `slo.max_block_rate` | `slo.block_rate_breach` |
+
+An exact window is used rather than the Prometheus histogram, because that histogram is cumulative since process start and bucketed — it cannot answer "what is p99 *right now*". The tracker keeps a fixed-size `VecDeque` of the last `slo.window` observations and computes p99 from it by nearest rank, so memory is bounded and the number is exact for the recent window.
+
+Alerting behaviour:
+
+- **Observability only** — a breach never changes a verdict, an action, or a response.
+- **No cold-start paging** — nothing is evaluated below `slo.min_samples`.
+- **Per-kind cooldown** — `slo.cooldown_secs` means a sustained breach produces one alert per cooldown period, not one per scan. The last-fired timestamps are updated under the same lock that decides whether to fire, so concurrent threads cannot double-alert.
+- **Fan-out** — each alert is logged on the `slo` target, counted as `zephyrscan_slo_alerts_total`, emitted on the `audit` target, and therefore also reaches the SIEM when export is enabled.
+
+The three counters from both components are appended to the same Prometheus document by the `/metrics` handler.
 
 ## Cache
 

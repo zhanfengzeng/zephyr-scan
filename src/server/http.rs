@@ -164,13 +164,15 @@ async fn health() -> impl IntoResponse {
 /// Exposes scan counts by verdict/action, cache hits, and a latency histogram.
 /// Intended to be scraped by Prometheus (or any compatible collector).
 async fn metrics() -> impl IntoResponse {
+    let mut body = crate::util::metrics::global().render_prometheus();
+    body.push_str(&crate::util::metrics::render_export_and_slo());
     (
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        crate::util::metrics::global().render_prometheus(),
+        body,
     )
 }
 
@@ -1087,6 +1089,15 @@ mod tests {
         assert!(text.contains("zephyrscan_scans_total"), "got: {text}");
         assert!(
             text.contains("zephyrscan_verdict_total{verdict=\"clean\"}"),
+            "got: {text}"
+        );
+        // SIEM export and SLO alert counters are appended to the same document.
+        assert!(
+            text.contains("zephyrscan_siem_events_total{outcome=\"dropped\"}"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("zephyrscan_slo_alerts_total{objective=\"latency\"}"),
             "got: {text}"
         );
     }

@@ -38,6 +38,8 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
 | CDR | `src/pipeline/cdr.rs` | Content disarm and reconstruction, mandatory re-scan gate |
+| SIEM Export | `src/util/siem.rs` | CEF / LEEF / Syslog export, bounded non-blocking queue |
+| SLO Alerting | `src/util/slo.rs` | Sliding-window SLO evaluation and breach alerts |
 | Cache | `src/cache/` | Redis (L1) → Persistence (L2) → Engine (L3) |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication |
@@ -85,7 +87,9 @@ conf/
 ├── logging.toml.example      ← Logging (with rotation)
 ├── report.toml.example       ← Reporting
 ├── acl.toml.example          ← Access control (IP + API key)
-└── cdr.toml.example          ← Content disarm and reconstruction
+├── cdr.toml.example          ← Content disarm and reconstruction
+├── siem.toml.example         ← SIEM export (CEF / LEEF / Syslog)
+└── slo.toml.example          ← SLO alerting
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

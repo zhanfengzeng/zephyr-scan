@@ -276,7 +276,19 @@ zephyrscan_verdict_total{verdict="malicious"} 3
 zephyrscan_action_total{action="block"} 2
 # TYPE zephyrscan_scan_duration_ms histogram
 zephyrscan_scan_duration_ms_bucket{le="100"} 30
+# TYPE zephyrscan_siem_events_total counter
+zephyrscan_siem_events_total{outcome="sent"} 42
+zephyrscan_siem_events_total{outcome="dropped"} 0
+# TYPE zephyrscan_slo_alerts_total counter
+zephyrscan_slo_alerts_total{objective="latency"} 0
 ```
+
+SIEM export and SLO alerting append their own counters to the same document:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `zephyrscan_siem_events_total` | `outcome` = `queued` / `sent` / `dropped` / `failed` | Export pipeline counters. A rising `dropped` means the collector cannot keep up; scanning is unaffected |
+| `zephyrscan_slo_alerts_total` | `objective` = `latency` / `error_rate` / `block_rate` | SLO breaches alerted since start |
 
 ### `POST /api/v1/feedback`
 

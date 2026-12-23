@@ -222,6 +222,52 @@ impl Metrics {
     }
 }
 
+/// Render the counters owned by the SIEM exporter and the SLO evaluator.
+///
+/// Kept separate from [`Metrics::render_prometheus`] so the scan counters stay
+/// independent of the observability transports — the `/metrics` handler
+/// concatenates both.
+pub fn render_export_and_slo() -> String {
+    use crate::util::{siem, slo};
+
+    let mut out = String::new();
+    let s = siem::stats();
+    let o = slo::stats();
+
+    out.push_str("# HELP zephyrscan_siem_events_total SIEM export events by outcome.\n");
+    out.push_str("# TYPE zephyrscan_siem_events_total counter\n");
+    for (label, value) in [
+        ("queued", s.queued.load(Ordering::Relaxed)),
+        ("sent", s.sent.load(Ordering::Relaxed)),
+        ("dropped", s.dropped.load(Ordering::Relaxed)),
+        ("failed", s.failed.load(Ordering::Relaxed)),
+    ] {
+        counter(
+            &mut out,
+            "zephyrscan_siem_events_total",
+            &[("outcome", label)],
+            value,
+        );
+    }
+
+    out.push_str("# HELP zephyrscan_slo_alerts_total SLO breach alerts by objective.\n");
+    out.push_str("# TYPE zephyrscan_slo_alerts_total counter\n");
+    for (label, value) in [
+        ("latency", o.latency_breaches.load(Ordering::Relaxed)),
+        ("error_rate", o.error_rate_breaches.load(Ordering::Relaxed)),
+        ("block_rate", o.block_rate_breaches.load(Ordering::Relaxed)),
+    ] {
+        counter(
+            &mut out,
+            "zephyrscan_slo_alerts_total",
+            &[("objective", label)],
+            value,
+        );
+    }
+
+    out
+}
+
 /// Append a single counter line.
 fn counter(out: &mut String, name: &str, labels: &[(&str, &str)], value: u64) {
     out.push_str(name);

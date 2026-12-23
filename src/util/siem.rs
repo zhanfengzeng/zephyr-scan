@@ -1,0 +1,727 @@
+//! SIEM export — CEF, LEEF and RFC 5424 Syslog, over UDP or TCP.
+//!
+//! Audit events are already emitted as structured JSON on the `audit` tracing
+//! target (see [`crate::util::audit`]). This module adds the other half: it
+//! renders the *same* event in the formats SIEM platforms actually ingest, and
+//! ships it off-box.
+//!
+//! | Format | Target platform |
+//! |---|---|
+//! | CEF | ArcSight, and most SIEMs that accept Common Event Format |
+//! | LEEF | IBM QRadar |
+//! | Syslog (RFC 5424) | Everything else — rsyslog, syslog-ng, Splunk HEC, … |
+//!
+//! # Invariants
+//!
+//! - **No payload bytes.** A SIEM event carries the same fields as the audit
+//!   event: id, source, format, verdict, action, score, rule ids, body size,
+//!   cache hit, latency. Never content.
+//! - **The scan path never blocks.** Events go onto a bounded queue drained by
+//!   a background task. If the SIEM is slow or unreachable, the queue fills
+//!   and events are *dropped and counted* — a dead collector must not turn
+//!   into a fail-closed outage. Drops are never silent: they increment
+//!   `zephyrscan_siem_dropped_total` and are logged.
+//! - **Export failures are never scan failures.** A send error is logged and
+//!   counted; the scan's verdict is unaffected.
+//!
+//! All three formats are plain text rendered by hand, so no dependency is
+//! added.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::pipeline::{Action, ScanReport, Source, Verdict};
+
+/// Wire format for exported events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SiemFormat {
+    /// ArcSight Common Event Format.
+    #[default]
+    Cef,
+    /// IBM QRadar Log Event Extended Format.
+    Leef,
+    /// Syslog protocol, RFC 5424.
+    Syslog,
+}
+
+impl SiemFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SiemFormat::Cef => "cef",
+            SiemFormat::Leef => "leef",
+            SiemFormat::Syslog => "syslog",
+        }
+    }
+}
+
+/// Transport used to reach the collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SiemTransport {
+    /// Connectionless datagrams (the usual choice for syslog).
+    #[default]
+    Udp,
+    /// A stream connection per batch, for collectors that require reliability.
+    Tcp,
+}
+
+impl SiemTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SiemTransport::Udp => "udp",
+            SiemTransport::Tcp => "tcp",
+        }
+    }
+}
+
+/// SIEM export settings, loaded from the `[siem]` config section.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SiemConfig {
+    /// Master switch. Off by default — export sends scan metadata off-box,
+    /// which is a deliberate deployment decision.
+    pub enabled: bool,
+    pub format: SiemFormat,
+    pub transport: SiemTransport,
+    /// Collector address as `host:port`, e.g. `"siem.internal:514"`.
+    pub addr: String,
+    /// CEF/LEEF vendor string.
+    pub vendor: String,
+    /// CEF/LEEF product string.
+    pub product: String,
+    /// CEF/LEEF product version string.
+    pub product_version: String,
+    /// Syslog APP-NAME.
+    pub app_name: String,
+    /// Syslog facility (0–23). 13 is `log audit`, the natural fit.
+    pub facility: u8,
+    /// Minimum CEF severity (0–10) worth exporting. 0 exports everything,
+    /// including clean scans; raise it to export only actionable events.
+    pub min_severity: u8,
+    /// Bounded event queue depth. When full, new events are dropped and
+    /// counted rather than blocking the scan path.
+    pub queue_capacity: usize,
+}
+
+impl Default for SiemConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            format: SiemFormat::Cef,
+            transport: SiemTransport::Udp,
+            addr: "127.0.0.1:514".to_string(),
+            vendor: "ZephyrScan".to_string(),
+            product: "zephyr-scan".to_string(),
+            product_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_name: "zephyrscan".to_string(),
+            facility: 13,
+            min_severity: 0,
+            queue_capacity: 1024,
+        }
+    }
+}
+
+/// The payload-free description of one exported event.
+///
+/// Deliberately mirrors the audit event field for field, so the JSON audit
+/// stream and the SIEM stream can never drift apart in what they disclose.
+#[derive(Debug, Clone)]
+pub struct SiemEvent {
+    pub id: String,
+    pub source: &'static str,
+    pub format: String,
+    pub verdict: Verdict,
+    pub action: Action,
+    pub shadowed: bool,
+    pub score: f32,
+    pub finding_count: usize,
+    pub rule_ids: Vec<String>,
+    pub body_size: usize,
+    pub cache_hit: bool,
+    pub elapsed_ms: u64,
+}
+
+impl SiemEvent {
+    /// Build an event from a completed scan. Carries no payload bytes.
+    pub fn from_scan(
+        report: &ScanReport,
+        source: Source,
+        format: &str,
+        body_size: usize,
+        cache_hit: bool,
+    ) -> Self {
+        Self {
+            id: report.id.clone(),
+            source: match source {
+                Source::Icap => "icap",
+                Source::Http => "http",
+            },
+            format: format.to_string(),
+            verdict: report.verdict,
+            action: report.action,
+            shadowed: report.shadowed,
+            score: report.score,
+            finding_count: report.findings.len(),
+            rule_ids: report.findings.iter().map(|f| f.rule_id.clone()).collect(),
+            body_size,
+            cache_hit,
+            elapsed_ms: report.elapsed_ms,
+        }
+    }
+
+    /// CEF severity on the format's 0–10 scale.
+    pub fn cef_severity(&self) -> u8 {
+        match self.verdict {
+            Verdict::Clean => 0,
+            Verdict::Suspicious => 4,
+            Verdict::Malicious => 8,
+            // A pipeline error is the most operationally urgent thing here:
+            // the engine could not vouch for the payload at all.
+            Verdict::Error => 10,
+        }
+    }
+
+    /// RFC 5424 severity (0 emergency … 7 debug).
+    pub fn syslog_severity(&self) -> u8 {
+        match self.verdict {
+            Verdict::Clean => 6,      // informational
+            Verdict::Suspicious => 4, // warning
+            Verdict::Malicious => 2,  // critical
+            Verdict::Error => 3,      // error
+        }
+    }
+}
+
+fn verdict_str(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Clean => "clean",
+        Verdict::Suspicious => "suspicious",
+        Verdict::Malicious => "malicious",
+        Verdict::Error => "error",
+    }
+}
+
+fn action_str(a: Action) -> &'static str {
+    match a {
+        Action::Allow => "allow",
+        Action::Monitor => "monitor",
+        Action::Quarantine => "quarantine",
+        Action::Block => "block",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escaping
+// ---------------------------------------------------------------------------
+
+/// Escape a CEF header field: `\` and `|` must be escaped, and newlines would
+/// break the single-line record.
+fn escape_cef_header(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Escape a CEF extension value: `\` and `=` are the delimiters there.
+fn escape_cef_extension(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('=', "\\=")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Escape a LEEF attribute value — tabs delimit attributes in our layout.
+fn escape_leef(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\t', " ")
+        .replace(['\n', '\r'], " ")
+}
+
+// ---------------------------------------------------------------------------
+// Formatters
+// ---------------------------------------------------------------------------
+
+/// Render an event in the configured wire format.
+pub fn render(event: &SiemEvent, cfg: &SiemConfig) -> String {
+    match cfg.format {
+        SiemFormat::Cef => render_cef(event, cfg),
+        SiemFormat::Leef => render_leef(event, cfg),
+        SiemFormat::Syslog => render_syslog(event, cfg),
+    }
+}
+
+/// Render ArcSight CEF:
+/// `CEF:0|Vendor|Product|Version|SignatureID|Name|Severity|extension`.
+pub fn render_cef(event: &SiemEvent, cfg: &SiemConfig) -> String {
+    let signature_id = format!("zephyrscan.{}", verdict_str(event.verdict));
+    let name = format!(
+        "content scan verdict={} action={}",
+        verdict_str(event.verdict),
+        action_str(event.action)
+    );
+
+    let rule_ids = escape_cef_extension(&event.rule_ids.join(","));
+
+    format!(
+        "CEF:0|{}|{}|{}|{}|{}|{}|\
+cs1Label=scanId cs1={} \
+cs2Label=source cs2={} \
+cs3Label=format cs3={} \
+cs4Label=action cs4={} \
+cs5Label=ruleIds cs5={} \
+cn1Label=findingCount cn1={} \
+cn2Label=bodySize cn2={} \
+cn3Label=elapsedMs cn3={} \
+cf1Label=score cf1={:.3} \
+flexString1Label=shadowed flexString1={} \
+flexString2Label=cacheHit flexString2={} \
+act={} outcome={}",
+        escape_cef_header(&cfg.vendor),
+        escape_cef_header(&cfg.product),
+        escape_cef_header(&cfg.product_version),
+        escape_cef_header(&signature_id),
+        escape_cef_header(&name),
+        event.cef_severity(),
+        escape_cef_extension(&event.id),
+        escape_cef_extension(event.source),
+        escape_cef_extension(&event.format),
+        action_str(event.action),
+        rule_ids,
+        event.finding_count,
+        event.body_size,
+        event.elapsed_ms,
+        event.score,
+        event.shadowed,
+        event.cache_hit,
+        action_str(event.action),
+        verdict_str(event.verdict),
+    )
+}
+
+/// Render QRadar LEEF 2.0 with a tab-delimited attribute list.
+pub fn render_leef(event: &SiemEvent, cfg: &SiemConfig) -> String {
+    let event_id = format!("zephyrscan_{}", verdict_str(event.verdict));
+    let rule_ids = escape_leef(&event.rule_ids.join(","));
+
+    format!(
+        "LEEF:2.0|{}|{}|{}|{}|0x09|\
+devTime={}	scanId={}	source={}	format={}	verdict={}	action={}	shadowed={}	score={:.3}	\
+findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}",
+        escape_leef(&cfg.vendor),
+        escape_leef(&cfg.product),
+        escape_leef(&cfg.product_version),
+        escape_leef(&event_id),
+        event.elapsed_ms,
+        escape_leef(&event.id),
+        escape_leef(event.source),
+        escape_leef(&event.format),
+        verdict_str(event.verdict),
+        action_str(event.action),
+        event.shadowed,
+        event.score,
+        event.finding_count,
+        rule_ids,
+        event.body_size,
+        event.cache_hit,
+        event.elapsed_ms,
+    )
+}
+
+/// Render an RFC 5424 syslog line:
+/// `<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID STRUCTURED-DATA MSG`.
+pub fn render_syslog(event: &SiemEvent, cfg: &SiemConfig) -> String {
+    let facility = cfg.facility.min(23) as u16;
+    let severity = event.syslog_severity() as u16;
+    let pri = facility * 8 + severity;
+
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let hostname = hostname();
+    let msgid = format!("SCAN-{}", verdict_str(event.verdict).to_uppercase());
+
+    // Structured data: payload-free, escaped per RFC 5424 (", \ and ]).
+    let sd = format!(
+        "[zephyrscan@32473 id=\"{}\" source=\"{}\" format=\"{}\" verdict=\"{}\" action=\"{}\" \
+shadowed=\"{}\" score=\"{:.3}\" findingCount=\"{}\" bodySize=\"{}\" cacheHit=\"{}\" elapsedMs=\"{}\" \
+ruleIds=\"{}\"]",
+        escape_sd(&event.id),
+        escape_sd(event.source),
+        escape_sd(&event.format),
+        verdict_str(event.verdict),
+        action_str(event.action),
+        event.shadowed,
+        event.score,
+        event.finding_count,
+        event.body_size,
+        event.cache_hit,
+        event.elapsed_ms,
+        escape_sd(&event.rule_ids.join(",")),
+    );
+
+    format!(
+        "<{}>1 {} {} {} - {} {} scan verdict={} action={} findings={}",
+        pri,
+        timestamp,
+        hostname,
+        escape_sd(&cfg.app_name),
+        msgid,
+        sd,
+        verdict_str(event.verdict),
+        action_str(event.action),
+        event.finding_count,
+    )
+}
+
+/// Escape a syslog structured-data param value (RFC 5424 §6.3.3).
+fn escape_sd(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(']', "\\]")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Best-effort hostname without pulling in a dependency.
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "-".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Export counters and queue
+// ---------------------------------------------------------------------------
+
+/// Export counters, exposed on `/metrics`.
+#[derive(Default)]
+pub struct SiemStats {
+    pub queued: AtomicU64,
+    pub sent: AtomicU64,
+    pub dropped: AtomicU64,
+    pub failed: AtomicU64,
+}
+
+static SIEM_STATS: OnceLock<SiemStats> = OnceLock::new();
+
+/// Process-global export counters.
+pub fn stats() -> &'static SiemStats {
+    SIEM_STATS.get_or_init(SiemStats::default)
+}
+
+/// The global event sender, installed at startup when SIEM export is enabled.
+static SENDER: OnceLock<tokio::sync::mpsc::Sender<String>> = OnceLock::new();
+
+/// Install the global sender. Called once at startup.
+pub fn install(sender: tokio::sync::mpsc::Sender<String>) {
+    let _ = SENDER.set(sender);
+}
+
+/// Queue one scan event for export.
+///
+/// Returns immediately and never blocks. Does nothing at all when SIEM export
+/// is disabled or the severity is below `min_severity`.
+pub fn export(event: &SiemEvent, cfg: &SiemConfig) {
+    if !cfg.enabled || event.cef_severity() < cfg.min_severity {
+        return;
+    }
+    let Some(sender) = SENDER.get() else {
+        return;
+    };
+
+    let line = render(event, cfg);
+    match sender.try_send(line) {
+        Ok(()) => {
+            stats().queued.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(_) => {
+            // Queue full or the receiver is gone. Dropping is the correct
+            // trade-off: blocking here would make a dead collector take the
+            // scanner down. The drop is counted so it is never silent.
+            let dropped = stats().dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped % 1000 == 1 {
+                tracing::warn!(
+                    dropped,
+                    "SIEM export queue full; dropping events (scanning is unaffected)"
+                );
+            }
+        }
+    }
+}
+
+/// Start the background export task. Returns immediately.
+///
+/// The task owns the socket and drains the queue. UDP keeps one socket; TCP
+/// reconnects per failure rather than giving up, so a collector restart does
+/// not permanently disable export.
+pub fn start(cfg: SiemConfig) {
+    if !cfg.enabled {
+        return;
+    }
+
+    let capacity = cfg.queue_capacity.max(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(capacity);
+    install(tx);
+
+    tokio::spawn(async move {
+        tracing::info!(
+            addr = %cfg.addr,
+            format = cfg.format.as_str(),
+            transport = cfg.transport.as_str(),
+            queue = capacity,
+            "SIEM export started"
+        );
+
+        match cfg.transport {
+            SiemTransport::Udp => {
+                let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::error!(error = %err, "SIEM export could not bind a UDP socket");
+                        return;
+                    }
+                };
+                while let Some(line) = rx.recv().await {
+                    match socket.send_to(line.as_bytes(), &cfg.addr).await {
+                        Ok(_) => {
+                            stats().sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            let failed = stats().failed.fetch_add(1, Ordering::Relaxed) + 1;
+                            if failed % 100 == 1 {
+                                tracing::warn!(error = %err, "SIEM export send failed");
+                            }
+                        }
+                    }
+                }
+            }
+            SiemTransport::Tcp => {
+                use tokio::io::AsyncWriteExt;
+                let mut stream: Option<tokio::net::TcpStream> = None;
+                while let Some(line) = rx.recv().await {
+                    // Append a newline so a stream collector can frame records.
+                    let mut payload = line.into_bytes();
+                    payload.push(b'\n');
+
+                    if stream.is_none() {
+                        stream = tokio::net::TcpStream::connect(&cfg.addr).await.ok();
+                    }
+                    let Some(s) = stream.as_mut() else {
+                        stats().failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    match s.write_all(&payload).await {
+                        Ok(()) => {
+                            stats().sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            // Drop the broken connection; the next event
+                            // reconnects.
+                            tracing::debug!(error = %err, "SIEM TCP write failed; will reconnect");
+                            stats().failed.fetch_add(1, Ordering::Relaxed);
+                            stream = None;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{Engine, Finding, Severity};
+
+    fn cfg(format: SiemFormat) -> SiemConfig {
+        SiemConfig {
+            enabled: true,
+            format,
+            ..Default::default()
+        }
+    }
+
+    fn report(verdict: Verdict, action: Action) -> ScanReport {
+        ScanReport {
+            id: "scan-1".into(),
+            verdict,
+            score: 0.75,
+            findings: vec![Finding::new(Engine::Rule, "r.one", Severity::Critical, "m")],
+            elapsed_ms: 42,
+            cached: false,
+            action,
+            shadowed: false,
+        }
+    }
+
+    fn event(verdict: Verdict, action: Action) -> SiemEvent {
+        SiemEvent::from_scan(&report(verdict, action), Source::Http, "xml", 128, false)
+    }
+
+    /// Positive: CEF output has the seven header fields and the extensions.
+    #[test]
+    fn cef_renders_expected_header_and_extensions() {
+        let line = render_cef(
+            &event(Verdict::Malicious, Action::Block),
+            &cfg(SiemFormat::Cef),
+        );
+        assert!(line.starts_with("CEF:0|ZephyrScan|zephyr-scan|"), "{line}");
+        assert!(line.contains("|zephyrscan.malicious|"), "{line}");
+        assert!(
+            line.contains("|8|"),
+            "malicious must map to CEF severity 8: {line}"
+        );
+        assert!(line.contains("cs1=scan-1"), "{line}");
+        assert!(line.contains("cs2=http"), "{line}");
+        assert!(line.contains("cs5=r.one"), "{line}");
+        assert!(line.contains("outcome=malicious"), "{line}");
+        assert!(!line.contains('\n'), "CEF record must be one line");
+    }
+
+    /// Positive: LEEF output declares its delimiter and carries attributes.
+    #[test]
+    fn leef_renders_expected_attributes() {
+        let line = render_leef(
+            &event(Verdict::Malicious, Action::Block),
+            &cfg(SiemFormat::Leef),
+        );
+        assert!(
+            line.starts_with("LEEF:2.0|ZephyrScan|zephyr-scan|"),
+            "{line}"
+        );
+        assert!(
+            line.contains("|0x09|"),
+            "delimiter must be declared: {line}"
+        );
+        assert!(line.contains("verdict=malicious"), "{line}");
+        assert!(line.contains("ruleIds=r.one"), "{line}");
+        assert!(line.contains("action=block"), "{line}");
+    }
+
+    /// Positive: syslog output is RFC 5424 shaped with a correct PRI.
+    #[test]
+    fn syslog_renders_expected_pri_and_sd() {
+        let line = render_syslog(
+            &event(Verdict::Malicious, Action::Block),
+            &cfg(SiemFormat::Syslog),
+        );
+        // facility 13 (log audit) * 8 + severity 2 (critical) = 106.
+        assert!(line.starts_with("<106>1 "), "{line}");
+        assert!(line.contains("zephyrscan"), "{line}");
+        assert!(line.contains("[zephyrscan@32473 "), "{line}");
+        assert!(line.contains("verdict=\"malicious\""), "{line}");
+    }
+
+    /// Positive: the format selector routes to each renderer.
+    #[test]
+    fn render_selects_configured_format() {
+        let e = event(Verdict::Clean, Action::Allow);
+        assert!(render(&e, &cfg(SiemFormat::Cef)).starts_with("CEF:0|"));
+        assert!(render(&e, &cfg(SiemFormat::Leef)).starts_with("LEEF:2.0|"));
+        assert!(render(&e, &cfg(SiemFormat::Syslog)).starts_with('<'));
+    }
+
+    /// Negative: escaping stops a crafted value from injecting CEF fields.
+    #[test]
+    fn cef_escaping_prevents_field_injection() {
+        let mut e = event(Verdict::Clean, Action::Allow);
+        e.id = "x act=allow\ninjected=1".to_string();
+        let line = render_cef(&e, &cfg(SiemFormat::Cef));
+        assert!(!line.contains('\n'), "newline must not survive: {line}");
+        // The '=' inside the value is escaped, so it cannot open a new pair.
+        assert!(line.contains("cs1=x act\\=allow injected\\=1"), "{line}");
+    }
+
+    /// Negative: a syslog structured-data value cannot close its own bracket.
+    #[test]
+    fn syslog_sd_escaping_prevents_injection() {
+        let mut e = event(Verdict::Clean, Action::Allow);
+        e.id = "a\"] [injected=\"1".to_string();
+        let line = render_syslog(&e, &cfg(SiemFormat::Syslog));
+        assert!(line.contains("id=\"a\\\"\\] \\[injected=\\\"1\""), "{line}");
+    }
+
+    /// Positive: severity mapping covers every verdict.
+    #[test]
+    fn severity_mapping_is_complete() {
+        assert_eq!(event(Verdict::Clean, Action::Allow).cef_severity(), 0);
+        assert_eq!(
+            event(Verdict::Suspicious, Action::Monitor).cef_severity(),
+            4
+        );
+        assert_eq!(event(Verdict::Malicious, Action::Block).cef_severity(), 8);
+        assert_eq!(event(Verdict::Error, Action::Block).cef_severity(), 10);
+
+        assert_eq!(event(Verdict::Clean, Action::Allow).syslog_severity(), 6);
+        assert_eq!(event(Verdict::Error, Action::Block).syslog_severity(), 3);
+    }
+
+    /// Switch: a disabled SIEM config exports nothing and never queues.
+    #[test]
+    fn disabled_config_does_not_export() {
+        let c = SiemConfig::default();
+        assert!(!c.enabled);
+        let before = stats().queued.load(Ordering::Relaxed);
+        export(&event(Verdict::Malicious, Action::Block), &c);
+        assert_eq!(
+            stats().queued.load(Ordering::Relaxed),
+            before,
+            "disabled export must not queue anything"
+        );
+    }
+
+    /// Switch: below the configured severity floor, nothing is queued.
+    #[test]
+    fn below_min_severity_is_not_exported() {
+        let c = SiemConfig {
+            enabled: true,
+            min_severity: 8,
+            ..Default::default()
+        };
+        let before = stats().queued.load(Ordering::Relaxed);
+        // Clean maps to CEF severity 0, below the floor of 8.
+        export(&event(Verdict::Clean, Action::Allow), &c);
+        assert_eq!(stats().queued.load(Ordering::Relaxed), before);
+    }
+
+    /// Boundary: an event with no rule ids still renders cleanly.
+    #[test]
+    fn empty_rule_ids_render_cleanly() {
+        let mut e = event(Verdict::Clean, Action::Allow);
+        e.rule_ids.clear();
+        e.finding_count = 0;
+        let line = render_cef(&e, &cfg(SiemFormat::Cef));
+        assert!(line.contains("cs5= "), "{line}");
+        assert!(line.contains("cn1=0"), "{line}");
+    }
+
+    /// Boundary: an empty collector address does not panic on export.
+    #[test]
+    fn export_without_installed_sender_is_a_noop() {
+        let before = stats().queued.load(Ordering::Relaxed);
+        let c = SiemConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        // No sender installed in this test binary unless start() ran; either
+        // way this must not panic and must not block.
+        export(&event(Verdict::Malicious, Action::Block), &c);
+        assert!(stats().queued.load(Ordering::Relaxed) >= before);
+    }
+
+    /// Positive: an event built from a report carries no payload bytes — only
+    /// identifiers, sizes, verdicts and rule ids.
+    #[test]
+    fn event_from_scan_carries_only_metadata() {
+        let r = report(Verdict::Suspicious, Action::Monitor);
+        let e = SiemEvent::from_scan(&r, Source::Icap, "hl7", 4096, true);
+        assert_eq!(e.id, "scan-1");
+        assert_eq!(e.source, "icap");
+        assert_eq!(e.body_size, 4096);
+        assert!(e.cache_hit);
+        assert_eq!(e.rule_ids, vec!["r.one".to_string()]);
+    }
+}

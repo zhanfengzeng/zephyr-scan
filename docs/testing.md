@@ -24,10 +24,12 @@ zephyr-scan/
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 18 pipeline orchestration tests
-│   ├── config/mod.rs             # 12 config loading tests
+│   ├── config/mod.rs             # 17 config loading tests
 │   ├── util/logger.rs            # 6 logging tests
 │   ├── util/metrics.rs           # 4 metrics tests
-│   └── util/audit.rs             # 3 audit event tests
+│   ├── util/audit.rs             # 3 audit event tests
+│   ├── util/siem.rs              # 12 SIEM export tests
+│   └── util/slo.rs               # 12 SLO alerting tests
 │   ├── cache/mod.rs              # 9 multi-level cache tests
 │   ├── report/
 │   │   ├── collector.rs          # 7 report collector tests
@@ -61,12 +63,16 @@ zephyr-scan/
 **Totals (last executed run, commit `e07fb58`):** unit (lib) tests = 366;
 integration tests = 34 + 15 + 7 = 56; 422 passing, 0 failed.
 
-**Not yet executed (P2-1, CDR):** 21 unit tests in `cdr.rs`, 2 new unit tests
-in `decode.rs`, 4 new unit tests in `http.rs`, 2 in `config/mod.rs`, and 8
-integration tests in `tests/test_cdr.rs`. These are authored and compile, but
-the suite has **not been run** since they landed — see the policy note under
-[Running Tests](#running-tests). Run `cargo test` to confirm, then update the
-measured totals above.
+**Not yet executed.** The suite has **not been run** since P2-1 and P2-2
+landed — see the policy note under [Running Tests](#running-tests). Authored
+and compiling, but unverified:
+
+| Change | Tests added |
+|---|---|
+| P2-1 CDR | 21 in `cdr.rs`, 2 in `decode.rs`, 4 in `http.rs`, 2 in `config/mod.rs`, 8 integration in `tests/test_cdr.rs` |
+| P2-2 SIEM + SLO | 12 in `siem.rs`, 12 in `slo.rs`, 5 in `config/mod.rs`, assertions added to the existing `/metrics` test |
+
+Run `cargo test` to confirm, then update the measured totals above.
 
 ## Test Coverage
 
@@ -92,10 +98,12 @@ measured totals above.
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 12 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR off-by-default and small-limit boundaries |
+| `config/mod.rs` | 17 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO off-by-default, SIEM address and SLO rate/window validation |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
+| `siem.rs` | 12 | CEF/LEEF/syslog rendering, format selection, field-injection escaping on both CEF and syslog, severity mapping, disabled switch, severity floor, empty rule ids, missing sender no-op, metadata-only event shape |
+| `slo.rs` | 12 | Nearest-rank percentile, latency/error-rate/block-rate breaches, healthy scan raises nothing, disabled switch, zero target disables an objective, min-samples boundary, window bounded, zero-capacity window clamped, cooldown suppression, stable alert ids |
 | `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |

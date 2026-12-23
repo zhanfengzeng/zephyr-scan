@@ -59,6 +59,20 @@ impl AppState {
         crate::util::metrics::global().record(report, cache_hit);
         crate::util::audit::scan_event(report, source, &format, body_size, cache_hit);
 
+        // SIEM export — queues and returns immediately, never blocks the scan
+        // path and never affects the verdict.
+        if self.settings.siem.enabled {
+            let event = crate::util::siem::SiemEvent::from_scan(
+                report, source, &format, body_size, cache_hit,
+            );
+            crate::util::siem::export(&event, &self.settings.siem);
+        }
+
+        // SLO evaluation — records the observation and raises alerts on
+        // breach. Observability only: a breach never changes the verdict or
+        // the action.
+        crate::util::slo::observe(report, &self.settings.slo);
+
         if !self.settings.report.enabled {
             return;
         }
