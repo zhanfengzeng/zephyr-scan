@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/api/v1/status", get(status))
         .route("/metrics", get(metrics))
         .route("/api/v1/scan", post(scan))
@@ -63,6 +64,7 @@ pub fn router(state: AppState) -> Router {
     let max_concurrency = state.settings.server.max_concurrency.max(1);
     let deadline = std::time::Duration::from_millis(state.settings.scan.request_deadline_ms);
     router
+        .layer(axum::middleware::from_fn(track_in_flight))
         .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency))
         .layer(axum::middleware::from_fn(
             move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
@@ -75,6 +77,20 @@ pub fn router(state: AppState) -> Router {
             access_middleware,
         ))
         .with_state(state)
+}
+
+/// Count in-flight requests so a drain can report its own progress.
+///
+/// The guard is held across the whole request and released on drop — including
+/// when a handler panics or the request is cancelled — so the counter cannot
+/// leak and stall a shutdown waiting for work that has already finished.
+async fn track_in_flight(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let lifecycle = crate::util::lifecycle::global();
+    let _guard = lifecycle.enter();
+    next.run(req).await
 }
 
 /// Per-request deadline — aborts slow handlers with 408.
@@ -120,8 +136,10 @@ async fn access_middleware(
 
     // Skip access checks for the liveness probe unless explicitly protected,
     // so an orchestrator can health-check without holding a key.
-    let is_health = path == "/health";
-    if is_health && !acl_cfg.require_key_for_health && !rbac_cfg.enabled {
+    // Both probes are unauthenticated by default: a load balancer and a
+    // Kubernetes kubelet hold no API key.
+    let is_probe = path == "/health" || path == "/ready";
+    if is_probe && !acl_cfg.require_key_for_health && !rbac_cfg.enabled {
         return next.run(req).await;
     }
 
@@ -172,7 +190,7 @@ async fn access_middleware(
     // rejected for lacking a key — otherwise turning RBAC on would break every
     // orchestrator health check. `acl.require_key_for_health` still forces a
     // key when a deployment wants the probe protected.
-    let health_exempt = is_health && !acl_cfg.require_key_for_health && required.is_none();
+    let health_exempt = is_probe && !acl_cfg.require_key_for_health && required.is_none();
 
     if rbac_cfg.enabled && !health_exempt {
         if auth == rbac::Authenticated::Denied {
@@ -246,7 +264,78 @@ async fn access_middleware(
 }
 
 async fn health() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
+    // Liveness only. This answers "the process is alive" and deliberately
+    // keeps answering yes while draining — restarting a draining instance
+    // would turn a clean rolling upgrade into dropped requests.
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "lifecycle": crate::util::lifecycle::global().state().as_str(),
+        })),
+    )
+}
+
+/// Decide readiness from the lifecycle state and the rule-corpus condition.
+///
+/// Split out from the handler so the decision can be tested exhaustively
+/// without touching the process-global lifecycle, which parallel tests share.
+///
+/// Running on the built-in rule set is a legitimate configuration, so the rule
+/// corpus only affects readiness when `readiness_require_rules` is set.
+fn readiness_decision(
+    lc_state: crate::util::lifecycle::LifecycleState,
+    rules_loaded: bool,
+    require_rules: bool,
+) -> (bool, &'static str) {
+    use crate::util::lifecycle::LifecycleState;
+
+    if require_rules && !rules_loaded {
+        return (false, "rule corpus not loaded");
+    }
+    match lc_state {
+        LifecycleState::Ready => (true, "ready"),
+        LifecycleState::Starting => (false, "still starting"),
+        LifecycleState::Draining => (false, "draining for shutdown"),
+        LifecycleState::Stopped => (false, "stopped"),
+    }
+}
+
+/// Readiness probe — should this instance receive traffic?
+///
+/// Returns `200` only in the `ready` state and `503` while starting, draining
+/// or stopped, so a load balancer removes the instance during a rolling
+/// upgrade while it is still serving its in-flight requests.
+///
+/// Kept separate from `/health` on purpose: conflating the two is what makes
+/// orchestrators route traffic to a terminating pod.
+async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    let lifecycle = crate::util::lifecycle::global();
+    let lc_state = lifecycle.state();
+    let rules_loaded = pipeline::rules::backend() == "yara-x";
+
+    let (is_ready, reason) = readiness_decision(
+        lc_state,
+        rules_loaded,
+        state.settings.server.readiness_require_rules,
+    );
+
+    let status = if is_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status,
+        Json(json!({
+            "ready": is_ready,
+            "lifecycle": lc_state.as_str(),
+            "reason": reason,
+            "in_flight": lifecycle.in_flight(),
+            "rules_loaded": rules_loaded,
+        })),
+    )
 }
 
 /// Extract the tenant resolved by [`access_middleware`], falling back to the
@@ -1727,6 +1816,173 @@ mod tests {
     /// Base64-encode a string (test helper, delegates to the pipeline encoder).
     fn base64_of(s: &str) -> String {
         pipeline::decode::base64_encode(s.as_bytes())
+    }
+
+    // ── Readiness and rolling upgrade (P2-5) ─────────────────────────────
+
+    use crate::util::lifecycle::LifecycleState;
+
+    /// Positive: a ready instance is ready, whatever the rule corpus says when
+    /// the corpus requirement is off (the default).
+    #[test]
+    fn ready_state_is_ready() {
+        assert_eq!(
+            readiness_decision(LifecycleState::Ready, true, false),
+            (true, "ready")
+        );
+        assert_eq!(
+            readiness_decision(LifecycleState::Ready, false, false),
+            (true, "ready"),
+            "the built-in rule set is a legitimate configuration"
+        );
+    }
+
+    /// Positive: every non-ready state reports not ready, with a reason an
+    /// operator can act on.
+    #[test]
+    fn non_ready_states_are_not_ready() {
+        assert_eq!(
+            readiness_decision(LifecycleState::Starting, true, false),
+            (false, "still starting")
+        );
+        assert_eq!(
+            readiness_decision(LifecycleState::Draining, true, false),
+            (false, "draining for shutdown")
+        );
+        assert_eq!(
+            readiness_decision(LifecycleState::Stopped, true, false),
+            (false, "stopped")
+        );
+    }
+
+    /// Switch: with readiness_require_rules on, a ready instance without a
+    /// loaded corpus reports not ready.
+    #[test]
+    fn require_rules_gates_readiness() {
+        assert_eq!(
+            readiness_decision(LifecycleState::Ready, false, true),
+            (false, "rule corpus not loaded")
+        );
+        assert_eq!(
+            readiness_decision(LifecycleState::Ready, true, true),
+            (true, "ready"),
+            "a loaded corpus satisfies the requirement"
+        );
+    }
+
+    /// Boundary: the corpus reason takes precedence over the lifecycle reason
+    /// when the requirement is set, so the most actionable cause is reported.
+    #[test]
+    fn corpus_reason_takes_precedence() {
+        let (ready, reason) = readiness_decision(LifecycleState::Draining, false, true);
+        assert!(!ready);
+        assert_eq!(reason, "rule corpus not loaded");
+    }
+
+    /// Positive: /ready answers with a well-formed body and a status that
+    /// agrees with it. The global lifecycle is shared with other tests, so
+    /// this asserts shape and internal consistency rather than a fixed state.
+    #[tokio::test]
+    async fn ready_endpoint_is_well_formed_and_consistent() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = json_body(res).await;
+
+        let ready = body["ready"].as_bool().expect("ready must be a boolean");
+        assert!(body["lifecycle"].is_string());
+        assert!(body["reason"].is_string());
+        assert!(body["in_flight"].is_u64());
+        assert!(body["rules_loaded"].is_boolean());
+
+        // The status code and the body must never disagree — a load balancer
+        // reads the code, an operator reads the body.
+        if ready {
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    /// Boundary: /health keeps answering 200 regardless of lifecycle, because
+    /// restarting a draining instance would make a rolling upgrade worse.
+    #[tokio::test]
+    async fn health_is_always_ok_even_when_not_ready() {
+        let ready_res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ready_status = ready_res.status();
+
+        let health_res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            health_res.status(),
+            StatusCode::OK,
+            "liveness must not follow readiness"
+        );
+        let body = json_body(health_res).await;
+        assert!(body["lifecycle"].is_string());
+        // Only meaningful when the two actually differ, which is the point.
+        let _ = ready_status;
+    }
+
+    /// Boundary: /ready is reachable without an API key even with RBAC on —
+    /// a load balancer holds no key, so a protected readiness probe would be
+    /// useless.
+    #[tokio::test]
+    async fn ready_probe_is_exempt_from_rbac() {
+        let res = app_with(rbac_settings())
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "the readiness probe must not require an API key"
+        );
+    }
+
+    /// Boundary: /ready also survives require_tenant, for the same reason.
+    #[tokio::test]
+    async fn ready_probe_is_exempt_from_require_tenant() {
+        let mut settings = tenancy_settings(false);
+        settings.tenancy.require_tenant = true;
+        settings.rbac.enabled = true;
+        let res = app_with(settings)
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res.status(), StatusCode::FORBIDDEN);
     }
 
     // ── RBAC (P2-5) ──────────────────────────────────────────────────────

@@ -230,9 +230,11 @@ pub fn tenant_of<'a>(auth: Authenticated<'a>) -> Option<&'a str> {
 /// most privileged capability — so a future route is denied to non-admins
 /// until it is deliberately classified here.
 pub fn required_permission(method: &str, path: &str) -> Option<Permission> {
-    // The liveness probe stays reachable so orchestrators can health-check
-    // without holding a key (subject to `acl.require_key_for_health`).
-    if path == "/health" {
+    // The liveness and readiness probes stay reachable so orchestrators can
+    // probe without holding a key (subject to `acl.require_key_for_health`).
+    // A readiness probe that required a key would be useless: the load
+    // balancer does not have one.
+    if path == "/health" || path == "/ready" {
         return None;
     }
 
@@ -436,6 +438,11 @@ mod tests {
     #[test]
     fn routes_map_to_expected_permissions() {
         assert_eq!(required_permission("GET", "/health"), None);
+        assert_eq!(
+            required_permission("GET", "/ready"),
+            None,
+            "the readiness probe must need no key — a load balancer has none"
+        );
         assert_eq!(
             required_permission("POST", "/api/v1/scan"),
             Some(Permission::Scan)

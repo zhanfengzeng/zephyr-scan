@@ -54,6 +54,30 @@ pub struct ServerConfig {
     pub icap_addr: String,
     /// Maximum number of concurrent scans.
     pub max_concurrency: usize,
+    /// Rolling upgrade: how long to keep serving after readiness is dropped,
+    /// before the listener closes.
+    ///
+    /// Load-balancer and Kubernetes endpoint removal is asynchronous. Closing
+    /// the listener the instant SIGTERM arrives means requests are still being
+    /// routed at a socket nobody is accepting on, which surfaces as a burst of
+    /// 502s on every deploy. Setting `/ready` to 503 and then waiting this
+    /// long gives the balancer time to notice. 0 disables the wait.
+    pub shutdown_drain_delay_ms: u64,
+    /// Rolling upgrade: hard cap on how long in-flight requests are given to
+    /// finish after the listener closes.
+    ///
+    /// Without a cap, one stuck scan holds the process open until the
+    /// orchestrator sends SIGKILL, which then drops every other in-flight
+    /// request too. When the grace period expires the process exits anyway and
+    /// says so in the log. 0 waits indefinitely.
+    pub shutdown_grace_ms: u64,
+    /// Readiness: require the yara-x rule corpus to be loaded before `/ready`
+    /// reports ready.
+    ///
+    /// Off by default, because running on the built-in rule set is a
+    /// legitimate configuration. Turn it on when a deployment must never take
+    /// traffic with a weaker rule set than the one it was configured for.
+    pub readiness_require_rules: bool,
 }
 
 impl Default for ServerConfig {
@@ -62,6 +86,9 @@ impl Default for ServerConfig {
             http_addr: "0.0.0.0:8080".into(),
             icap_addr: "0.0.0.0:1344".into(),
             max_concurrency: 256,
+            shutdown_drain_delay_ms: 5000,
+            shutdown_grace_ms: 30_000,
+            readiness_require_rules: false,
         }
     }
 }
@@ -922,6 +949,32 @@ mod tests {
         assert!(s.slo.latency_p99_ms > 0);
         assert!(s.slo.window > 0);
         assert!(s.slo.min_samples > 0);
+    }
+
+    /// Positive: the rolling-upgrade knobs ship with usable defaults — a drain
+    /// delay long enough for a load balancer to notice, and a grace cap so one
+    /// stuck scan cannot hold the process open until SIGKILL.
+    #[test]
+    fn rolling_upgrade_defaults_are_sane() {
+        let s = Settings::default();
+        assert_eq!(s.server.shutdown_drain_delay_ms, 5000);
+        assert_eq!(s.server.shutdown_grace_ms, 30_000);
+        assert!(
+            s.server.shutdown_grace_ms > s.server.shutdown_drain_delay_ms,
+            "grace must exceed the drain delay, or nothing is left to drain"
+        );
+        assert!(!s.server.readiness_require_rules);
+    }
+
+    /// Boundary: both shutdown knobs accept 0, meaning "no wait" and "wait
+    /// indefinitely" respectively, and the config still validates.
+    #[test]
+    fn rolling_upgrade_knobs_accept_zero() {
+        let mut s = Settings::default();
+        s.server.shutdown_drain_delay_ms = 0;
+        s.server.shutdown_grace_ms = 0;
+        s.server.readiness_require_rules = true;
+        assert!(s.validate().is_ok());
     }
 
     /// Switch: RBAC is off by default, so upgrading changes no behaviour.

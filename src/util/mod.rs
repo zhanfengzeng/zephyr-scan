@@ -1,6 +1,7 @@
 //! Shared utilities.
 
 pub mod audit;
+pub mod lifecycle;
 pub mod logger;
 pub mod metrics;
 pub mod siem;

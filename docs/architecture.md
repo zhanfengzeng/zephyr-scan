@@ -62,6 +62,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | CDR | `src/pipeline/cdr.rs` | Content disarm and reconstruction, mandatory re-scan gate |
 | SIEM Export | `src/util/siem.rs` | CEF / LEEF / RFC 5424 Syslog export over UDP or TCP |
 | SLO Alerting | `src/util/slo.rs` | Sliding-window SLO evaluation and breach alerts |
+| Lifecycle | `src/util/lifecycle.rs` | Startup / readiness / draining state for rolling upgrades |
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering, API key authentication, constant-time comparison |
@@ -582,6 +583,74 @@ Alerting behaviour:
 - **Fan-out** — each alert is logged on the `slo` target, counted as `zephyrscan_slo_alerts_total`, emitted on the `audit` target, and therefore also reaches the SIEM when export is enabled.
 
 The three counters from both components are appended to the same Prometheus document by the `/metrics` handler.
+
+## Lifecycle and Rolling Upgrade
+
+A gateway is upgraded by replacing one process with another, and that only
+works if the outgoing instance stops *receiving* traffic before it stops
+*accepting* connections. Two probes answer two different questions:
+
+| Probe | Question | Endpoint | During shutdown |
+|---|---|---|---|
+| Liveness | Is this process alive, or should it be restarted? | `GET /health` | **Still 200** |
+| Readiness | Should this instance receive traffic right now? | `GET /ready` | **503** |
+
+`/health` keeps answering yes while draining on purpose — restarting a
+draining instance turns a clean rolling upgrade into dropped requests. Point
+`livenessProbe` at `/health` and `readinessProbe` at `/ready`; pointing both at
+`/health` is what makes an orchestrator keep routing to a terminating pod.
+
+The lifecycle is a small state machine (`util::lifecycle`):
+`starting → ready → draining → stopped`. Transitions are `compare_exchange`
+based, so a drain requested during startup **cannot** be undone by a late
+`mark_ready` — a slow start would otherwise re-advertise an instance that is
+already shutting down.
+
+### Shutdown sequence
+
+```text
+SIGTERM / SIGINT
+   │
+   ├─ 1. state → draining           /ready now returns 503
+   │
+   ├─ 2. sleep shutdown_drain_delay  the load balancer notices and stops
+   │                                 routing (endpoint removal is asynchronous;
+   │                                 closing the listener immediately means
+   │                                 requests are still arriving at a socket
+   │                                 nobody accepts on — a 502 on every deploy)
+   │
+   ├─ 3. stop accepting connections, let in-flight requests finish
+   │      • HTTP: axum graceful shutdown
+   │      • ICAP: listener closed, in-flight connections awaited
+   │
+   └─ 4. after shutdown_grace_ms, exit regardless and log what was abandoned
+```
+
+Three details that matter:
+
+- **The grace cap is not optional in practice.** Without it, one stuck scan
+  holds the process open until the orchestrator sends SIGKILL, which then drops
+  every *other* in-flight request as well.
+- **ICAP drains too.** Previously the accept loop was aborted and the process
+  exited, cutting in-flight ICAP scans off mid-response — the proxy received a
+  truncated reply rather than the real verdict. In a fail-closed gateway that
+  is the worst outcome available: the payload was neither delivered nor cleanly
+  refused.
+- **Draining never changes a verdict.** It is an availability state. In-flight
+  scans run to completion and return their real verdict; nothing is waved
+  through because the process is shutting down.
+
+`readiness_require_rules` additionally gates readiness on the yara-x corpus
+being loaded. It is off by default because running on the built-in rule set is
+a legitimate configuration; enable it where a deployment must never take
+traffic with weaker rules than it was configured for.
+
+The probes are exempt from RBAC and from `require_tenant`, since a load
+balancer and a kubelet hold no API key. `acl.require_key_for_health` still
+protects both where a deployment wants that. `/metrics` exposes
+`zephyrscan_ready`, `zephyrscan_in_flight_requests` and
+`zephyrscan_lifecycle_state{state=…}` so an upgrade can be watched from a
+dashboard rather than by scraping the probe.
 
 ## Access Control: ACL, RBAC and Tenancy
 

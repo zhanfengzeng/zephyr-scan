@@ -44,12 +44,52 @@ use crate::server::AppState;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Bind and serve ICAP until the process is asked to stop.
+///
+/// Equivalent to [`serve_with_shutdown`] with a shutdown signal that never
+/// fires — kept for callers that just want a listener.
 pub async fn serve(addr: &str, state: AppState) -> crate::Result<()> {
+    serve_with_shutdown(addr, state, std::future::pending::<()>()).await
+}
+
+/// Bind and serve ICAP, draining gracefully when `shutdown` resolves.
+///
+/// On shutdown the listener stops accepting, but **connections already being
+/// served run to completion**. Aborting the accept loop and exiting the
+/// process immediately — the previous behaviour — cut in-flight scans off
+/// mid-request, so the proxy received a truncated ICAP response rather than
+/// the real verdict. In a fail-closed gateway that is the worst possible
+/// outcome: the payload was neither delivered nor cleanly refused.
+///
+/// In-flight connections are counted and awaited for up to
+/// `server.shutdown_grace_ms`; whatever remains after that is abandoned with
+/// a warning, so one stuck client cannot hold the process open until the
+/// orchestrator sends SIGKILL.
+pub async fn serve_with_shutdown<F>(addr: &str, state: AppState, shutdown: F) -> crate::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(addr = %addr, "ICAP listener bound");
 
+    let in_flight = Arc::new(AtomicU64::new(0));
+    let mut shutdown = std::pin::pin!(shutdown);
+
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            // Bias towards shutdown so a flood of new connections cannot
+            // starve the drain and keep the loop running.
+            biased;
+            _ = &mut shutdown => {
+                tracing::info!("ICAP shutdown signal received; no longer accepting connections");
+                break;
+            }
+            accepted = listener.accept() => accepted,
+        };
+
+        let (stream, peer) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "ICAP accept failed");
@@ -69,12 +109,45 @@ pub async fn serve(addr: &str, state: AppState) -> crate::Result<()> {
         }
 
         let state = state.clone();
+        let counter = Arc::clone(&in_flight);
+        counter.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             if let Err(err) = handle_connection(stream, state).await {
                 tracing::warn!(peer = %peer, error = %err, "ICAP connection failed");
             }
+            counter.fetch_sub(1, Ordering::SeqCst);
         });
     }
+
+    // Listener is dropped here, so nothing new arrives. Wait for the
+    // connections already being served.
+    let grace = std::time::Duration::from_millis(state.settings.server.shutdown_grace_ms);
+    let deadline = if grace.is_zero() {
+        None
+    } else {
+        Some(Instant::now() + grace)
+    };
+
+    loop {
+        let remaining = in_flight.load(Ordering::SeqCst);
+        if remaining == 0 {
+            tracing::info!("ICAP drained; all in-flight connections completed");
+            break;
+        }
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    abandoned = remaining,
+                    grace_ms = state.settings.server.shutdown_grace_ms,
+                    "ICAP grace period expired; abandoning in-flight connections"
+                );
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    Ok(())
 }
 
 /// Parsed ICAP request.

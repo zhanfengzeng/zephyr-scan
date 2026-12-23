@@ -243,11 +243,17 @@ async fn main() -> Result<()> {
     }
 
     // ICAP runs as a background task; if it dies the process keeps serving
-    // HTTP but the failure is logged loudly.
+    // HTTP but the failure is logged loudly. It is given a shutdown channel so
+    // in-flight ICAP scans finish rather than being cut off mid-response.
+    let (icap_shutdown_tx, icap_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let icap_addr = settings.server.icap_addr.clone();
     let icap_state = state.clone();
     let icap_task = tokio::spawn(async move {
-        if let Err(err) = icap::serve(&icap_addr, icap_state).await {
+        if let Err(err) = icap::serve_with_shutdown(&icap_addr, icap_state, async move {
+            let _ = icap_shutdown_rx.await;
+        })
+        .await
+        {
             tracing::error!(error = %err, "ICAP server exited");
         }
     });
@@ -257,12 +263,75 @@ async fn main() -> Result<()> {
     tracing::info!(addr = %settings.server.http_addr, "HTTP listener bound");
 
     let app = http::router(state);
+    let lifecycle = util::lifecycle::global();
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Everything is bound and configured — this instance can take traffic.
+    lifecycle.mark_ready();
+    tracing::info!("zephyr-scan ready");
 
-    icap_task.abort();
+    // The shutdown future drives the whole rolling-upgrade sequence rather
+    // than simply resolving axum's graceful shutdown.
+    let drain_delay = std::time::Duration::from_millis(settings.server.shutdown_drain_delay_ms);
+    let grace = std::time::Duration::from_millis(settings.server.shutdown_grace_ms);
+    let http_shutdown = {
+        let lifecycle = lifecycle.clone();
+        async move {
+            wait_for_shutdown_signal().await;
+
+            // 1. Stop advertising readiness. /ready now returns 503, so the
+            //    load balancer starts taking this instance out of the pool.
+            if lifecycle.begin_drain() {
+                tracing::info!("draining: readiness withdrawn, finishing in-flight requests");
+            }
+
+            // 2. Keep serving while the balancer notices. Endpoint removal is
+            //    asynchronous; closing the listener immediately would mean
+            //    requests still arriving at a socket nobody accepts on.
+            if !drain_delay.is_zero() {
+                tracing::info!(
+                    drain_delay_ms = drain_delay.as_millis() as u64,
+                    "serving while the load balancer drains this instance"
+                );
+                tokio::time::sleep(drain_delay).await;
+            }
+        }
+    };
+
+    // 3. Stop accepting new HTTP connections and let in-flight requests finish,
+    //    bounded by the grace period so one stuck scan cannot hang the process
+    //    until the orchestrator sends SIGKILL.
+    let serve_result = if grace.is_zero() {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(http_shutdown)
+            .await
+    } else {
+        match tokio::time::timeout(
+            grace + drain_delay,
+            axum::serve(listener, app).with_graceful_shutdown(http_shutdown),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    grace_ms = grace.as_millis() as u64,
+                    in_flight = lifecycle.in_flight(),
+                    "HTTP grace period expired; exiting with requests still in flight"
+                );
+                Ok(())
+            }
+        }
+    };
+    serve_result?;
+
+    // 4. Drain ICAP: stop accepting, wait for in-flight connections.
+    let _ = icap_shutdown_tx.send(());
+    match tokio::time::timeout(grace.max(std::time::Duration::from_millis(1)), icap_task).await {
+        Ok(_) => tracing::info!("ICAP listener stopped"),
+        Err(_) => tracing::warn!("ICAP listener did not stop within the grace period"),
+    }
+
+    lifecycle.mark_stopped();
     tracing::info!("zephyr-scan stopped");
     Ok(())
 }
@@ -565,7 +634,11 @@ fn parse_config_path() -> Option<PathBuf> {
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM.
-async fn shutdown_signal() {
+///
+/// Only reports that a signal arrived; the caller owns the drain sequence, so
+/// the ordering of "withdraw readiness" and "close the listener" stays visible
+/// in one place instead of being hidden inside this future.
+async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };

@@ -39,6 +39,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **📡 SIEM native** — CEF, LEEF and RFC 5424 Syslog export over UDP/TCP, on a bounded queue so a dead collector can never stall a scan
 - **📈 SLO alerting** — p99 latency, error-rate and block-rate objectives with cooldown and no cold-start paging
 - **👥 Multi-tenant and role-scoped** — per-tenant policies with per-tenant caches, and admin/operator/scanner/readonly roles on API keys
+- **🔄 Clean rolling upgrades** — separate readiness probe, drain delay and a grace cap, so a deploy does not drop in-flight scans
 
 ## 🧬 Detection Layers
 
@@ -153,6 +154,7 @@ ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdic
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness probe |
+| GET | `/ready` | Readiness probe — point your load balancer here |
 | GET | `/api/v1/status` | Engine status, loaded rule count, active backend |
 | POST | `/api/v1/scan` | Scan a raw payload (`Content-Type` drives format detection) |
 | POST | `/api/v1/scan/cdr` | Scan and return a disarmed, re-scanned copy (requires `cdr.enabled`) |

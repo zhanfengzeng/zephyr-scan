@@ -6,11 +6,64 @@ Base URL: `http://<host>:8080`
 
 ### `GET /health`
 
-Liveness probe. Returns `200` when the process is alive.
+Liveness probe. Returns `200` for as long as the process is alive —
+**including while draining**, because restarting a draining instance turns a
+clean rolling upgrade into dropped requests. Use `/ready` to decide whether to
+route traffic.
 
 ```json
-{ "status": "ok" }
+{ "status": "ok", "lifecycle": "ready" }
 ```
+
+### `GET /ready`
+
+Readiness probe — should this instance receive traffic right now?
+
+Distinct from `/health`, which reports liveness only. **Point your load
+balancer and Kubernetes `readinessProbe` here**, and your `livenessProbe` at
+`/health`. Conflating the two is what makes an orchestrator keep routing to a
+terminating pod during a deploy.
+
+Ready (`200 OK`):
+
+```json
+{
+  "ready": true,
+  "lifecycle": "ready",
+  "reason": "ready",
+  "in_flight": 3,
+  "rules_loaded": true
+}
+```
+
+Not ready (`503 Service Unavailable`):
+
+```json
+{
+  "ready": false,
+  "lifecycle": "draining",
+  "reason": "draining for shutdown",
+  "in_flight": 1,
+  "rules_loaded": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `ready` | `true` only in the `ready` state |
+| `lifecycle` | `starting` / `ready` / `draining` / `stopped` |
+| `reason` | `ready`, `still starting`, `draining for shutdown`, `stopped`, or `rule corpus not loaded` |
+| `in_flight` | Requests currently being served — watch this reach zero while draining |
+| `rules_loaded` | Whether the yara-x corpus is loaded |
+
+| Code | Meaning |
+|---|---|
+| `200` | Ready for traffic |
+| `503` | Starting, draining, stopped, or the required rule corpus is missing |
+
+The probe requires no API key and no tenant, even with RBAC and
+`require_tenant` enabled — a load balancer holds neither. `acl.require_key_for_health`
+protects both probes where a deployment wants that.
 
 ### `GET /api/v1/status`
 
@@ -290,6 +343,9 @@ SIEM export and SLO alerting append their own counters to the same document:
 |---|---|---|
 | `zephyrscan_siem_events_total` | `outcome` = `queued` / `sent` / `dropped` / `failed` | Export pipeline counters. A rising `dropped` means the collector cannot keep up; scanning is unaffected |
 | `zephyrscan_slo_alerts_total` | `objective` = `latency` / `error_rate` / `block_rate` | SLO breaches alerted since start |
+| `zephyrscan_ready` | — | Gauge: `1` when this instance should receive traffic |
+| `zephyrscan_in_flight_requests` | — | Gauge: requests currently being served |
+| `zephyrscan_lifecycle_state` | `state` = `starting` / `ready` / `draining` / `stopped` | Gauge: `1` for the active state |
 
 ### `POST /api/v1/feedback`
 

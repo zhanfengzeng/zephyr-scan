@@ -222,7 +222,11 @@ impl Metrics {
     }
 }
 
-/// Render the counters owned by the SIEM exporter and the SLO evaluator.
+/// Render lifecycle and SIEM/SLO state, appended to the same document.
+///
+/// `zephyrscan_ready` is a gauge (1 = this instance should receive traffic) so
+/// a dashboard can show a rolling upgrade progressing without having to scrape
+/// the `/ready` probe separately.
 ///
 /// Kept separate from [`Metrics::render_prometheus`] so the scan counters stay
 /// independent of the observability transports — the `/metrics` handler
@@ -248,6 +252,42 @@ pub fn render_export_and_slo() -> String {
             &[("outcome", label)],
             value,
         );
+    }
+
+    // Lifecycle gauges.
+    let lifecycle = crate::util::lifecycle::global();
+    out.push_str(
+        "# HELP zephyrscan_ready Whether this instance should receive traffic (1 = ready).\n",
+    );
+    out.push_str("# TYPE zephyrscan_ready gauge\n");
+    out.push_str(&format!(
+        "zephyrscan_ready {}\n",
+        u8::from(lifecycle.is_ready())
+    ));
+
+    out.push_str("# HELP zephyrscan_in_flight_requests Requests currently being served.\n");
+    out.push_str("# TYPE zephyrscan_in_flight_requests gauge\n");
+    out.push_str(&format!(
+        "zephyrscan_in_flight_requests {}\n",
+        lifecycle.in_flight()
+    ));
+
+    out.push_str(
+        "# HELP zephyrscan_lifecycle_state Current lifecycle state, 1 for the active one.\n",
+    );
+    out.push_str("# TYPE zephyrscan_lifecycle_state gauge\n");
+    let current = lifecycle.state();
+    for state in [
+        crate::util::lifecycle::LifecycleState::Starting,
+        crate::util::lifecycle::LifecycleState::Ready,
+        crate::util::lifecycle::LifecycleState::Draining,
+        crate::util::lifecycle::LifecycleState::Stopped,
+    ] {
+        out.push_str(&format!(
+            "zephyrscan_lifecycle_state{{state=\"{}\"}} {}\n",
+            state.as_str(),
+            u8::from(state == current)
+        ));
     }
 
     out.push_str("# HELP zephyrscan_slo_alerts_total SLO breach alerts by objective.\n");

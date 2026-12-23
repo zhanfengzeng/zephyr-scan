@@ -79,3 +79,48 @@ icap_addr = "0.0.0.0:1344"
 #   Note:    Requests above this limit queue, preventing memory exhaustion
 #   Recommend: CPU cores × 4 ~ CPU cores × 8
 max_concurrency = 256
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Probes — liveness vs readiness                                          │
+# └─────────────────────────────────────────────────────────────────────────┘
+#
+#   GET /health  "is this process alive, or should it be restarted?"
+#                200 for as long as the process runs, INCLUDING while
+#                draining. Restarting a draining instance turns a clean
+#                rolling upgrade into dropped requests.
+#
+#   GET /ready   "should this instance receive traffic right now?"
+#                200 only in the `ready` state; 503 while starting, draining
+#                or stopped. Point your load-balancer health check and
+#                Kubernetes readinessProbe HERE, not at /health.
+
+# Drain delay — how long to keep serving AFTER readiness is withdrawn, before
+# the listener closes.
+#   Type:    Integer (milliseconds)
+#   Default: 5000
+#   Meaning: Endpoint removal is asynchronous. Closing the listener the instant
+#            SIGTERM arrives means requests are still being routed at a socket
+#            nobody accepts on — a burst of 502s on every deploy. This gives the
+#            balancer time to observe /ready returning 503. Tune to your
+#            infrastructure. 0 closes immediately.
+shutdown_drain_delay_ms = 5000
+
+# Grace period — hard cap on how long in-flight requests get to finish once the
+# listener has closed.
+#   Type:    Integer (milliseconds)
+#   Default: 30000
+#   Meaning: Without a cap, one stuck scan holds the process open until the
+#            orchestrator sends SIGKILL, which then drops every other in-flight
+#            request too. On expiry the process exits and logs how many
+#            requests were abandoned. 0 waits indefinitely.
+shutdown_grace_ms = 30000
+
+# Readiness requires the yara-x rule corpus to be loaded
+#   Type:    Boolean
+#   Default: false
+#   Meaning: Running on the built-in rule set is a legitimate configuration, so
+#            by default it does not affect readiness. Enable when a deployment
+#            must never take traffic with a weaker rule set than configured —
+#            a missing or uncompilable corpus then leaves the instance unready
+#            instead of serving degraded.
+readiness_require_rules = false

@@ -47,6 +47,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
 | Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation |
+| Lifecycle | `src/util/lifecycle.rs` | Readiness, draining and graceful shutdown |
 
 ## Non-Negotiable Invariants
 

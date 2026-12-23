@@ -267,6 +267,56 @@ rules_hot_reload = true              # Enable auto-reload (default: true)
 rules_reload_interval_secs = 60      # Check interval (default: 60s)
 ```
 
+## Rolling Upgrades
+
+The engine distinguishes **liveness** from **readiness**, and shutting down
+properly depends on using the right one.
+
+| Probe | Endpoint | Use for |
+|---|---|---|
+| Liveness | `GET /health` | Kubernetes `livenessProbe` — restart if it fails |
+| Readiness | `GET /ready` | Kubernetes `readinessProbe` and load-balancer health checks |
+
+Do **not** point both at `/health`. `/health` answers `200` while draining, so
+a readiness probe aimed at it keeps sending traffic to a terminating pod.
+
+```yaml
+# Kubernetes
+livenessProbe:
+  httpGet: { path: /health, port: 8080 }
+  periodSeconds: 10
+readinessProbe:
+  httpGet: { path: /ready, port: 8080 }
+  periodSeconds: 2
+  failureThreshold: 1      # leave the pool on the first 503
+```
+
+Shutdown sequence on `SIGTERM`:
+
+1. state becomes `draining` and `/ready` starts returning `503`
+2. the process **keeps serving** for `server.shutdown_drain_delay_ms` (default
+   5000) while the load balancer notices — endpoint removal is asynchronous, so
+   closing the listener immediately causes a burst of `502` on every deploy
+3. the listener closes and in-flight requests run to completion, HTTP and ICAP
+   alike; ICAP connections already being served are drained rather than cut off
+   mid-response
+4. after `server.shutdown_grace_ms` (default 30000) the process exits anyway and
+   logs how many requests were abandoned
+
+Set `terminationGracePeriodSeconds` above the sum of the drain delay and the
+grace period, or Kubernetes will `SIGKILL` the process part-way through its own
+drain and you lose the benefit of all of the above.
+
+```toml
+# conf/zephyrscan.toml — [server]
+shutdown_drain_delay_ms = 5000
+shutdown_grace_ms = 30000
+readiness_require_rules = false   # true = never serve with built-in rules only
+```
+
+Watch an upgrade on `zephyrscan_ready`, `zephyrscan_in_flight_requests` and
+`zephyrscan_lifecycle_state` rather than by scraping the probe by hand.
+
 ## Running Behind a Proxy
 
 ZephyrScan is designed to be deployed behind Squid or a similar ICAP-capable proxy. For the Squid config snippet see `docs/api.md`.
