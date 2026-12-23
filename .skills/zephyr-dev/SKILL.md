@@ -35,13 +35,18 @@ cargo fmt --all -- --check     # verify formatting (CI does this)
 
 ## Before committing
 
-All three must pass — CI runs them with `RUSTFLAGS: -D warnings`:
+CI runs all three with `RUSTFLAGS: -D warnings`:
 
 ```bash
 cargo fmt --all -- --check     # format check (equivalent to Prettier)
 cargo clippy --all-targets --all-features   # lint (equivalent to ESLint)
-cargo test                     # tests
+cargo test                     # tests — only when the user asks, see below
 ```
+
+Always run `cargo fmt` and `cargo clippy` before committing. Run `cargo test`
+**only when the user has asked for it** (see "Running tests requires explicit
+user instruction" below); if it was not run, say so in the commit summary
+rather than claiming a green suite.
 
 ### Rust toolchain vs Node.js
 
@@ -147,6 +152,38 @@ Every new feature needs at least:
 | Negative | ≥1 | Verify no false positives |
 | Switch | ≥1 | Verify behavior when disabled |
 | Boundary | ≥1 | Empty input, oversized input, etc. |
+
+### Running tests requires explicit user instruction
+
+**Writing tests is mandatory; running them is not.** After finishing a code
+change, the default is to **write the test cases and the test documentation and
+stop there** — do **not** execute `cargo test` unless the user has explicitly
+asked for it in their message.
+
+| User instruction | Write tests + docs | Run `cargo test` |
+|---|---|---|
+| Says nothing about running tests | Yes | **No** |
+| "跑一下测试" / "run the tests" / "执行单元测试" / "verify" | Yes | Yes |
+
+Rationale: the user decides when the (slow) test suite is worth running, and
+often batches verification themselves. Writing the tests is the deliverable;
+executing them is a separate, explicitly-requested step.
+
+While tests are **not** run:
+
+- Keep writing all four test categories, and keep updating `docs/testing.md`.
+- Report the new/updated tests in your summary, and state plainly that they
+  were **written but not executed** — never imply a passing run that did not
+  happen, and never quote test counts as measured unless they were measured.
+- Say so explicitly: e.g. "Added N unit tests and updated `docs/testing.md`;
+  tests not executed (no instruction to run)."
+
+`cargo fmt` and `cargo clippy` are **not** covered by this rule — they are fast
+static checks, and may be run as usual.
+
+When the user *does* ask to run tests, report the outcome faithfully, including
+failures and skipped steps.
+
 
 ## Adding a dependency
 

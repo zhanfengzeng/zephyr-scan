@@ -103,6 +103,20 @@ Every new feature needs at least:
 
 See `docs/testing.md` for details.
 
+### Running tests requires explicit user instruction
+
+**Writing tests is mandatory; running them is not.** After completing a code
+change, write the unit tests and the test documentation — then stop. Do **not**
+run `cargo test` unless the user explicitly asks for it in their message (e.g.
+"跑一下测试" / "执行单元测试" / "run the tests" / "verify"). If they say
+nothing about running tests, do not run them.
+
+- Keep writing all four test categories and keep updating `docs/testing.md`.
+- In the summary, list the tests added/updated and state plainly that they were
+  **written but not executed**. Never report a passing run that did not happen.
+- `cargo fmt` and `cargo clippy` are not covered by this rule and may be run
+  as usual.
+
 ## Key Files
 
 | File | Description |
@@ -127,4 +141,6 @@ Use [Conventional Commits](https://www.conventionalcommits.org/). See `.skills/z
 
 - No AI fingerprints (Co-Authored-By, etc.)
 - Commit messages in English: `<type>(<scope>): <subject>`
-- Before committing: `cargo fmt`, `cargo clippy`, `cargo test` must pass
+- Before committing: `cargo fmt` and `cargo clippy` must pass; run `cargo test`
+  only if the user asked for it (see "Running tests requires explicit user
+  instruction" above)

@@ -125,6 +125,12 @@ zephyr-scan/
 
 ## Running Tests
 
+> **Policy:** code changes must always ship with test cases and updated test
+> documentation, but the suite itself is only *executed* when explicitly
+> requested. If no instruction to run the tests was given, write the tests and
+> stop — and say plainly that they were written but not executed, rather than
+> implying a passing run.
+
 ```bash
 # All tests
 cargo test

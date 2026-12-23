@@ -185,7 +185,10 @@ Same as commit format: `<type>(<scope>): <subject>`
 2. **No secrets** — Keys, passwords, tokens must not be committed
 3. **No generated files** — `target/`, `*.onnx`, `data/` are in `.gitignore`
 4. **No direct push to main** — Merge via PR
-5. **No skipping CI** — `cargo fmt`, `cargo clippy`, `cargo test` must pass
+5. **No skipping CI** — `cargo fmt` and `cargo clippy` must pass. `cargo test`
+   is run only when the user asks for it (see `.skills/zephyr-dev/SKILL.md`,
+   "Running tests requires explicit user instruction"); if it was not run, say
+   so in the summary instead of claiming a green suite
 
 ## Pre-commit checklist
 
@@ -198,7 +201,8 @@ cargo fmt --all
 # 2. Lint (equivalent to ESLint)
 cargo clippy --all-targets --all-features
 
-# 3. Test
+# 3. Test — ONLY when the user asked to run the tests
+#    (write the tests either way; executing them needs explicit instruction)
 cargo test
 
 # 4. Check for AI fingerprints
