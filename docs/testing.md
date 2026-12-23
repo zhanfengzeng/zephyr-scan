@@ -11,7 +11,8 @@ zephyr-scan/
 │   │   ├── rules.rs              # 23 rule engine tests
 │   │   ├── decode.rs             # 9 decode / multi-view tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
-│   │   ├── analyzer.rs           # 24 AI analyzer tests
+│   │   ├── analyzer.rs           # 35 AI analyzer tests
+│   │   ├── feedback.rs           # 4 FP/FN feedback loop tests
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
 │   │   ├── ioc.rs                # 7 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
@@ -22,7 +23,7 @@ zephyr-scan/
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 18 pipeline orchestration tests
-│   ├── config/mod.rs             # 8 config loading tests
+│   ├── config/mod.rs             # 10 config loading tests
 │   ├── util/logger.rs            # 6 logging tests
 │   ├── util/metrics.rs           # 4 metrics tests
 │   └── util/audit.rs             # 3 audit event tests
@@ -31,7 +32,7 @@ zephyr-scan/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 19 HTTP API tests
+│       ├── http.rs               # 25 HTTP API tests
 │       ├── icap.rs               # 15 ICAP protocol tests
 │       └── tasks.rs              # 4 async task registry tests
 │
@@ -55,7 +56,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 346; integration tests = 34 + 15 + 7 = 56.
+**Measured totals:** unit (lib) tests = 366; integration tests = 34 + 15 + 7 = 56.
 
 ## Test Coverage
 
@@ -68,7 +69,8 @@ zephyr-scan/
 | `rules.rs` | 23 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout, versioning, rollback/redo |
 | `decode.rs` | 9 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
-| `analyzer.rs` | 24 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict |
+| `analyzer.rs` | 35 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary |
+| `feedback.rs` | 4 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary |
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
 | `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
@@ -79,14 +81,14 @@ zephyr-scan/
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 8 | Defaults, threshold validation, missing file fallback, include, precedence |
+| `config/mod.rs` | 10 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
 | `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 19 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics |
+| `http.rs` | 25 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 

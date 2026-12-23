@@ -200,6 +200,89 @@ zephyrscan_action_total{action="block"} 2
 zephyrscan_scan_duration_ms_bucket{le="100"} 30
 ```
 
+### `POST /api/v1/feedback`
+
+Label a previous scan outcome as a false positive or a false negative. This
+is the input side of the detection-quality feedback loop; the records are what
+rule and model tuning is driven from.
+
+Request body (`application/json`):
+
+```json
+{
+  "scan_id": "0f9a1c2b",
+  "label": "false_positive",
+  "note": "benign HL7 message flagged by heuristic.long_base64_run",
+  "engine": "heuristic"
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `scan_id` | yes | `id` from the `ScanReport` being labeled |
+| `label` | yes | `false_positive` or `false_negative` |
+| `note` | no | Short operator note. Must not contain payload data |
+| `engine` | no | Engine that produced the disputed finding (`precheck`, `parser`, `rule`, `ai`, `sandbox`, `decoder`, `heuristic`, `binary`, `vba`, `pdf`, `archive`, `ioc`, `decode`) |
+
+Response (`202 Accepted`) — the stored record, including a server-assigned
+`created_at` (RFC 3339):
+
+```json
+{
+  "scan_id": "0f9a1c2b",
+  "label": "false_positive",
+  "note": "benign HL7 message flagged by heuristic.long_base64_run",
+  "engine": "heuristic",
+  "created_at": "2026-12-23T09:14:22Z"
+}
+```
+
+| Code | Meaning |
+|---|---|
+| `202` | Feedback recorded |
+| `400` | `scan_id` is empty, or the body is not valid JSON / the label is unknown |
+| `403` | Feedback is disabled (`scan.feedback_enabled = false`) |
+
+Only identifiers and the operator note are stored — **no payload bytes ever
+enter the feedback store**. A bounded in-memory ring retains the most recent
+1000 records (oldest evicted first); production deployments should forward
+records to durable storage, as the store is process-local and non-durable.
+
+The endpoint is gated by `scan.feedback_enabled` (default `true`). When set to
+`false`, submissions are refused with `403` **before** anything is stored, so a
+deployment that must not retain operator notes can turn the loop off entirely.
+
+### `GET /api/v1/feedback`
+
+Read back the accumulated counters and the most recent records, newest first.
+
+Query parameters:
+
+| Parameter | Default | Max | Description |
+|---|---|---|---|
+| `limit` | `50` | `500` | Maximum number of recent records to return |
+
+Response (`200 OK`):
+
+```json
+{
+  "false_positives": 12,
+  "false_negatives": 3,
+  "recent": [
+    {
+      "scan_id": "0f9a1c2b",
+      "label": "false_positive",
+      "note": "benign HL7 message",
+      "engine": "heuristic",
+      "created_at": "2026-12-23T09:14:22Z"
+    }
+  ]
+}
+```
+
+The counters are cumulative and are **not** bounded by `limit` — only `recent`
+is. Requesting `limit=0` returns the counters with an empty `recent` array.
+
 ### `POST /api/v1/rules/reload`
 
 Hot-reload YARA rules. Recompiles all `.yar` files from `scan.rules_dir`. On compilation failure the old engine is preserved unchanged — an update must never weaken existing protection.

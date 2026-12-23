@@ -39,6 +39,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/scan/async", post(scan_async))
         .route("/api/v1/scan/async/{id}", get(scan_async_status))
         .route("/api/v1/scan/batch", post(scan_batch))
+        .route(
+            "/api/v1/feedback",
+            post(feedback_submit).get(feedback_summary),
+        )
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/rules/reload", post(rules_reload))
         .route("/api/v1/rules/rollback", post(rules_rollback))
@@ -406,6 +410,46 @@ async fn scan_batch(
     (StatusCode::OK, Json(json!({ "results": results }))).into_response()
 }
 
+/// Submit operator feedback on a scan (false positive / false negative).
+///
+/// Closes the detection-quality loop: labeled outcomes are recorded for review
+/// and rule/model tuning. Never carries payload bytes. Returns `403` when
+/// `scan.feedback_enabled` is false — the switch is honoured before anything
+/// is stored, so a disabled deployment retains nothing.
+async fn feedback_submit(
+    State(state): State<AppState>,
+    Json(req): Json<pipeline::feedback::FeedbackRequest>,
+) -> impl IntoResponse {
+    if !state.settings.scan.feedback_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "feedback is disabled by configuration" })),
+        )
+            .into_response();
+    }
+    if req.scan_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "scan_id is required" })),
+        )
+            .into_response();
+    }
+    let rec = pipeline::feedback::record(req);
+    (StatusCode::ACCEPTED, Json(rec)).into_response()
+}
+
+/// Query recorded feedback counters and recent records.
+#[derive(Deserialize)]
+struct FeedbackQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn feedback_summary(Query(q): Query<FeedbackQuery>) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50).min(500);
+    (StatusCode::OK, Json(pipeline::feedback::summary(limit))).into_response()
+}
+
 /// OpenAPI 3.0 description of the scan API.
 async fn openapi() -> impl IntoResponse {
     (StatusCode::OK, Json(openapi_spec())).into_response()
@@ -471,6 +515,27 @@ fn openapi_spec() -> serde_json::Value {
                     }
                 }
             },
+            "/api/v1/feedback": {
+                "post": {
+                    "summary": "Label a scan outcome as false positive or false negative",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FeedbackRequest" } } }
+                    },
+                    "responses": {
+                        "202": { "description": "Feedback recorded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FeedbackRecord" } } } },
+                        "400": { "description": "Missing scan_id or invalid body" },
+                        "403": { "description": "Feedback disabled by configuration" }
+                    }
+                },
+                "get": {
+                    "summary": "Feedback counters and recent records",
+                    "parameters": [ { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 500, "default": 50 } } ],
+                    "responses": {
+                        "200": { "description": "Feedback summary", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FeedbackSummary" } } } }
+                    }
+                }
+            },
             "/api/v1/rules/reload": { "post": { "summary": "Hot-reload YARA rules", "responses": { "200": { "description": "OK" } } } },
             "/api/v1/rules/rollback": { "post": { "summary": "Roll back to the previous rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to roll back" } } } },
             "/api/v1/rules/redo": { "post": { "summary": "Re-apply a rolled-back rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to redo" } } } },
@@ -512,6 +577,34 @@ fn openapi_spec() -> serde_json::Value {
                         "status": { "type": "string", "enum": ["pending", "running", "completed", "failed"] },
                         "report": { "$ref": "#/components/schemas/ScanReport" },
                         "error": { "type": "string" }
+                    }
+                },
+                "FeedbackRequest": {
+                    "type": "object",
+                    "required": ["scan_id", "label"],
+                    "properties": {
+                        "scan_id": { "type": "string", "description": "Scan report id being labeled" },
+                        "label": { "type": "string", "enum": ["false_positive", "false_negative"] },
+                        "note": { "type": "string", "description": "Optional operator note; must not contain payload data" },
+                        "engine": { "type": "string", "description": "Engine that produced the disputed finding" }
+                    }
+                },
+                "FeedbackRecord": {
+                    "type": "object",
+                    "properties": {
+                        "scan_id": { "type": "string" },
+                        "label": { "type": "string", "enum": ["false_positive", "false_negative"] },
+                        "note": { "type": "string" },
+                        "engine": { "type": "string" },
+                        "created_at": { "type": "string", "format": "date-time" }
+                    }
+                },
+                "FeedbackSummary": {
+                    "type": "object",
+                    "properties": {
+                        "false_positives": { "type": "integer", "format": "int64" },
+                        "false_negatives": { "type": "integer", "format": "int64" },
+                        "recent": { "type": "array", "items": { "$ref": "#/components/schemas/FeedbackRecord" } }
                     }
                 },
                 "ScanReport": {
@@ -557,8 +650,6 @@ async fn read_body_streaming(
     cfg: &crate::config::ScanConfig,
     content_type: Option<&str>,
 ) -> StreamOutcome {
-    use http_body_util::BodyExt;
-
     let window_size = cfg.stream_window_kb * 1024;
     let max_bytes = cfg.max_body_bytes;
 
@@ -822,6 +913,11 @@ mod tests {
     fn app() -> Router {
         let state = AppState::new(Settings::default(), CacheManager::disabled());
         router(state)
+    }
+
+    /// Build a router from modified settings, for switch-off tests.
+    fn app_with(settings: Settings) -> Router {
+        router(AppState::new(settings, CacheManager::disabled()))
     }
 
     #[tokio::test]
@@ -1100,6 +1196,95 @@ mod tests {
         let spec = json_body(res).await;
         assert_eq!(spec["openapi"], "3.0.3");
         assert!(spec["paths"]["/api/v1/scan/async"].is_object());
+        assert!(spec["paths"]["/api/v1/feedback"]["post"].is_object());
+        assert!(spec["paths"]["/api/v1/feedback"]["get"].is_object());
+        assert!(spec["components"]["schemas"]["FeedbackSummary"].is_object());
+    }
+
+    // ── Feedback loop (P2-4) ────────────────────────────────────────────
+
+    /// Positive: submitting feedback returns 202 with the stored record.
+    #[tokio::test]
+    async fn feedback_submit_returns_accepted() {
+        let res = app()
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "fb-1", "label": "false_positive", "note": "benign" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let rec = json_body(res).await;
+        assert_eq!(rec["scan_id"], "fb-1");
+        assert_eq!(rec["label"], "false_positive");
+    }
+
+    /// Negative: feedback without a scan_id is rejected with 400.
+    #[tokio::test]
+    async fn feedback_missing_scan_id_is_400() {
+        let res = app()
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "", "label": "false_negative" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Positive: the feedback summary endpoint returns counters and records.
+    #[tokio::test]
+    async fn feedback_summary_returns_counters() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/feedback?limit=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert!(body["false_positives"].is_u64());
+        assert!(body["false_negatives"].is_u64());
+        assert!(body["recent"].is_array());
+    }
+
+    /// Switch: with `feedback_enabled = false` the endpoint refuses
+    /// submissions with 403 instead of recording them.
+    #[tokio::test]
+    async fn feedback_disabled_is_rejected_with_403() {
+        let mut settings = Settings::default();
+        settings.scan.feedback_enabled = false;
+        let res = app_with(settings)
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "fb-disabled", "label": "false_positive" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = json_body(res).await;
+        assert!(body["error"].is_string());
+    }
+
+    /// Boundary: an out-of-range summary limit is clamped rather than
+    /// rejected — the endpoint still answers 200.
+    #[tokio::test]
+    async fn feedback_summary_clamps_large_limit() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/feedback?limit=999999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert!(body["recent"].as_array().unwrap().len() <= 500);
     }
 
     /// Base64-encode a string (test helper, uses the pipeline decoder's twin).

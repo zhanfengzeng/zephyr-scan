@@ -198,6 +198,21 @@ pub struct ScanConfig {
     /// `heuristic_entropy_threshold` with L1.5 heuristic analysis, so both
     /// layers judge obfuscation by one consistent standard.
     pub ai_fast_mode: bool,
+    /// Per-scan AI inference time budget (milliseconds). On expiry the remaining
+    /// windows are skipped and an `ai.inference_timeout` Warn finding is raised
+    /// — the AI layer degrades instead of hanging. 0 disables the budget.
+    pub ai_inference_timeout_ms: u64,
+    /// Drift monitoring: warn when the observed malicious-probability mean
+    /// shifts more than this absolute delta from the configured
+    /// `ai_threshold` reference. 0 disables drift monitoring.
+    pub ai_drift_threshold_delta: f32,
+    /// Accept operator feedback on scan outcomes (`POST /api/v1/feedback`).
+    /// When false, submissions are rejected with `403` and nothing is stored,
+    /// so a deployment can run without an in-memory feedback ring. Reading
+    /// the summary endpoint stays available but reports an empty store.
+    /// Default: true (the store is bounded to 1000 records and holds no
+    /// payload bytes, so it is safe to leave on).
+    pub feedback_enabled: bool,
     /// A payload is [`Verdict::Malicious`] at or above this score.
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
@@ -318,6 +333,9 @@ impl Default for ScanConfig {
             ai_enabled: false,
             ai_threshold: 0.5,
             ai_fast_mode: false,
+            ai_inference_timeout_ms: 2000,
+            ai_drift_threshold_delta: 0.25,
+            feedback_enabled: true,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,
@@ -786,6 +804,27 @@ mod tests {
         assert!(s.validate().is_ok());
         assert!(s.scan.rules_enabled);
         assert!(!s.scan.ai_enabled);
+    }
+
+    /// Positive: the model-engineering knobs ship with safe defaults —
+    /// inference is budgeted, drift is monitored, feedback is accepted.
+    #[test]
+    fn ai_engineering_defaults_are_sane() {
+        let s = Settings::default();
+        assert_eq!(s.scan.ai_inference_timeout_ms, 2000);
+        assert!((s.scan.ai_drift_threshold_delta - 0.25).abs() < f32::EPSILON);
+        assert!(s.scan.feedback_enabled);
+    }
+
+    /// Boundary: disabling the inference budget and drift monitoring is
+    /// representable and still validates — both are opt-out-by-zero.
+    #[test]
+    fn ai_engineering_knobs_accept_disabled_values() {
+        let mut s = Settings::default();
+        s.scan.ai_inference_timeout_ms = 0;
+        s.scan.ai_drift_threshold_delta = 0.0;
+        s.scan.feedback_enabled = false;
+        assert!(s.validate().is_ok());
     }
 
     #[test]

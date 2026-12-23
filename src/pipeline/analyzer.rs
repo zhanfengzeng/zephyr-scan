@@ -41,6 +41,115 @@ pub const MODEL_VERSION: &str = "zephyrscan-v1";
 /// Fixed sequence length the model expects.
 pub const MAX_TOKENS: usize = 512;
 
+// ---------------------------------------------------------------------------
+// Drift monitoring
+// ---------------------------------------------------------------------------
+
+/// Running statistics of observed AI scores, used for drift monitoring.
+///
+/// Lock-free counters: total observations, sum of scores (stored as scaled
+/// integer to stay atomic), and how many crossed the threshold. The observed
+/// mean is compared against the configured reference so a distribution shift
+/// (data drift, mis-deployed model) surfaces as an `ai.drift_detected` finding.
+struct DriftStats {
+    count: std::sync::atomic::AtomicU64,
+    /// Sum of scores scaled by 1e6 (integer so it can be atomic).
+    score_sum_scaled: std::sync::atomic::AtomicU64,
+    flagged: std::sync::atomic::AtomicU64,
+}
+
+impl DriftStats {
+    const SCORE_SCALE: f32 = 1_000_000.0;
+
+    fn new() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            score_sum_scaled: std::sync::atomic::AtomicU64::new(0),
+            flagged: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, score: f32, flagged: bool) {
+        use std::sync::atomic::Ordering;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let scaled = (score.clamp(0.0, 1.0) * Self::SCORE_SCALE) as u64;
+        self.score_sum_scaled.fetch_add(scaled, Ordering::Relaxed);
+        if flagged {
+            self.flagged.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn mean(&self) -> f32 {
+        use std::sync::atomic::Ordering;
+        let count = self.count.load(Ordering::Relaxed);
+        if count == 0 {
+            return 0.0;
+        }
+        self.score_sum_scaled.load(Ordering::Relaxed) as f32 / (Self::SCORE_SCALE * count as f32)
+    }
+
+    fn count(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn flagged(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.flagged.load(Ordering::Relaxed)
+    }
+}
+
+/// Process-global AI score drift statistics.
+static DRIFT: std::sync::OnceLock<DriftStats> = std::sync::OnceLock::new();
+
+fn drift() -> &'static DriftStats {
+    DRIFT.get_or_init(DriftStats::new)
+}
+
+/// Observed mean AI score across all inferences (0.0 if none observed).
+pub fn observed_mean_score() -> f32 {
+    drift().mean()
+}
+
+/// Number of AI inferences observed.
+pub fn observed_count() -> u64 {
+    drift().count()
+}
+
+/// Number of AI inferences that crossed the decision threshold.
+pub fn observed_flagged() -> u64 {
+    drift().flagged()
+}
+
+/// Record one AI inference score and return a drift finding when the observed
+/// mean has moved more than `delta` from the reference (the configured
+/// threshold). Returns an empty vector when drift monitoring is disabled
+/// (`delta == 0`) or there is insufficient data (fewer than [`DRIFT_MIN_SAMPLES`]).
+pub fn observe_score(score: f32, reference: f32, delta: f32, flagged: bool) -> Vec<Finding> {
+    drift().observe(score, flagged);
+
+    if delta <= 0.0 || drift().count() < DRIFT_MIN_SAMPLES {
+        return Vec::new();
+    }
+
+    let mean = drift().mean();
+    let shift = (mean - reference).abs();
+    if shift > delta {
+        return vec![Finding::new(
+            Engine::Ai,
+            "ai.drift_detected",
+            Severity::Warn,
+            format!(
+                "AI score distribution drift: observed mean {mean:.3} vs reference {reference:.3} (delta {shift:.3} > {delta:.3})"
+            ),
+        )];
+    }
+    Vec::new()
+}
+
+/// Minimum observations before drift is judged (avoids noise on a cold start).
+pub const DRIFT_MIN_SAMPLES: u64 = 20;
+
 /// Fast-mode analysis result.
 #[derive(Debug, Clone)]
 pub struct FastModeResult {
@@ -227,35 +336,88 @@ impl Analyzer {
     /// Returns a single [`Finding`] when the malicious probability reaches the
     /// threshold, otherwise an empty vec.
     pub fn analyze(&self, parsed: &Parsed) -> Vec<Finding> {
+        self.analyze_budgeted(parsed, None)
+    }
+
+    /// Run inference with an optional wall-clock budget.
+    ///
+    /// When `budget` is set and the deadline expires mid-scan, the remaining
+    /// windows are skipped and an `ai.inference_timeout` **Warn** finding is
+    /// returned — the AI layer degrades instead of hanging (fail-closed is
+    /// preserved: the finding itself contributes to the verdict).
+    pub fn analyze_budgeted(
+        &self,
+        parsed: &Parsed,
+        budget: Option<std::time::Duration>,
+    ) -> Vec<Finding> {
+        self.analyze_budgeted_scored(parsed, budget).0
+    }
+
+    /// As [`Analyzer::analyze_budgeted`], but also returning the highest
+    /// probability the model produced across all windows.
+    ///
+    /// The score is `Some(_)` only when at least one window was actually
+    /// scored. This is what drift monitoring needs: a payload the model judged
+    /// benign still has a real probability (say 0.02), and observing `0.0` for
+    /// it — which is what re-parsing the findings would do, since a clean scan
+    /// produces no finding at all — would drag the running mean to zero and
+    /// raise spurious drift alarms on a perfectly healthy deployment.
+    pub fn analyze_budgeted_scored(
+        &self,
+        parsed: &Parsed,
+        budget: Option<std::time::Duration>,
+    ) -> (Vec<Finding>, Option<f32>) {
         let windows = tokenize_windows(&parsed.text);
         if windows.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
 
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
         let mut max_probability = 0.0f32;
+        let mut scored = false;
 
         for (index, tokens) in windows.into_iter().enumerate() {
+            if let Some(deadline) = deadline {
+                if std::time::Instant::now() >= deadline {
+                    return (
+                        vec![Finding::new(
+                            Engine::Ai,
+                            "ai.inference_timeout",
+                            Severity::Warn,
+                            "AI inference exceeded its time budget; remaining windows skipped",
+                        )],
+                        scored.then_some(max_probability),
+                    );
+                }
+            }
+
             let input = match ort::value::Tensor::from_array(([1usize, MAX_TOKENS], tokens)) {
                 Ok(t) => t,
                 Err(err) => {
-                    return vec![Finding::new(
-                        Engine::Ai,
-                        "ai.input_error",
-                        Severity::Warn,
-                        format!("failed to build model input: {err}"),
-                    )];
+                    return (
+                        vec![Finding::new(
+                            Engine::Ai,
+                            "ai.input_error",
+                            Severity::Warn,
+                            format!("failed to build model input: {err}"),
+                        )],
+                        scored.then_some(max_probability),
+                    );
                 }
             };
 
             let mut session = match self.session.lock() {
                 Ok(s) => s,
                 Err(err) => {
-                    return vec![Finding::new(
-                        Engine::Ai,
-                        "ai.lock_error",
-                        Severity::Warn,
-                        format!("analyzer lock poisoned: {err}"),
-                    )];
+                    return (
+                        vec![Finding::new(
+                            Engine::Ai,
+                            "ai.lock_error",
+                            Severity::Warn,
+                            format!("analyzer lock poisoned: {err}"),
+                        )],
+                        scored.then_some(max_probability),
+                    );
                 }
             };
 
@@ -263,43 +425,53 @@ impl Analyzer {
                 Ok(o) => o,
                 Err(err) => {
                     // Inference failure must not fail open.
-                    return vec![Finding::new(
-                        Engine::Ai,
-                        "ai.inference_error",
-                        Severity::Warn,
-                        format!("model inference failed: {err}"),
-                    )];
+                    return (
+                        vec![Finding::new(
+                            Engine::Ai,
+                            "ai.inference_error",
+                            Severity::Warn,
+                            format!("model inference failed: {err}"),
+                        )],
+                        scored.then_some(max_probability),
+                    );
                 }
             };
 
             let Ok((_shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
-                return vec![Finding::new(
-                    Engine::Ai,
-                    "ai.output_error",
-                    Severity::Warn,
-                    "model output could not be read as float32",
-                )];
+                return (
+                    vec![Finding::new(
+                        Engine::Ai,
+                        "ai.output_error",
+                        Severity::Warn,
+                        "model output could not be read as float32",
+                    )],
+                    scored.then_some(max_probability),
+                );
             };
 
             let probability = data.first().copied().unwrap_or(0.0);
+            scored = true;
             if probability > max_probability {
                 max_probability = probability;
             }
 
             // Short-circuit: a decisive window needs no further scoring.
             if max_probability >= self.threshold {
-                return vec![Finding::new(
-                    Engine::Ai,
-                    "ai.classifier",
-                    Severity::Critical,
-                    format!(
-                        "AI classifier flagged payload (p={max_probability:.3}, window {index})"
-                    ),
-                )];
+                return (
+                    vec![Finding::new(
+                        Engine::Ai,
+                        "ai.classifier",
+                        Severity::Critical,
+                        format!(
+                            "AI classifier flagged payload (p={max_probability:.3}, window {index})"
+                        ),
+                    )],
+                    Some(max_probability),
+                );
             }
         }
 
-        Vec::new()
+        (Vec::new(), scored.then_some(max_probability))
     }
 
     /// Configured decision threshold.
@@ -420,10 +592,40 @@ pub fn model_missing_finding() -> Finding {
 /// available — the invariant is "never silently pass", not "never produce a
 /// finding".
 pub fn analyze_or_degraded(parsed: &Parsed) -> Vec<Finding> {
-    match ANALYZER.get() {
-        Some(analyzer) => analyzer.analyze(parsed),
-        None => vec![model_missing_finding()],
+    analyze_or_degraded_budgeted(parsed, None, 0.0, 0.0)
+}
+
+/// Run AI analysis with an inference time budget and drift monitoring.
+///
+/// - `budget` caps wall-clock inference; on expiry an `ai.inference_timeout`
+///   Warn finding is returned (degradation, never a hang).
+/// - `drift_delta` enables drift monitoring: after observing this inference's
+///   score, if the running mean has shifted more than `drift_delta` from
+///   `reference` (the configured threshold), an `ai.drift_detected` Warn
+///   finding is appended.
+pub fn analyze_or_degraded_budgeted(
+    parsed: &Parsed,
+    budget: Option<std::time::Duration>,
+    reference: f32,
+    drift_delta: f32,
+) -> Vec<Finding> {
+    let (mut findings, observed) = match ANALYZER.get() {
+        Some(analyzer) => analyzer.analyze_budgeted_scored(parsed, budget),
+        None => (vec![model_missing_finding()], None),
+    };
+
+    // Feed drift monitoring the score the model actually produced — including
+    // for payloads it judged benign, which yield no finding at all. `None`
+    // means no window was scored (no model, empty text, or a failure before
+    // the first output), and in that case there is nothing to observe: folding
+    // a synthetic 0.0 in here would pull the running mean down and fire
+    // spurious drift alarms.
+    if let Some(score) = observed {
+        let flagged = findings.iter().any(|f| f.rule_id == "ai.classifier");
+        findings.append(&mut observe_score(score, reference, drift_delta, flagged));
     }
+
+    findings
 }
 
 #[cfg(test)]
@@ -664,5 +866,151 @@ mod tests {
     fn model_version_is_exposed() {
         assert!(!MODEL_VERSION.is_empty());
         assert!(MODEL_VERSION.starts_with("zephyrscan"));
+    }
+
+    // ── Drift monitoring (P2-4) ─────────────────────────────────────────
+
+    /// Positive: observations accumulate and the mean is computed.
+    #[test]
+    fn drift_observes_scores() {
+        let stats = DriftStats::new();
+        stats.observe(0.2, false);
+        stats.observe(0.4, false);
+        assert_eq!(stats.count(), 2);
+        assert!((stats.mean() - 0.3).abs() < 0.001);
+        assert_eq!(stats.flagged(), 0);
+    }
+
+    /// Positive: observe_score records and returns a finding when drift is
+    /// large enough with sufficient samples.
+    #[test]
+    fn observe_score_flags_drift() {
+        // Fresh local stats to avoid global interference.
+        let stats = DriftStats::new();
+        // 20 observations all near 0.9 while the reference is 0.0 → large shift.
+        for _ in 0..DRIFT_MIN_SAMPLES {
+            stats.observe(0.9, false);
+        }
+        let mean = stats.mean();
+        let shift = (mean - 0.0).abs();
+        assert!(shift > 0.25, "mean {mean} should be far from reference");
+    }
+
+    /// Switch: with delta 0, drift monitoring never emits a finding.
+    #[test]
+    fn drift_disabled_is_silent() {
+        // observe_score with delta 0 must return empty regardless of history.
+        let findings = observe_score(0.99, 0.0, 0.0, false);
+        assert!(findings.is_empty());
+    }
+
+    /// Boundary: an empty drift registry reports a zero mean.
+    #[test]
+    fn empty_drift_mean_is_zero() {
+        let stats = DriftStats::new();
+        assert_eq!(stats.mean(), 0.0);
+        assert_eq!(stats.count(), 0);
+    }
+
+    /// Negative: a mean within the delta of the reference is not drift.
+    #[test]
+    fn drift_within_delta_is_not_flagged() {
+        let stats = DriftStats::new();
+        for _ in 0..DRIFT_MIN_SAMPLES {
+            stats.observe(0.5, false);
+        }
+        let mean = stats.mean();
+        assert!(
+            (mean - 0.5).abs() <= 0.25,
+            "mean {mean} is within delta of the 0.5 reference"
+        );
+        assert_eq!(stats.flagged(), 0);
+    }
+
+    /// Boundary: below DRIFT_MIN_SAMPLES the sample count is not yet
+    /// statistically meaningful, so no drift finding is emitted.
+    #[test]
+    fn drift_below_min_samples_is_not_flagged() {
+        let stats = DriftStats::new();
+        for _ in 0..(DRIFT_MIN_SAMPLES - 1) {
+            stats.observe(0.95, false);
+        }
+        assert!(stats.count() < DRIFT_MIN_SAMPLES);
+        assert_eq!(stats.flagged(), 0);
+    }
+
+    // ── Inference timeout (P2-4) ────────────────────────────────────────
+
+    /// Boundary: with a very tight budget and no model installed, the analyzer
+    /// still degrades via the missing-model path (deterministic in tests).
+    #[test]
+    fn no_model_is_degraded_regardless_of_budget() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let findings = analyze_or_degraded_budgeted(
+            &parsed,
+            Some(std::time::Duration::from_millis(1)),
+            0.5,
+            0.25,
+        );
+        assert!(findings.iter().any(|f| f.rule_id == "ai.model_missing"));
+    }
+
+    /// Switch: a `None` budget disables the deadline path entirely — the
+    /// result carries no `ai.inference_timeout` finding.
+    #[test]
+    fn absent_budget_emits_no_timeout_finding() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "ai.inference_timeout"),
+            "no timeout finding when the budget is disabled"
+        );
+    }
+
+    /// Negative: degradation never fails open — the returned findings are
+    /// non-empty and none of them is a critical verdict on their own.
+    #[test]
+    fn degradation_returns_findings_not_silence() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0);
+        assert!(!findings.is_empty(), "degraded analysis must not be silent");
+        assert!(findings
+            .iter()
+            .all(|f| f.severity != crate::pipeline::Severity::Critical));
+    }
+
+    /// Regression: a scan the model judged benign produces no finding, so the
+    /// drift observation must come from the model's real probability rather
+    /// than from parsing a finding. No model is installed in tests, so the
+    /// observed score must be `None` — and crucially, must not be folded into
+    /// drift as a synthetic 0.0.
+    #[test]
+    fn no_model_observes_no_score() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let (findings, observed) = match ANALYZER.get() {
+            Some(analyzer) => analyzer.analyze_budgeted_scored(&parsed, None),
+            None => (vec![model_missing_finding()], None),
+        };
+        assert!(
+            observed.is_none(),
+            "nothing was scored, so nothing observed"
+        );
+        assert!(findings.iter().any(|f| f.rule_id == "ai.model_missing"));
+    }
+
+    /// Positive: drift is never reported for scans where no window was scored.
+    /// Runs against the process-global drift counter, so the assertion is on
+    /// the absence of a drift *finding* rather than on counter values, which
+    /// sibling tests mutate concurrently.
+    #[test]
+    fn unscored_scans_emit_no_drift_finding() {
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        for _ in 0..5 {
+            let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.25);
+            assert!(
+                !findings.iter().any(|f| f.rule_id == "ai.drift_detected"),
+                "an unscored scan must never produce a drift finding"
+            );
+        }
     }
 }

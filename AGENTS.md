@@ -28,7 +28,8 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Format Detect | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | Parser | `src/pipeline/parser.rs` | XML/HL7/JSON structural extraction |
 | Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
-| AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2) |
+| AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2), timeout degradation, drift monitoring |
+| Feedback | `src/pipeline/feedback.rs` | FP/FN feedback loop |
 | Rule Engine | `src/pipeline/rules.rs` | YARA matching (L1), hot reload |
 | Heuristic | `src/pipeline/heuristic.rs` | Structural and content anomaly detection (L1.5) |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |

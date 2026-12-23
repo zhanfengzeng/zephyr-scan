@@ -14,6 +14,7 @@ pub mod archive_heuristic;
 pub mod binary;
 pub mod binary_heuristic;
 pub mod decode;
+pub mod feedback;
 pub mod heuristic;
 pub mod ioc;
 pub mod llm;
@@ -256,7 +257,21 @@ fn run_at_depth(
                 } else {
                     // Full ONNX inference. A missing model is reported as a
                     // finding so a degraded AI layer never reads as "clean".
-                    findings.extend(analyzer::analyze_or_degraded(&parsed));
+                    // Inference is bounded by ai_inference_timeout_ms and the
+                    // score feeds drift monitoring.
+                    let budget = if cfg.ai_inference_timeout_ms == 0 {
+                        None
+                    } else {
+                        Some(std::time::Duration::from_millis(
+                            cfg.ai_inference_timeout_ms,
+                        ))
+                    };
+                    findings.extend(analyzer::analyze_or_degraded_budgeted(
+                        &parsed,
+                        budget,
+                        cfg.ai_threshold,
+                        cfg.ai_drift_threshold_delta,
+                    ));
                 }
             }
             // Heuristic analysis needs parsed, so keep a reference.
@@ -497,34 +512,32 @@ pub async fn run_deep(
     let mut report = run(req, cfg);
 
     // Sandbox analysis (L3, async). Submit without blocking hot path.
-    if sandbox_cfg.enabled {
-        if let Some(sandbox) = sandbox::global() {
-            let payload_hash = crate::cache::hash_payload(&req.body);
+    if sandbox_cfg.enabled && sandbox::global().is_some() {
+        let payload_hash = crate::cache::hash_payload(&req.body);
 
-            // Submit file to sandbox (fire-and-forget, non-blocking).
-            // The poller merges the result into a clone of the report and
-            // writes it back under the same cache key the scan path uses.
-            match sandbox::submit_and_track(
-                &req.body,
-                cache_key.to_owned(),
-                payload_hash,
-                report.clone(),
-                cfg,
-                &req.id,
-            )
-            .await
-            {
-                Ok(task_id) => {
-                    tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
-                }
-                Err(err) => {
-                    report.findings.push(Finding::new(
-                        Engine::Sandbox,
-                        "sandbox.submit_error",
-                        Severity::Warn,
-                        format!("sandbox submission failed: {err}"),
-                    ));
-                }
+        // Submit file to sandbox (fire-and-forget, non-blocking).
+        // The poller merges the result into a clone of the report and
+        // writes it back under the same cache key the scan path uses.
+        match sandbox::submit_and_track(
+            &req.body,
+            cache_key.to_owned(),
+            payload_hash,
+            report.clone(),
+            cfg,
+            &req.id,
+        )
+        .await
+        {
+            Ok(task_id) => {
+                tracing::debug!(task_id = %task_id, "sandbox analysis submitted");
+            }
+            Err(err) => {
+                report.findings.push(Finding::new(
+                    Engine::Sandbox,
+                    "sandbox.submit_error",
+                    Severity::Warn,
+                    format!("sandbox submission failed: {err}"),
+                ));
             }
         }
     }

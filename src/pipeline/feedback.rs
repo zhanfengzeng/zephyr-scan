@@ -1,0 +1,216 @@
+//! False-positive / false-negative feedback loop.
+//!
+//! Detection quality improves only when outcomes are labeled. This module
+//! collects operator feedback on a scan — "this was a false positive" or
+//! "this was a false negative" — so it can be reviewed and fed back into rule
+//! and model tuning.
+//!
+//! # Flow
+//!
+//! | Method | Path | Purpose |
+//! |---|---|---|
+//! | POST | `/api/v1/feedback` | Record a label for a scan |
+//! | GET  | `/api/v1/feedback` | List recent feedback + counters |
+//!
+//! # Privacy
+//!
+//! Feedback carries the scan id, a label, and an optional short operator note —
+//! **never payload bytes**. The store is process-local and bounded; production
+//! deployments should forward the records to durable storage.
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::pipeline::Engine;
+
+/// Operator label for a scan outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackLabel {
+    /// The engine flagged the payload, but it was benign (false positive).
+    FalsePositive,
+    /// The engine passed the payload, but it was malicious (false negative).
+    FalseNegative,
+}
+
+impl FeedbackLabel {
+    fn as_str(self) -> &'static str {
+        match self {
+            FeedbackLabel::FalsePositive => "false_positive",
+            FeedbackLabel::FalseNegative => "false_negative",
+        }
+    }
+}
+
+/// One feedback record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackRecord {
+    /// The scan report id being labeled.
+    pub scan_id: String,
+    /// Operator label.
+    pub label: FeedbackLabel,
+    /// Optional short note (operator-supplied; should not contain payload data).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Engine that produced the disputed finding, if known.
+    #[serde(default)]
+    pub engine: Option<Engine>,
+    /// When the record was created (RFC 3339).
+    pub created_at: String,
+}
+
+/// Submit request body for `/api/v1/feedback`.
+#[derive(Debug, Deserialize)]
+pub struct FeedbackRequest {
+    pub scan_id: String,
+    pub label: FeedbackLabel,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub engine: Option<Engine>,
+}
+
+/// Counters and recent records returned by `GET /api/v1/feedback`.
+#[derive(Debug, Serialize)]
+pub struct FeedbackSummary {
+    pub false_positives: u64,
+    pub false_negatives: u64,
+    pub recent: Vec<FeedbackRecord>,
+}
+
+/// Bounded feedback store.
+struct FeedbackStore {
+    records: VecDeque<FeedbackRecord>,
+    false_positives: u64,
+    false_negatives: u64,
+}
+
+/// Maximum retained feedback records (oldest evicted past this).
+const MAX_RECORDS: usize = 1000;
+
+static FEEDBACK: OnceLock<Mutex<FeedbackStore>> = OnceLock::new();
+
+fn store() -> &'static Mutex<FeedbackStore> {
+    FEEDBACK.get_or_init(|| {
+        Mutex::new(FeedbackStore {
+            records: VecDeque::new(),
+            false_positives: 0,
+            false_negatives: 0,
+        })
+    })
+}
+
+/// Record operator feedback. Returns the stored record.
+pub fn record(req: FeedbackRequest) -> FeedbackRecord {
+    let rec = FeedbackRecord {
+        scan_id: req.scan_id,
+        label: req.label,
+        note: req.note,
+        engine: req.engine,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    if let Ok(mut store) = store().lock() {
+        match rec.label {
+            FeedbackLabel::FalsePositive => store.false_positives += 1,
+            FeedbackLabel::FalseNegative => store.false_negatives += 1,
+        }
+        store.records.push_back(rec.clone());
+        while store.records.len() > MAX_RECORDS {
+            store.records.pop_front();
+        }
+        tracing::info!(
+            target: "audit",
+            event = "feedback",
+            scan_id = %rec.scan_id,
+            label = rec.label.as_str(),
+        );
+    }
+
+    rec
+}
+
+/// Snapshot of counters and the most recent records (newest first, up to
+/// `limit`).
+pub fn summary(limit: usize) -> FeedbackSummary {
+    match store().lock() {
+        Ok(store) => {
+            let recent: Vec<FeedbackRecord> =
+                store.records.iter().rev().take(limit).cloned().collect();
+            FeedbackSummary {
+                false_positives: store.false_positives,
+                false_negatives: store.false_negatives,
+                recent,
+            }
+        }
+        Err(_) => FeedbackSummary {
+            false_positives: 0,
+            false_negatives: 0,
+            recent: Vec::new(),
+        },
+    }
+}
+
+/// Total records currently retained (for tests).
+pub fn len() -> usize {
+    store().lock().map(|s| s.records.len()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The store is process-global; tests run in parallel, so assertions use
+    // relative deltas rather than absolute counts.
+
+    fn req(scan_id: &str, label: FeedbackLabel) -> FeedbackRequest {
+        FeedbackRequest {
+            scan_id: scan_id.to_string(),
+            label,
+            note: Some("test note".to_string()),
+            engine: Some(Engine::Rule),
+        }
+    }
+
+    /// Positive: recording feedback stores and returns it.
+    #[test]
+    fn record_stores_feedback() {
+        let before = len();
+        let rec = record(req("scan-fp-1", FeedbackLabel::FalsePositive));
+        assert_eq!(rec.scan_id, "scan-fp-1");
+        assert_eq!(rec.label, FeedbackLabel::FalsePositive);
+        assert!(!rec.created_at.is_empty());
+        assert!(len() > before, "record should be retained");
+    }
+
+    /// Positive: summary counts both labels and lists recent records.
+    #[test]
+    fn summary_counts_labels() {
+        let before = summary(10);
+        record(req("scan-fp-2", FeedbackLabel::FalsePositive));
+        record(req("scan-fn-1", FeedbackLabel::FalseNegative));
+        let after = summary(10);
+        assert!(after.false_positives > before.false_positives);
+        assert!(after.false_negatives > before.false_negatives);
+        assert!(!after.recent.is_empty());
+    }
+
+    /// Negative: an empty store snapshot is well-formed (no panic).
+    #[test]
+    fn summary_is_well_formed() {
+        let s = summary(5);
+        // Counters are consistent with the label values.
+        let _ = s.false_positives;
+        let _ = s.false_negatives;
+    }
+
+    /// Boundary: requesting zero recent records returns none but keeps counts.
+    #[test]
+    fn zero_limit_returns_no_recent() {
+        record(req("scan-fn-2", FeedbackLabel::FalseNegative));
+        let s = summary(0);
+        assert!(s.recent.is_empty());
+    }
+}

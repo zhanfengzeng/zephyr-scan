@@ -50,7 +50,8 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Format Detection | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | Parser | `src/pipeline/parser.rs` | XML / HL7 / JSON structural extraction |
 | Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
-| AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (Phase 3) |
+| AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference, inference timeout degradation, score drift monitoring (Phase 3) |
+| Feedback | `src/pipeline/feedback.rs` | FP/FN labeling loop, bounded in-memory store |
 | Rule Engine | `src/pipeline/rules.rs` | L1 signature matching |
 | Heuristic Analysis | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
@@ -124,6 +125,12 @@ Tokenization is currently **byte-level** — each byte becomes its numeric value
 Payloads whose probability exceeds `scan.ai_threshold` produce a `critical` finding. Inference failure produces a `warn` finding rather than a silent pass — the layer never fails open.
 
 **Model-missing behaviour:** when `ai_enabled = true` but no model is installed (or loading fails), the pipeline emits an `ai.model_missing` **Warn** finding instead of silently passing the payload. The model is loaded once at startup and shared immutably. If loading fails, the scanner logs a warning and runs in degraded mode; it does not refuse to start. `GET /api/v1/status` reports `ai_model_loaded`, `ai_model_version`, and `ai_fast_mode`.
+
+**Inference timeout and degradation.** A single inference call is bounded by `scan.ai_inference_timeout_ms` (default 2000; `0` disables the budget). The deadline is checked between windows, so a pathological payload cannot multiply into unbounded work. On expiry the analyzer **degrades rather than blocks**: it returns an `ai.inference_timeout` **Warn** finding and lets the other engines decide the verdict. This satisfies both halves of the fail-closed contract — a slow model can neither hang a request nor silently pass a payload, because the remaining layers still run and the degradation itself is recorded as a finding.
+
+**Drift monitoring.** Every inference probability is folded into a lock-free running mean (`DRIFT` counters: sample count, scaled score sum, flagged count). Once at least `DRIFT_MIN_SAMPLES` (20) inferences have been observed, `observe_score()` compares the running mean against `scan.ai_threshold`; a deviation larger than `scan.ai_drift_threshold_delta` (default 0.25; `0.0` disables monitoring) emits an `ai.drift_detected` **Warn** finding. Drift is **observability only** — it never changes the verdict or the action, it tells the operator that the deployed model no longer matches the threshold it was calibrated against. Current values are exposed through `observed_mean_score()`, `observed_count()`, and `observed_flagged()`.
+
+**FP/FN feedback loop.** Analysts label scan outcomes as false positives or false negatives through `POST /api/v1/feedback`; labels are retained in a bounded in-memory ring (`MAX_RECORDS = 1000`, oldest evicted first) and summarised by `GET /api/v1/feedback`. The loop is gated by `scan.feedback_enabled` (default `true`): when disabled, submissions are refused with `403` before anything is stored. The store is process-local and non-durable by design — it is the raw signal a retraining pipeline consumes, not a system of record. Only `scan_id`, the label, an optional `rule_id`, and a timestamp are stored; **no payload bytes ever enter the store**, preserving the logging invariant.
 
 #### Fast Mode
 

@@ -357,6 +357,42 @@ ai_threshold = 0.5
 #            Provides: entropy analysis, pattern density, encoding detection
 ai_fast_mode = false
 
+# AI inference timeout
+#   Type:    Integer (milliseconds)
+#   Default: 2000
+#   Range:   0 ~ u64::MAX, 0 disables the budget entirely
+#   Meaning: Upper bound on a single ONNX inference call. When exceeded, the
+#            analyzer degrades instead of blocking the scan: it emits a
+#            non-blocking `ai.inference_timeout` warning finding and lets the
+#            remaining engines decide the verdict.
+#   Why:     Preserves the latency budget and the fail-closed contract — a slow
+#            model can neither hang a request nor silently pass a payload.
+ai_inference_timeout_ms = 2000
+
+# AI score drift delta
+#   Type:    Float
+#   Default: 0.25
+#   Range:   0.0 ~ 1.0, 0.0 disables drift monitoring
+#   Meaning: Maximum tolerated absolute difference between the configured
+#            ai_threshold and the observed mean AI probability. Once at least
+#            DRIFT_MIN_SAMPLES inferences have been observed, a sustained
+#            deviation beyond this delta emits an `ai.drift_detected` warning so
+#            operators learn the model no longer matches its calibration.
+#   Note:    Monitoring only — a drift finding never changes the verdict.
+ai_drift_threshold_delta = 0.25
+
+# Feedback loop switch
+#   Type:    Boolean
+#   Default: true
+#   Meaning: Accept operator feedback on scan outcomes (POST /api/v1/feedback).
+#            When false, submissions are rejected with HTTP 403 and nothing is
+#            stored. GET /api/v1/feedback stays reachable but reports whatever
+#            the store already holds.
+#   Note:    The store is a bounded in-memory ring of 1000 records and never
+#            holds payload bytes, so leaving this on is safe. Turn it off only
+#            if the deployment must not retain operator notes at all.
+feedback_enabled = true
+
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  Verdict Thresholds                                                     │
 # └─────────────────────────────────────────────────────────────────────────┘
