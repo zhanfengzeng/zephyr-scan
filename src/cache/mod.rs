@@ -181,11 +181,64 @@ pub fn key_for(prefix: &str, body: &[u8]) -> String {
     format!("{prefix}:scan:{}", hash_payload(body))
 }
 
+/// Build a cache key scoped to a tenant.
+///
+/// Verdicts are a function of the payload **and the policy applied to it**.
+/// Two tenants with different block thresholds, exception prefixes or
+/// allowed types must never share a cached verdict, so the tenant label is
+/// part of the key. Without this, a payload scanned under a permissive
+/// tenant's policy would be served from cache to a strict tenant — a real
+/// isolation break, not a theoretical one.
+///
+/// The default tenant keeps the historical un-scoped key, so enabling
+/// tenancy does not invalidate an existing cache for deployments that serve a
+/// single policy.
+pub fn key_for_tenant(prefix: &str, tenant: &str, body: &[u8]) -> String {
+    if tenant.is_empty() || tenant == "default" {
+        return key_for(prefix, body);
+    }
+    format!("{prefix}:scan:{tenant}:{}", hash_payload(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pipeline::{ScanReport, Verdict};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Positive: a tenant-scoped key differs from the un-scoped one and
+    /// between tenants, so verdicts cannot be shared across policies.
+    #[test]
+    fn tenant_keys_are_isolated() {
+        let body = b"<root>x</root>";
+        let a = key_for_tenant("z", "acme", body);
+        let b = key_for_tenant("z", "widgets", body);
+        assert_ne!(a, b, "different tenants must not share a cache key");
+        assert_ne!(
+            a,
+            key_for("z", body),
+            "tenant key must differ from unscoped"
+        );
+    }
+
+    /// Boundary: the default tenant keeps the historical un-scoped key, so
+    /// enabling tenancy does not invalidate an existing single-policy cache.
+    #[test]
+    fn default_tenant_keeps_unscoped_key() {
+        let body = b"<root>x</root>";
+        assert_eq!(key_for_tenant("z", "default", body), key_for("z", body));
+        assert_eq!(key_for_tenant("z", "", body), key_for("z", body));
+    }
+
+    /// Boundary: the same tenant and payload always produce the same key.
+    #[test]
+    fn tenant_key_is_deterministic() {
+        let body = b"<root>x</root>";
+        assert_eq!(
+            key_for_tenant("z", "acme", body),
+            key_for_tenant("z", "acme", body)
+        );
+    }
 
     fn report() -> ScanReport {
         ScanReport {

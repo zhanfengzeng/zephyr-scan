@@ -24,18 +24,22 @@ zephyr-scan/
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 18 pipeline orchestration tests
-│   ├── config/mod.rs             # 17 config loading tests
-│   ├── util/logger.rs            # 6 logging tests
-│   ├── util/metrics.rs           # 4 metrics tests
-│   ├── util/audit.rs             # 3 audit event tests
-│   ├── util/siem.rs              # 12 SIEM export tests
-│   └── util/slo.rs               # 12 SLO alerting tests
-│   ├── cache/mod.rs              # 9 multi-level cache tests
+│   ├── acl.rs                   # 20 ACL + constant-time compare tests
+│   ├── rbac.rs                  # 17 role and permission tests
+│   ├── tenant.rs                # 17 tenant isolation tests
+│   ├── config/mod.rs             # 22 config loading tests
+│   ├── cache/mod.rs              # 12 multi-level cache tests
+│   ├── util/
+│   │   ├── logger.rs            # 6 logging tests
+│   │   ├── metrics.rs           # 4 metrics tests
+│   │   ├── audit.rs             # 3 audit event tests
+│   │   ├── siem.rs              # 12 SIEM export tests
+│   │   └── slo.rs               # 12 SLO alerting tests
 │   ├── report/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 29 HTTP API tests
+│       ├── http.rs               # 45 HTTP API tests
 │       ├── icap.rs               # 15 ICAP protocol tests
 │       └── tasks.rs              # 4 async task registry tests
 │
@@ -63,14 +67,15 @@ zephyr-scan/
 **Totals (last executed run, commit `e07fb58`):** unit (lib) tests = 366;
 integration tests = 34 + 15 + 7 = 56; 422 passing, 0 failed.
 
-**Not yet executed.** The suite has **not been run** since P2-1 and P2-2
-landed — see the policy note under [Running Tests](#running-tests). Authored
-and compiling, but unverified:
+**Not yet executed.** The suite has **not been run** since P2-1 — see the
+policy note under [Running Tests](#running-tests). Authored and compiling, but
+unverified:
 
 | Change | Tests added |
 |---|---|
 | P2-1 CDR | 21 in `cdr.rs`, 2 in `decode.rs`, 4 in `http.rs`, 2 in `config/mod.rs`, 8 integration in `tests/test_cdr.rs` |
-| P2-2 SIEM + SLO | 12 in `siem.rs`, 12 in `slo.rs`, 5 in `config/mod.rs`, assertions added to the existing `/metrics` test |
+| P2-2 SIEM + SLO | 12 in `siem.rs`, 12 in `slo.rs`, 5 in `config/mod.rs`, assertions on the new `/metrics` counters |
+| P2-5 RBAC + tenancy | 17 in `rbac.rs`, 17 in `tenant.rs`, 2 in `acl.rs`, 3 in `cache/mod.rs`, 5 in `config/mod.rs`, 16 in `http.rs`, tenant assertions in `siem.rs` |
 
 Run `cargo test` to confirm, then update the measured totals above.
 
@@ -98,16 +103,19 @@ Run `cargo test` to confirm, then update the measured totals above.
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 17 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO off-by-default, SIEM address and SLO rate/window validation |
+| `config/mod.rs` | 22 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection |
+| `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
+| `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
+| `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
 | `siem.rs` | 12 | CEF/LEEF/syslog rendering, format selection, field-injection escaping on both CEF and syslog, severity mapping, disabled switch, severity floor, empty rule ids, missing sender no-op, metadata-only event shape |
 | `slo.rs` | 12 | Nearest-rank percentile, latency/error-rate/block-rate breaches, healthy scan raises nothing, disabled switch, zero target disables an objective, min-samples boundary, window bounded, zero-capacity window clamped, cooldown suppression, stable alert ids |
-| `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
+| `cache/mod.rs` | 12 | Multi-level (L1/L2) lookup, hash verification, backfill, tenant-scoped key isolation and default-tenant compatibility |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 29 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint deliver/decline/switch-off/empty/unsupported paths |
+| `http.rs` | 45 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 

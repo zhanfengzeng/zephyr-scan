@@ -42,7 +42,9 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | SLO Alerting | `src/util/slo.rs` | Sliding-window SLO evaluation and breach alerts |
 | Cache | `src/cache/` | Redis (L1) → Persistence (L2) → Engine (L3) |
 | Reporting | `src/report/` | Scan metadata recording and querying |
-| ACL | `src/acl.rs` | IP filtering + API key authentication |
+| ACL | `src/acl.rs` | IP filtering + API key authentication, constant-time key compare |
+| RBAC | `src/rbac.rs` | Role-based permissions per API key |
+| Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
 | Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation |
 
@@ -89,7 +91,9 @@ conf/
 ├── acl.toml.example          ← Access control (IP + API key)
 ├── cdr.toml.example          ← Content disarm and reconstruction
 ├── siem.toml.example         ← SIEM export (CEF / LEEF / Syslog)
-└── slo.toml.example          ← SLO alerting
+├── slo.toml.example          ← SLO alerting
+├── rbac.toml.example         ← Role-based access control
+└── tenancy.toml.example      ← Multi-tenant policy isolation
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

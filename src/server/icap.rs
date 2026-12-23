@@ -291,6 +291,7 @@ async fn handle_scan(
             body.len(),
             report.cached,
             &payload_hash,
+            "default",
         )
         .await;
 
@@ -351,6 +352,7 @@ async fn handle_preview(
                 preview_body.len(),
                 early_report.cached,
                 &payload_hash,
+                "default",
             )
             .await;
 
@@ -387,6 +389,7 @@ async fn handle_preview(
             full_body.len(),
             report.cached,
             &payload_hash,
+            "default",
         )
         .await;
 

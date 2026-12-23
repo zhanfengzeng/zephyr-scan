@@ -131,6 +131,8 @@ impl Default for SiemConfig {
 #[derive(Debug, Clone)]
 pub struct SiemEvent {
     pub id: String,
+    /// Tenant the scan was attributed to (`"default"` when tenancy is off).
+    pub tenant: String,
     pub source: &'static str,
     pub format: String,
     pub verdict: Verdict,
@@ -152,9 +154,11 @@ impl SiemEvent {
         format: &str,
         body_size: usize,
         cache_hit: bool,
+        tenant: &str,
     ) -> Self {
         Self {
             id: report.id.clone(),
+            tenant: tenant.to_string(),
             source: match source {
                 Source::Icap => "icap",
                 Source::Http => "http",
@@ -273,7 +277,7 @@ cs1Label=scanId cs1={} \
 cs2Label=source cs2={} \
 cs3Label=format cs3={} \
 cs4Label=action cs4={} \
-cs5Label=ruleIds cs5={} \
+cs5Label=ruleIds cs5={} cs6Label=tenant cs6={} \
 cn1Label=findingCount cn1={} \
 cn2Label=bodySize cn2={} \
 cn3Label=elapsedMs cn3={} \
@@ -292,6 +296,7 @@ act={} outcome={}",
         escape_cef_extension(&event.format),
         action_str(event.action),
         rule_ids,
+        escape_cef_extension(&event.tenant),
         event.finding_count,
         event.body_size,
         event.elapsed_ms,
@@ -310,7 +315,7 @@ pub fn render_leef(event: &SiemEvent, cfg: &SiemConfig) -> String {
 
     format!(
         "LEEF:2.0|{}|{}|{}|{}|0x09|\
-devTime={}	scanId={}	source={}	format={}	verdict={}	action={}	shadowed={}	score={:.3}	\
+devTime={}	scanId={}	tenant={}	source={}	format={}	verdict={}	action={}	shadowed={}	score={:.3}	\
 findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}",
         escape_leef(&cfg.vendor),
         escape_leef(&cfg.product),
@@ -318,6 +323,7 @@ findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}",
         escape_leef(&event_id),
         event.elapsed_ms,
         escape_leef(&event.id),
+        escape_leef(&event.tenant),
         escape_leef(event.source),
         escape_leef(&event.format),
         verdict_str(event.verdict),
@@ -345,10 +351,11 @@ pub fn render_syslog(event: &SiemEvent, cfg: &SiemConfig) -> String {
 
     // Structured data: payload-free, escaped per RFC 5424 (", \ and ]).
     let sd = format!(
-        "[zephyrscan@32473 id=\"{}\" source=\"{}\" format=\"{}\" verdict=\"{}\" action=\"{}\" \
+        "[zephyrscan@32473 id=\"{}\" tenant=\"{}\" source=\"{}\" format=\"{}\" verdict=\"{}\" action=\"{}\" \
 shadowed=\"{}\" score=\"{:.3}\" findingCount=\"{}\" bodySize=\"{}\" cacheHit=\"{}\" elapsedMs=\"{}\" \
 ruleIds=\"{}\"]",
         escape_sd(&event.id),
+        escape_sd(&event.tenant),
         escape_sd(event.source),
         escape_sd(&event.format),
         verdict_str(event.verdict),
@@ -558,7 +565,14 @@ mod tests {
     }
 
     fn event(verdict: Verdict, action: Action) -> SiemEvent {
-        SiemEvent::from_scan(&report(verdict, action), Source::Http, "xml", 128, false)
+        SiemEvent::from_scan(
+            &report(verdict, action),
+            Source::Http,
+            "xml",
+            128,
+            false,
+            "acme",
+        )
     }
 
     /// Positive: CEF output has the seven header fields and the extensions.
@@ -577,6 +591,7 @@ mod tests {
         assert!(line.contains("cs1=scan-1"), "{line}");
         assert!(line.contains("cs2=http"), "{line}");
         assert!(line.contains("cs5=r.one"), "{line}");
+        assert!(line.contains("cs6Label=tenant cs6=acme"), "{line}");
         assert!(line.contains("outcome=malicious"), "{line}");
         assert!(!line.contains('\n'), "CEF record must be one line");
     }
@@ -598,6 +613,7 @@ mod tests {
         );
         assert!(line.contains("verdict=malicious"), "{line}");
         assert!(line.contains("ruleIds=r.one"), "{line}");
+        assert!(line.contains("tenant=acme"), "{line}");
         assert!(line.contains("action=block"), "{line}");
     }
 
@@ -613,6 +629,7 @@ mod tests {
         assert!(line.contains("zephyrscan"), "{line}");
         assert!(line.contains("[zephyrscan@32473 "), "{line}");
         assert!(line.contains("verdict=\"malicious\""), "{line}");
+        assert!(line.contains("tenant=\"acme\""), "{line}");
     }
 
     /// Positive: the format selector routes to each renderer.
@@ -717,8 +734,9 @@ mod tests {
     #[test]
     fn event_from_scan_carries_only_metadata() {
         let r = report(Verdict::Suspicious, Action::Monitor);
-        let e = SiemEvent::from_scan(&r, Source::Icap, "hl7", 4096, true);
+        let e = SiemEvent::from_scan(&r, Source::Icap, "hl7", 4096, true, "acme");
         assert_eq!(e.id, "scan-1");
+        assert_eq!(e.tenant, "acme");
         assert_eq!(e.source, "icap");
         assert_eq!(e.body_size, 4096);
         assert!(e.cache_hit);

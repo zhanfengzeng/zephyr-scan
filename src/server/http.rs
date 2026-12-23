@@ -29,7 +29,7 @@ use futures::StreamExt;
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
     let limit = state.settings.scan.max_body_bytes;
-    let acl_cfg = state.settings.acl.clone();
+    let settings = state.settings.clone();
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -71,8 +71,8 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(limit))
         .layer(axum::middleware::from_fn_with_state(
-            acl_cfg,
-            acl_middleware,
+            settings,
+            access_middleware,
         ))
         .with_state(state)
 }
@@ -99,28 +99,40 @@ async fn request_deadline(
     }
 }
 
-/// ACL middleware — checks IP allowlist/denylist and API key.
-async fn acl_middleware(
-    axum::extract::State(acl_cfg): axum::extract::State<crate::config::AclConfig>,
-    req: axum::http::Request<axum::body::Body>,
+/// Access middleware — ACL (IP + API key), RBAC (role permissions) and
+/// tenant resolution, applied in that order.
+///
+/// The resolved tenant is placed in the request extensions so handlers can
+/// apply the tenant's policy overrides without re-parsing headers.
+async fn access_middleware(
+    axum::extract::State(settings): axum::extract::State<std::sync::Arc<crate::config::Settings>>,
+    mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    use crate::acl;
+    use crate::{acl, rbac, tenant};
 
-    // Skip ACL for /health if not required.
-    let path = req.uri().path();
-    if path == "/health" && !acl_cfg.require_key_for_health {
+    let acl_cfg = &settings.acl;
+    let rbac_cfg = &settings.rbac;
+    let tenancy_cfg = &settings.tenancy;
+
+    let path = req.uri().path().to_string();
+    let method = req.method().to_string();
+
+    // Skip access checks for the liveness probe unless explicitly protected,
+    // so an orchestrator can health-check without holding a key.
+    let is_health = path == "/health";
+    if is_health && !acl_cfg.require_key_for_health && !rbac_cfg.enabled {
         return next.run(req).await;
     }
 
-    // Check API key.
+    // ── 1. ACL: API key (legacy shared key) ─────────────────────────────
     let auth_header = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let token = auth_header.and_then(|h| acl::extract_bearer_token(h));
 
-    match acl::check_api_key(token, &acl_cfg) {
+    match acl::check_api_key(token, acl_cfg) {
         acl::AclDecision::Deny => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -131,7 +143,7 @@ async fn acl_middleware(
         acl::AclDecision::Allow => {}
     }
 
-    // Check IP from X-Forwarded-For or peer address.
+    // ── 2. ACL: IP allow/deny lists ─────────────────────────────────────
     let ip_str = req
         .headers()
         .get("x-forwarded-for")
@@ -140,7 +152,7 @@ async fn acl_middleware(
         .and_then(|s| acl::extract_ip(s.trim()));
 
     if let Some(ip) = ip_str {
-        match acl::check_ip(ip, &acl_cfg) {
+        match acl::check_ip(ip, acl_cfg) {
             acl::AclDecision::Deny => {
                 return (
                     StatusCode::FORBIDDEN,
@@ -152,11 +164,130 @@ async fn acl_middleware(
         }
     }
 
+    // ── 3. RBAC: identify the caller and check the route's permission ───
+    let auth = rbac::authenticate(token, rbac_cfg);
+    let required = rbac::required_permission(&method, &path);
+
+    // The liveness probe requires no permission, so it must also not be
+    // rejected for lacking a key — otherwise turning RBAC on would break every
+    // orchestrator health check. `acl.require_key_for_health` still forces a
+    // key when a deployment wants the probe protected.
+    let health_exempt = is_health && !acl_cfg.require_key_for_health && required.is_none();
+
+    if rbac_cfg.enabled && !health_exempt {
+        if auth == rbac::Authenticated::Denied {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid or missing API key" })),
+            )
+                .into_response();
+        }
+
+        let role = rbac::role_of(auth);
+        if let Some(required) = required {
+            if !rbac::role_allows(role, required) {
+                tracing::warn!(
+                    role = role.as_str(),
+                    permission = required.as_str(),
+                    path = %path,
+                    "RBAC denied request"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "role is not permitted to perform this action",
+                        "role": role.as_str(),
+                        "required_permission": required.as_str(),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // ── 4. Tenant resolution ────────────────────────────────────────────
+    // The key binding is trusted; the header is only consulted when
+    // `trust_tenant_header` is explicitly enabled.
+    let key_tenant = rbac::tenant_of(auth);
+    let header_value = req
+        .headers()
+        .get(tenancy_cfg.header.as_str())
+        .and_then(|v| v.to_str().ok());
+
+    let resolved = tenant::resolve(key_tenant, header_value, tenancy_cfg);
+
+    // A request that resolves to no tenant is refused when the deployment
+    // requires one, rather than being silently served under the default. The
+    // liveness probe is exempt for the same reason it is exempt from RBAC:
+    // an orchestrator health check carries no tenant.
+    if tenancy_cfg.enabled && tenancy_cfg.require_tenant && resolved.id.is_none() && !health_exempt
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "a tenant could not be resolved for this request" })),
+        )
+            .into_response();
+    }
+
+    // Tenant kill switch: a tenant configured off is refused outright.
+    let policy = tenant::policy_for(&resolved, tenancy_cfg);
+    if tenancy_cfg.enabled && !policy.is_enabled() {
+        tracing::warn!(tenant = %resolved.label(), "request for a disabled tenant");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "tenant is disabled" })),
+        )
+            .into_response();
+    }
+
+    req.extensions_mut().insert(resolved);
+
     next.run(req).await
 }
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+/// Extract the tenant resolved by [`access_middleware`], falling back to the
+/// default policy when the middleware did not run (e.g. in unit tests).
+fn tenant_from(extensions: &axum::http::Extensions) -> crate::tenant::ResolvedTenant {
+    extensions
+        .get::<crate::tenant::ResolvedTenant>()
+        .cloned()
+        .unwrap_or(crate::tenant::ResolvedTenant {
+            id: None,
+            source: crate::tenant::TenantSource::Default,
+        })
+}
+
+/// The scan configuration in force for this request.
+///
+/// When tenancy is off this is just a clone of the global configuration. When
+/// it is on, the tenant's overrides are applied to a **copy**, so one tenant's
+/// thresholds, actions and exceptions never affect another's request and the
+/// global configuration is never mutated.
+fn effective_scan_cfg(
+    settings: &crate::config::Settings,
+    extensions: &axum::http::Extensions,
+) -> (crate::config::ScanConfig, String) {
+    let resolved = tenant_from(extensions);
+    let label = resolved.label().to_string();
+    if !settings.tenancy.enabled {
+        return (settings.scan.clone(), label);
+    }
+    let policy = crate::tenant::policy_for(&resolved, &settings.tenancy);
+    (
+        crate::tenant::effective_scan_config(&settings.scan, policy),
+        label,
+    )
+}
+
+/// Whether this request's tenant may use CDR.
+fn cdr_allowed(settings: &crate::config::Settings, extensions: &axum::http::Extensions) -> bool {
+    let resolved = tenant_from(extensions);
+    let policy = crate::tenant::policy_for(&resolved, &settings.tenancy);
+    crate::tenant::cdr_permitted(settings.cdr.enabled, policy)
 }
 
 /// Prometheus metrics endpoint (text exposition format).
@@ -211,6 +342,7 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
 /// Blocking verdicts are still returned with `200`; the verdict is in the JSON.
 async fn scan(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
@@ -219,7 +351,10 @@ async fn scan(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let cfg = &state.settings.scan;
+    // Tenant-scoped policy: a copy of the global config with this tenant's
+    // overrides applied. Never mutates the global settings.
+    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let cfg = &cfg;
 
     // Streaming read: scan as data arrives. A limit breach or stream error
     // is a hard reject — scanning a truncated prefix would be fail-open.
@@ -269,6 +404,7 @@ async fn scan(
                 body_bytes.len(),
                 false,
                 &cache::hash_payload(&body_bytes),
+                &tenant,
             )
             .await;
         return Json(report).into_response();
@@ -277,7 +413,9 @@ async fn scan(
     let req = ScanRequest::new(Source::Http, content_type.clone(), Bytes::from(body_bytes));
 
     // Cache lookup. Any cache error is non-fatal — fall back to scanning.
-    let key = cache::key_for(&state.settings.cache.key_prefix, &req.body);
+    // The key is scoped to the tenant, because a verdict depends on the
+    // policy it was computed under — two tenants must never share one.
+    let key = cache::key_for_tenant(&state.settings.cache.key_prefix, &tenant, &req.body);
     let payload_hash = cache::hash_payload(&req.body);
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
@@ -291,6 +429,7 @@ async fn scan(
                     req.len(),
                     true,
                     &payload_hash,
+                    &tenant,
                 )
                 .await;
             return Json(report).into_response();
@@ -308,7 +447,7 @@ async fn scan(
         )
         .await
     } else {
-        pipeline::run(&req, &state.settings.scan)
+        pipeline::run(&req, cfg)
     };
 
     tracing::info!(
@@ -334,6 +473,7 @@ async fn scan(
             req.len(),
             false,
             &payload_hash,
+            &tenant,
         )
         .await;
 
@@ -348,6 +488,7 @@ async fn scan(
 /// for the result. Identical payloads are not re-scanned (cache dedup).
 async fn scan_async(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Json(req): Json<crate::server::tasks::AsyncScanRequest>,
 ) -> impl IntoResponse {
     // Reject an empty body up front.
@@ -359,8 +500,12 @@ async fn scan_async(
             .into_response();
     }
 
-    let cfg = std::sync::Arc::new(state.settings.scan.clone());
+    // Capture the tenant-scoped policy at submit time, so the background task
+    // scans under the submitting tenant's policy rather than the global one.
+    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let cfg = std::sync::Arc::new(cfg);
     let id = crate::server::tasks::submit(&state.task_store, &state, &cfg, req).await;
+    tracing::debug!(task_id = %id, tenant = %tenant, "async scan submitted");
 
     (
         StatusCode::ACCEPTED,
@@ -390,6 +535,7 @@ async fn scan_async_status(
 /// yields an error for that slot without failing the whole batch.
 async fn scan_batch(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Json(req): Json<crate::server::tasks::BatchScanRequest>,
 ) -> impl IntoResponse {
     if req.items.is_empty() {
@@ -410,8 +556,14 @@ async fn scan_batch(
             .into_response();
     }
 
-    let results = crate::server::tasks::scan_batch(&state, &state.settings.scan, &req.items).await;
-    (StatusCode::OK, Json(json!({ "results": results }))).into_response()
+    // Each item is scanned under the submitting tenant's policy.
+    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let results = crate::server::tasks::scan_batch(&state, &cfg, &req.items).await;
+    (
+        StatusCode::OK,
+        Json(json!({ "results": results, "tenant": tenant })),
+    )
+        .into_response()
 }
 
 /// Submit operator feedback on a scan (false positive / false negative).
@@ -471,11 +623,19 @@ async fn feedback_summary(Query(q): Query<FeedbackQuery>) -> impl IntoResponse {
 /// Returns `403` when `cdr.enabled` is false. CDR never turns a blocking
 /// verdict into a `200` with deliverable bytes unless the rebuilt payload is
 /// proven clean.
-async fn scan_cdr(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn scan_cdr(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let cdr_cfg = &state.settings.cdr;
-    let scan_cfg = &state.settings.scan;
+    let (scan_cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let scan_cfg = &scan_cfg;
 
-    if !cdr_cfg.enabled {
+    // CDR must be enabled globally AND permitted for this tenant — a tenant
+    // can narrow CDR, never widen it.
+    if !cdr_allowed(&state.settings, &extensions) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -535,6 +695,7 @@ async fn scan_cdr(State(state): State<AppState>, headers: HeaderMap, body: Bytes
     let summary = outcome.summary();
     let mut payload = json!({
         "report": report,
+        "tenant": tenant,
         "deliverable": summary.deliverable,
         "reason": summary.reason.map(|r| r.as_str()),
         "removals": summary.removals,
@@ -1450,6 +1611,27 @@ mod tests {
             .unwrap()
     }
 
+    /// Request carrying a bearer API key and an optional tenant header.
+    fn authed_request(
+        method: &str,
+        uri: &str,
+        api_key: Option<&str>,
+        tenant: Option<&str>,
+        body: &[u8],
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/xml");
+        if let Some(k) = api_key {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {k}"));
+        }
+        if let Some(t) = tenant {
+            builder = builder.header("x-zephyr-tenant", t);
+        }
+        builder.body(Body::from(body.to_vec())).unwrap()
+    }
+
     /// Positive: a payload with an embedded script is disarmed and the
     /// reconstructed copy is returned, verified by a clean re-scan.
     #[tokio::test]
@@ -1545,6 +1727,377 @@ mod tests {
     /// Base64-encode a string (test helper, delegates to the pipeline encoder).
     fn base64_of(s: &str) -> String {
         pipeline::decode::base64_encode(s.as_bytes())
+    }
+
+    // ── RBAC (P2-5) ──────────────────────────────────────────────────────
+
+    /// Settings with RBAC on and one key per role.
+    fn rbac_settings() -> Settings {
+        use crate::rbac::{ApiKeyEntry, Role};
+        let mut settings = Settings::default();
+        settings.rbac.enabled = true;
+        settings.rbac.keys = vec![
+            ApiKeyEntry {
+                key: "k-admin".into(),
+                role: Role::Admin,
+                tenant: None,
+                note: String::new(),
+            },
+            ApiKeyEntry {
+                key: "k-scanner".into(),
+                role: Role::Scanner,
+                tenant: Some("acme".into()),
+                note: String::new(),
+            },
+            ApiKeyEntry {
+                key: "k-readonly".into(),
+                role: Role::ReadOnly,
+                tenant: None,
+                note: String::new(),
+            },
+        ];
+        settings
+    }
+
+    /// Positive: a scanner key may submit a scan.
+    #[tokio::test]
+    async fn rbac_scanner_key_can_scan() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                Some("k-scanner"),
+                None,
+                b"<patient><name>ok</name></patient>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Negative: a scanner key may not mutate the rule set — 403, not a
+    /// silent success. This is the escalation the role split exists to stop.
+    #[tokio::test]
+    async fn rbac_scanner_key_cannot_reload_rules() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/rules/reload",
+                Some("k-scanner"),
+                None,
+                b"",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = json_body(res).await;
+        assert_eq!(body["role"], "scanner");
+        assert_eq!(body["required_permission"], "manage_rules");
+    }
+
+    /// Positive: an admin key may reload rules.
+    #[tokio::test]
+    async fn rbac_admin_key_can_reload_rules() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/rules/reload",
+                Some("k-admin"),
+                None,
+                b"",
+            ))
+            .await
+            .unwrap();
+        assert_ne!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "admin must not be blocked by RBAC"
+        );
+    }
+
+    /// Negative: a read-only key cannot submit a scan.
+    #[tokio::test]
+    async fn rbac_readonly_key_cannot_scan() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                Some("k-readonly"),
+                None,
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Negative: an unknown key is rejected as unauthenticated (401), not
+    /// merely forbidden.
+    #[tokio::test]
+    async fn rbac_unknown_key_is_unauthorized() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                Some("not-a-real-key"),
+                None,
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Negative: a missing key is rejected when RBAC is on.
+    #[tokio::test]
+    async fn rbac_missing_key_is_unauthorized() {
+        let res = app_with(rbac_settings())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                None,
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Switch: with RBAC disabled (the default), behaviour is unchanged and
+    /// an unauthenticated scan succeeds.
+    #[tokio::test]
+    async fn rbac_disabled_allows_everything() {
+        let res = app()
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                None,
+                b"<patient><name>ok</name></patient>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Boundary: the liveness probe stays reachable without a key even when
+    /// RBAC is on, so orchestrators can health-check.
+    #[tokio::test]
+    async fn rbac_health_stays_open() {
+        let res = app_with(rbac_settings())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Boundary: the liveness probe also survives `require_tenant`, since an
+    /// orchestrator health check carries neither a key nor a tenant.
+    #[tokio::test]
+    async fn health_stays_open_when_tenant_is_required() {
+        let mut settings = tenancy_settings(false);
+        settings.tenancy.require_tenant = true;
+        settings.rbac.enabled = true;
+        let res = app_with(settings)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // ── Tenant isolation (P2-5) ─────────────────────────────────────────
+
+    /// Settings with tenancy on: tenant `shadowed` runs in shadow mode,
+    /// everyone else uses the global policy.
+    fn tenancy_settings(trust_header: bool) -> Settings {
+        use crate::tenant::{TenantConfig, TenantPolicy};
+        let mut settings = Settings::default();
+        let mut tenants = std::collections::HashMap::new();
+        tenants.insert(
+            "shadowed".to_string(),
+            TenantPolicy {
+                shadow_mode: Some(true),
+                ..Default::default()
+            },
+        );
+        tenants.insert(
+            "off".to_string(),
+            TenantPolicy {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        settings.tenancy = TenantConfig {
+            enabled: true,
+            trust_tenant_header: trust_header,
+            tenants,
+            ..Default::default()
+        };
+        settings
+    }
+
+    /// The EICAR string, used as a reliably-malicious payload.
+    fn eicar_body() -> &'static [u8] {
+        b"<root>X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*</root>"
+    }
+
+    /// Positive: a tenant's shadow_mode override changes the action for that
+    /// tenant only — the threat is recorded but not enforced.
+    #[tokio::test]
+    async fn tenant_policy_override_changes_action() {
+        let res = app_with(tenancy_settings(true))
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["verdict"], "malicious");
+        assert_eq!(body["action"], "monitor", "tenant shadow mode must apply");
+        assert_eq!(body["shadowed"], true);
+    }
+
+    /// Positive: the same payload for a tenant without the override blocks
+    /// normally — one tenant's policy does not leak into another's.
+    #[tokio::test]
+    async fn other_tenant_keeps_global_policy() {
+        let res = app_with(tenancy_settings(true))
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("someone-else"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["action"], "block", "default policy must still block");
+        assert_eq!(body["shadowed"], false);
+    }
+
+    /// Negative: with trust_tenant_header off (the default), a caller cannot
+    /// select a tenant — and therefore cannot pick the most permissive policy.
+    #[tokio::test]
+    async fn untrusted_tenant_header_is_ignored() {
+        let res = app_with(tenancy_settings(false))
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        let body = json_body(res).await;
+        assert_eq!(
+            body["action"], "block",
+            "an untrusted header must not grant the shadowed tenant's policy"
+        );
+    }
+
+    /// Boundary: a tenant switched off is refused outright with 403.
+    #[tokio::test]
+    async fn disabled_tenant_is_refused() {
+        let res = app_with(tenancy_settings(true))
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("off"),
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Boundary: with require_tenant set, a request that resolves to no
+    /// tenant is refused rather than silently served under the default.
+    #[tokio::test]
+    async fn require_tenant_rejects_unresolved_requests() {
+        let mut settings = tenancy_settings(false);
+        settings.tenancy.require_tenant = true;
+        let res = app_with(settings)
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                None,
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Switch: with tenancy disabled (the default), the tenant header has no
+    /// effect and the global policy applies.
+    #[tokio::test]
+    async fn tenancy_disabled_ignores_header() {
+        let res = app()
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        let body = json_body(res).await;
+        assert_eq!(body["action"], "block");
+        assert_eq!(body["shadowed"], false);
+    }
+
+    /// Positive: a key's tenant binding wins over a spoofed header, so a
+    /// caller cannot escalate to another tenant's policy.
+    #[tokio::test]
+    async fn key_tenant_binding_overrides_header() {
+        use crate::rbac::{ApiKeyEntry, Role};
+        let mut settings = tenancy_settings(true);
+        settings.rbac.enabled = true;
+        settings.rbac.keys = vec![ApiKeyEntry {
+            key: "k-acme".into(),
+            role: Role::Scanner,
+            // Bound to a tenant that is NOT the shadowed one.
+            tenant: Some("acme".into()),
+            note: String::new(),
+        }];
+        let res = app_with(settings)
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                Some("k-acme"),
+                // Attempts to select the permissive tenant via the header.
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        let body = json_body(res).await;
+        assert_eq!(
+            body["action"], "block",
+            "the key binding must win over the header"
+        );
     }
 
     /// Build a scan request for the concurrency tests.

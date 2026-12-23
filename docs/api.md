@@ -236,6 +236,7 @@ Declined response — note that the original verdict is still reported honestly:
 | `original_len` / `sanitized_len` | Byte counts of the input and the rebuilt output |
 | `rescan_verdict` | Verdict of the mandatory re-scan of the rebuilt bytes |
 | `sanitized_b64` | Base64 of the rebuilt payload. **Present only when `deliverable` is `true`** |
+| `tenant` | Tenant the request was attributed to (`"default"` when tenancy is off) |
 
 | Code | Meaning |
 |---|---|
@@ -437,6 +438,72 @@ A fresh reload clears the redo stack, since it forks history.
 | Code | Meaning |
 |---|---|
 | `409 Conflict` | No rolled-back rule set is available to redo |
+
+## Authentication, Roles and Tenancy
+
+Three access layers run on every HTTP request, in order. Each is **off by
+default**, so an unconfigured engine behaves exactly as documented above.
+
+| Layer | Config | Failure status |
+|---|---|---|
+| ACL — IP allow/deny, legacy shared key | `acl.*` | `401` / `403` |
+| RBAC — key → role → route permission | `rbac.*` | `401` unknown key, `403` insufficient role |
+| Tenancy — resolve tenant, apply its policy | `tenancy.*` | `403` unresolved or disabled tenant |
+
+### API keys
+
+Present the key as a bearer token:
+
+```bash
+curl -H 'Authorization: Bearer <key>' http://localhost:8080/api/v1/status
+```
+
+With `rbac.enabled = true`, unknown or missing keys are rejected with `401`
+(unless `rbac.allow_anonymous = true`, which treats them as `readonly`). With
+RBAC disabled, the legacy single shared key in `acl.api_key` applies instead.
+
+An insufficient role returns `403` with the reason spelled out:
+
+```json
+{
+  "error": "role is not permitted to perform this action",
+  "role": "scanner",
+  "required_permission": "manage_rules"
+}
+```
+
+| Permission | Admin | Operator | Scanner | ReadOnly |
+|---|:--:|:--:|:--:|:--:|
+| Submit scans, request CDR | ✅ | ✅ | ✅ | — |
+| Read status / OpenAPI | ✅ | ✅ | ✅ | ✅ |
+| Read `/metrics` | ✅ | ✅ | — | ✅ |
+| Read reports / feedback summary | ✅ | ✅ | — | — |
+| Submit feedback | ✅ | ✅ | — | — |
+| Reload / rollback / redo rules | ✅ | — | — | — |
+
+`/health` stays reachable without a key even with RBAC on, so orchestrators can
+health-check. An unrecognised path requires the most privileged permission, so
+new routes are not silently reachable.
+
+### Tenancy
+
+The tenant is taken from the API key's `tenant` binding when one exists. The
+`x-zephyr-tenant` header is consulted **only** when
+`tenancy.trust_tenant_header = true`, which is off by default — a tenant id the
+caller can choose is an escalation vector, not an identity. Enable it only when
+a proxy you control sets the header and strips any inbound copy.
+
+Tenant ids must match `[A-Za-z0-9._-]{1,64}`; anything else is rejected and the
+default policy applies. A key binding always overrides a header.
+
+Scan and CDR responses carry the resolved tenant:
+
+```json
+{ "report": {}, "deliverable": true, "tenant": "acme" }
+```
+
+Requests are refused with `403` when `tenancy.require_tenant = true` and no
+tenant resolves, or when the resolved tenant is configured `enabled = false`.
 
 ## ICAP
 

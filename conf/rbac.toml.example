@@ -1,0 +1,75 @@
+# =============================================================================
+#  ZephyrScan — RBAC (role-based access control)
+# =============================================================================
+#
+#  The ACL answers "may this caller reach the API at all?" — IP filtering and
+#  a single shared API key. RBAC answers the finer question "which parts of the
+#  API may this caller use?", so a scanning proxy cannot roll back the rule
+#  set and a dashboard cannot submit scans.
+#
+#  Disabled by default. With `enabled = false` the engine behaves exactly as it
+#  did before, so upgrading changes nothing until you opt in.
+#
+#  Roles
+#  -----
+#    admin     everything, including rule-set mutation
+#    operator  scans, reports, feedback, metrics — but NOT rule mutation
+#    scanner   submit payloads, request CDR, read status (what a proxy holds)
+#    readonly  status and metrics only (a dashboard)
+#
+#  `manage_rules` (reload / rollback / redo) is ADMIN-ONLY on purpose.
+#  Replacing or rolling back the rule set disables detection wholesale, so an
+#  "operator" role that can do that is an admin role with a friendlier name.
+#
+#  An unrecognised route requires `manage_rules`, so an endpoint added in a
+#  future release is denied to non-admins until someone deliberately classifies
+#  it, rather than silently becoming reachable.
+#
+#  Key comparison is constant time, so a key cannot be recovered byte by byte
+#  from response timings.
+# =============================================================================
+
+[rbac]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+enabled = false
+
+# Allow requests that present no key at all
+#   Type:    Boolean
+#   Default: false
+#   Meaning: With RBAC on, an unidentified caller has no role and therefore no
+#            permissions, so requests without a key get 401. Turn this on and
+#            such callers are treated as `readonly` instead — useful behind a
+#            proxy that has already authenticated the caller, and strips any
+#            inbound Authorization header.
+allow_anonymous = false
+
+# Registered API keys
+#   Each entry binds a secret to a role, and optionally to a tenant.
+#   The `tenant` binding is what makes multi-tenancy trustworthy: a caller
+#   holding this key acts for that tenant and CANNOT select another by sending
+#   a tenant header. See conf/tenancy.toml.example.
+#
+#   The list is empty by default, so with `enabled = true` and no keys
+#   registered every identified caller is rejected. Uncomment and adapt:
+#
+#   Generate keys with at least 32 bytes of entropy, e.g.:
+#     openssl rand -base64 32
+#
+# [[rbac.keys]]
+# key = "replace-with-a-long-random-secret"
+# role = "admin"
+# note = "platform team, break-glass"
+#
+# [[rbac.keys]]
+# key = "replace-with-a-different-long-random-secret"
+# role = "scanner"
+# tenant = "acme"
+# note = "acme integration proxy"
+#
+# [[rbac.keys]]
+# key = "replace-with-a-third-long-random-secret"
+# role = "readonly"
+# note = "grafana scraper"

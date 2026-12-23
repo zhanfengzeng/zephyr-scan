@@ -6,6 +6,8 @@
 //! * [`pipeline`] — Staged scan pipeline (precheck → parse → analyze → rules → verdict).
 //! * [`cache`] — Scan result cache with multi-level storage.
 //! * [`report`] — Scan reporting with metadata recording and querying.
+//! * [`acl`] / [`rbac`] / [`tenant`] — Access control: IP and API-key
+//!   filtering, role-based permissions, and per-tenant policy isolation.
 //! * [`config`] / [`util`] — Configuration loading and structured logging.
 //!
 //! # Fail-closed
@@ -18,8 +20,10 @@ pub mod acl;
 pub mod cache;
 pub mod config;
 pub mod pipeline;
+pub mod rbac;
 pub mod report;
 pub mod server;
+pub mod tenant;
 pub mod util;
 
 /// Crate-level result type alias.

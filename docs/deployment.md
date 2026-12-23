@@ -53,6 +53,9 @@ Config is layered — built-in defaults, TOML file, environment variables. For t
 | `cdr.enabled` | `false` unless deliberately wanted | CDR changes the bytes a recipient receives |
 | `siem.enabled` | `true` in production, with `min_severity` set | Gets verdicts into the SIEM without exporting every clean scan |
 | `slo.enabled` | `true` in production | Turns metrics into alerts instead of dashboards nobody watches |
+| `acl.enabled` | `true` in production | The management API should never be open |
+| `rbac.enabled` | `true` when more than one system uses the API | Stops a scanning proxy from rolling back your rules |
+| `tenancy.trust_tenant_header` | `false` unless a proxy you control sets it | A caller-chosen tenant is an escalation vector |
 
 ### Enabling CDR (content disarm and reconstruction)
 
@@ -148,6 +151,66 @@ Operational notes:
 - **Wire `zephyrscan_slo_alerts_total` into your alertmanager** alongside the
   `slo` log target, and set `min_samples` high enough that a restart does not
   page anyone.
+
+## Multi-Tenant Deployment
+
+Two independent switches, both off by default. See `conf/rbac.toml.example` and
+`conf/tenancy.toml.example`.
+
+### Roles on the API (`rbac`)
+
+```toml
+# conf/rbac.toml
+[rbac]
+enabled = true
+
+[[rbac.keys]]
+key = "…"            # openssl rand -base64 32
+role = "scanner"     # what an integration proxy holds
+tenant = "acme"
+```
+
+Issue each integrating system its own key with the narrowest role that works:
+`scanner` for a proxy submitting payloads, `readonly` for a metrics scraper,
+`operator` for day-to-day operation, and `admin` only for the break-glass path
+that can replace the rule set. **Do not give an integration proxy an admin
+key** — a leaked proxy key would then be able to switch detection off.
+
+### Per-tenant policy (`tenancy`)
+
+```toml
+# conf/tenancy.toml
+[tenancy]
+enabled = true
+trust_tenant_header = false    # keep this false
+
+[tenancy.default_policy]       # what an unknown tenant gets — make it strict
+block_threshold = 0.7
+
+[tenancy.tenants.acme]
+exception_rule_prefixes = ["heuristic.long_base64_run"]
+```
+
+Rules for running this safely:
+
+- **Bind tenants to API keys, not headers.** Set `tenant = "acme"` on the key
+  under `[rbac]`. A key binding always overrides a header, so the caller cannot
+  choose its tenant. Only set `trust_tenant_header = true` if a proxy you
+  control sets the header *and strips any inbound copy* — otherwise any caller
+  can select your most permissive policy.
+- **Make `default_policy` your strictest policy.** It is what an unknown or
+  unattributable caller receives.
+- **Use `require_tenant = true`** on a gateway where every request must be
+  attributable; unresolved requests are then refused rather than served under
+  the default.
+- **Tenant policies only narrow.** A tenant cannot enable a globally disabled
+  feature such as CDR, and overrides that would make thresholds incoherent are
+  rejected at startup rather than producing odd verdicts later.
+- **Caches are per tenant**, so enabling tenancy will not leak a permissive
+  verdict into a strict tenant — but it also means each tenant warms its own
+  cache.
+- **Reports are not yet partitioned by tenant.** The tenant label is carried in
+  the audit stream and in every SIEM record, so partition downstream there.
 
 ## Signatures Repository
 

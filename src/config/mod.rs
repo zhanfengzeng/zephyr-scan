@@ -38,6 +38,10 @@ pub struct Settings {
     pub siem: crate::util::siem::SiemConfig,
     #[serde(default)]
     pub slo: crate::util::slo::SloConfig,
+    #[serde(default)]
+    pub rbac: crate::rbac::RbacConfig,
+    #[serde(default)]
+    pub tenancy: crate::tenant::TenantConfig,
 }
 
 /// Network listener settings.
@@ -753,6 +757,32 @@ impl Settings {
                 }
             }
         }
+        if self.tenancy.enabled {
+            if self.tenancy.header.trim().is_empty() {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "tenancy.header must be set when tenancy.enabled is true"
+                )));
+            }
+            for (id, policy) in &self.tenancy.tenants {
+                policy.validate(id)?;
+            }
+        }
+        if self.rbac.enabled {
+            if self.rbac.allow_anonymous {
+                // Permitted, but worth surfacing: RBAC with anonymous access
+                // on means unidentified callers fall back to read-only.
+                tracing::warn!(
+                    "rbac.allow_anonymous is true; unauthenticated callers will be treated as read-only"
+                );
+            }
+            for entry in &self.rbac.keys {
+                if entry.key.is_empty() {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "rbac.keys contains an entry with an empty key"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -788,6 +818,12 @@ impl Settings {
         }
         if raw.get_table("slo").is_err() {
             self.slo = crate::util::slo::SloConfig::default();
+        }
+        if raw.get_table("rbac").is_err() {
+            self.rbac = crate::rbac::RbacConfig::default();
+        }
+        if raw.get_table("tenancy").is_err() {
+            self.tenancy = crate::tenant::TenantConfig::default();
         }
     }
 }
@@ -886,6 +922,78 @@ mod tests {
         assert!(s.slo.latency_p99_ms > 0);
         assert!(s.slo.window > 0);
         assert!(s.slo.min_samples > 0);
+    }
+
+    /// Switch: RBAC is off by default, so upgrading changes no behaviour.
+    #[test]
+    fn rbac_is_disabled_by_default() {
+        let s = Settings::default();
+        assert!(!s.rbac.enabled);
+        assert!(s.rbac.keys.is_empty());
+        assert!(!s.rbac.allow_anonymous);
+    }
+
+    /// Switch: tenancy is off by default, and crucially the tenant header is
+    /// NOT trusted by default — otherwise any caller could pick the most
+    /// permissive configured policy.
+    #[test]
+    fn tenancy_is_disabled_and_header_untrusted_by_default() {
+        let s = Settings::default();
+        assert!(!s.tenancy.enabled);
+        assert!(
+            !s.tenancy.trust_tenant_header,
+            "the tenant header must never be trusted by default"
+        );
+        assert!(!s.tenancy.require_tenant);
+    }
+
+    /// Negative: a tenant policy with an incoherent threshold pair is
+    /// rejected at load time.
+    #[test]
+    fn incoherent_tenant_policy_is_rejected() {
+        let mut s = Settings::default();
+        s.tenancy.enabled = true;
+        s.tenancy.tenants.insert(
+            "acme".to_string(),
+            crate::tenant::TenantPolicy {
+                suspect_threshold: Some(0.9),
+                block_threshold: Some(0.5),
+                ..Default::default()
+            },
+        );
+        assert!(s.validate().is_err());
+    }
+
+    /// Negative: a registered RBAC key with an empty secret is rejected.
+    #[test]
+    fn empty_rbac_key_is_rejected() {
+        let mut s = Settings::default();
+        s.rbac.enabled = true;
+        s.rbac.keys = vec![crate::rbac::ApiKeyEntry {
+            key: String::new(),
+            role: crate::rbac::Role::Admin,
+            tenant: None,
+            note: String::new(),
+        }];
+        assert!(s.validate().is_err());
+    }
+
+    /// Positive: a coherent tenancy configuration validates.
+    #[test]
+    fn valid_tenancy_config_passes() {
+        let mut s = Settings::default();
+        s.tenancy.enabled = true;
+        s.tenancy.require_tenant = true;
+        s.tenancy.trust_tenant_header = true;
+        s.tenancy.tenants.insert(
+            "acme".to_string(),
+            crate::tenant::TenantPolicy {
+                suspect_threshold: Some(0.3),
+                block_threshold: Some(0.8),
+                ..Default::default()
+            },
+        );
+        assert!(s.validate().is_ok());
     }
 
     /// Boundary: CDR limits are representable at their smallest meaningful

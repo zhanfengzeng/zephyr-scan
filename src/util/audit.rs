@@ -16,15 +16,16 @@ use crate::pipeline::{ScanReport, Source};
 
 /// Emit a structured audit event for a completed scan.
 ///
-/// Fields: event id, source, format, verdict, action, shadowed, score, rule
-/// ids, finding count, body size, cache hit, and latency. Payload bytes are
-/// never included.
+/// Fields: event id, tenant, source, format, verdict, action, shadowed, score,
+/// rule ids, finding count, body size, cache hit, and latency. Payload bytes
+/// are never included.
 pub fn scan_event(
     report: &ScanReport,
     source: Source,
     format: &str,
     body_size: usize,
     cache_hit: bool,
+    tenant: &str,
 ) {
     let rule_ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
 
@@ -32,6 +33,7 @@ pub fn scan_event(
         target: "audit",
         event = "scan",
         id = %report.id,
+        tenant = %tenant,
         source = source_str(source),
         format = %format,
         verdict = verdict_str(report.verdict),
@@ -110,6 +112,7 @@ mod tests {
             "xml",
             128,
             false,
+            "acme",
         );
     }
 
@@ -118,6 +121,6 @@ mod tests {
     fn scan_event_empty_findings() {
         let mut r = report(Verdict::Clean, Action::Allow);
         r.findings.clear();
-        scan_event(&r, Source::Icap, "json", 0, true);
+        scan_event(&r, Source::Icap, "json", 0, true, "default");
     }
 }

@@ -38,6 +38,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🔥 Hot-reload** — update YARA rules at runtime without restarting
 - **📡 SIEM native** — CEF, LEEF and RFC 5424 Syslog export over UDP/TCP, on a bounded queue so a dead collector can never stall a scan
 - **📈 SLO alerting** — p99 latency, error-rate and block-rate objectives with cooldown and no cold-start paging
+- **👥 Multi-tenant and role-scoped** — per-tenant policies with per-tenant caches, and admin/operator/scanner/readonly roles on API keys
 
 ## 🧬 Detection Layers
 
@@ -160,7 +161,11 @@ ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdic
 | POST/GET | `/api/v1/feedback` | Record / review false-positive and false-negative labels |
 | GET | `/api/v1/openapi.json` | OpenAPI 3.0 description of the scan API |
 | GET | `/metrics` | Prometheus metrics |
-| POST | `/api/v1/rules/reload` | Hot-reload YARA rules from `rules_dir` |
+| POST | `/api/v1/rules/reload` | Hot-reload YARA rules from `rules_dir` (admin role) |
+
+Access control is layered and off by default: IP allowlists and API keys
+(`acl.toml`), per-key roles (`rbac.toml`), and per-tenant policy isolation
+(`tenancy.toml`).
 
 Management endpoints can be restricted with IP allowlists and API keys (`conf/acl.toml`).
 

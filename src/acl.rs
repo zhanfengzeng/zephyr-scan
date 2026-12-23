@@ -87,9 +87,31 @@ pub fn check_api_key(provided: Option<&str>, cfg: &AclConfig) -> AclDecision {
     }
 
     match provided {
-        Some(key) if key == cfg.api_key => AclDecision::Allow,
+        Some(key) if constant_time_eq(key.as_bytes(), cfg.api_key.as_bytes()) => AclDecision::Allow,
         _ => AclDecision::Deny,
     }
+}
+
+/// Compare two byte strings without leaking their contents through timing.
+///
+/// A plain `==` on strings short-circuits at the first differing byte, so a
+/// caller can recover a secret one byte at a time by measuring how long the
+/// comparison takes. This walks the longer input in full and accumulates the
+/// difference, so the time depends only on the length, never on the content.
+///
+/// The length difference itself is folded in, so `"ab"` never compares equal
+/// to `"abc"` and mismatched lengths are still rejected in constant time.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    // Lengths differing is already a difference, but we still walk the full
+    // span so the comparison time does not depend on where they diverge.
+    let mut diff = (a.len() ^ b.len()) as u8;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Check if an IP is in a CIDR list.
@@ -339,5 +361,28 @@ mod tests {
     fn cidr_subnet() {
         assert!(ip_matches_cidr(ip("10.1.2.3"), "10.0.0.0/8"));
         assert!(!ip_matches_cidr(ip("192.168.1.1"), "10.0.0.0/8"));
+    }
+
+    // ── Constant-time comparison (P2-5) ─────────────────────────────────
+
+    /// Positive: equal inputs compare equal.
+    #[test]
+    fn constant_time_eq_matches_equal_inputs() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(&[0u8, 255, 128], &[0u8, 255, 128]));
+    }
+
+    /// Negative: any difference is rejected, including a differing length and
+    /// a shared prefix — the cases a short-circuiting compare would leak.
+    #[test]
+    fn constant_time_eq_rejects_differences() {
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secre"));
+        assert!(!constant_time_eq(b"secre", b"secret"));
+        assert!(!constant_time_eq(b"", b"a"));
+        // Difference only in the final byte — a naive compare does the most
+        // work here, which is exactly what timing analysis exploits.
+        assert!(!constant_time_eq(b"aaaaaaaab", b"aaaaaaaaa"));
     }
 }

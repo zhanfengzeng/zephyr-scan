@@ -64,7 +64,9 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | SLO Alerting | `src/util/slo.rs` | Sliding-window SLO evaluation and breach alerts |
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
-| ACL | `src/acl.rs` | IP filtering + API key authentication |
+| ACL | `src/acl.rs` | IP filtering, API key authentication, constant-time comparison |
+| RBAC | `src/rbac.rs` | Role-based permissions bound to API keys |
+| Tenancy | `src/tenant.rs` | Per-tenant policy overrides and isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env var loading |
 | Logging | `src/util/logger.rs` | Structured JSON / pretty output |
 
@@ -581,9 +583,74 @@ Alerting behaviour:
 
 The three counters from both components are appended to the same Prometheus document by the `/metrics` handler.
 
+## Access Control: ACL, RBAC and Tenancy
+
+Three layers run in order on every HTTP request, in `access_middleware`. Each is off by default, so enabling the binary changes nothing until it is configured.
+
+```
+request ──> 1. ACL      IP allow/deny lists, legacy shared API key
+        ──> 2. ACL      constant-time key comparison
+        ──> 3. RBAC     key → role → permission for this route
+        ──> 4. Tenancy  resolve tenant (key binding, else trusted header)
+        ──> 5. Tenant   kill switch, then policy applied to a config copy
+```
+
+### RBAC
+
+The ACL answers *"may this caller reach the API at all?"*. RBAC answers *"which parts of the API may this caller use?"*.
+
+| Permission | Admin | Operator | Scanner | ReadOnly |
+|---|:--:|:--:|:--:|:--:|
+| `Scan` — submit payloads | ✅ | ✅ | ✅ | — |
+| `Cdr` — request reconstruction | ✅ | ✅ | ✅ | — |
+| `ReadStatus` — status / OpenAPI | ✅ | ✅ | ✅ | ✅ |
+| `ReadMetrics` — `/metrics` | ✅ | ✅ | — | ✅ |
+| `ReadReports` — report and feedback reads | ✅ | ✅ | — | — |
+| `WriteFeedback` — label FP/FN | ✅ | ✅ | — | — |
+| `ManageRules` — reload / rollback / redo | ✅ | — | — | — |
+
+`ManageRules` is **admin-only deliberately**: replacing or rolling back the rule set disables detection wholesale, so an operator role holding it would be an admin role under a friendlier name. `Scanner` is what an integration proxy holds — submit and health-check, but never read reports, which describe other tenants' traffic.
+
+Two fail-closed details worth stating:
+
+- An **unrecognised route maps to `ManageRules`**, so an endpoint added in a future release is denied to non-admins until someone classifies it, rather than silently becoming reachable.
+- An **anonymous caller gets the least privileged role** (`readonly`), never a privileged one.
+
+Key comparison is **constant time** (`acl::constant_time_eq`). The comparison walks the full length of the longer input and folds the length difference in, so a secret cannot be recovered byte by byte from response timings. This also replaced the previous `==` in `acl::check_api_key`.
+
+### Tenant Isolation
+
+> A tenant identifier the *caller* chooses is not a tenant identifier — it is an escalation vector. If anyone can send `X-Zephyr-Tenant: permissive`, then per-tenant policy means an attacker picks the weakest policy you have configured.
+
+Tenant identity is therefore resolved in a fixed order of decreasing trust, and the untrusted source is **off by default**:
+
+| Order | Source | Trusted? | Condition |
+|---|---|---|---|
+| 1 | API key → `tenant` binding | Yes | `rbac.enabled` and the key declares a tenant |
+| 2 | Tenant header | **Only if explicitly enabled** | `tenancy.trust_tenant_header = true` |
+| 3 | None | — | Falls back to `default_policy` |
+
+A key binding **always wins**: a caller holding a key bound to `acme` cannot become `widgets` by sending a header. Tenant ids are validated against `[A-Za-z0-9._-]{1,64}` and rejected outright if malformed rather than sanitised, because they reach log lines, audit events and SIEM records.
+
+Isolation properties:
+
+- Each request receives a **copy** of the global `ScanConfig` with the tenant's overrides applied. The global configuration is never mutated, so concurrent tenants cannot observe each other's policy.
+- An **unknown tenant receives `default_policy`** — never another tenant's policy, and never the most permissive one configured. `default_policy` should therefore be the strictest policy you are willing to serve.
+- **Cached verdicts are keyed per tenant** (`cache::key_for_tenant`). This is essential rather than cosmetic: a verdict is a function of the payload *and the policy applied to it*, so a shared key would serve a permissive tenant's verdict to a strict tenant. The default tenant keeps the historical un-scoped key, so enabling tenancy does not invalidate an existing single-policy cache.
+- **A tenant can only narrow capabilities, never widen them.** CDR requires the global setting *and* the tenant's; a tenant cannot enable a globally disabled feature.
+- Overrides are **validated at load time** — a tenant whose `suspect_threshold` exceeds its `block_threshold` is rejected, because that would make the verdict ladder incoherent.
+- `require_tenant = true` refuses requests that resolve to no tenant, rather than serving them silently under the default.
+- Each tenant has a kill switch: `enabled = false` refuses its requests with `403`.
+
+The resolved tenant and its source (`api_key` / `header` / `default`) are recorded in the audit event and in every SIEM record, so downstream systems can partition by tenant without the engine needing a per-tenant report schema.
+
+### What is not covered yet
+
+Tenant identity is available on the HTTP path. ICAP connections carry no tenant identity, so ICAP scans are attributed to the `default` tenant. Per-tenant filtering of the report database is not implemented — reports are stored together, and the tenant label is carried in the audit/SIEM stream instead. Rule distribution between cluster nodes, mTLS and rolling upgrade remain open.
+
 ## Cache
 
-Cache keys are `{prefix}:scan:{sha256(body)}`, and the full SHA-256 is stored alongside the cached report. On read the stored hash is verified against the request's hash, so a key collision cannot return a verdict computed for different content — a mismatch is treated as a miss. Lookups go L1 (Redis) → L2 (persistence); an L2 hit backfills L1. A short TTL (1 hour by default) still bounds staleness when rules or models change.
+Cache keys are `{prefix}:scan:{sha256(body)}`, and the full SHA-256 is stored alongside the cached report. With tenancy enabled the key becomes `{prefix}:scan:{tenant}:{sha256(body)}` — a verdict depends on the policy it was computed under, so tenants must not share entries. On read the stored hash is verified against the request's hash, so a key collision cannot return a verdict computed for different content — a mismatch is treated as a miss. Lookups go L1 (Redis) → L2 (persistence); an L2 hit backfills L1. A short TTL (1 hour by default) still bounds staleness when rules or models change.
 
 ## Performance Targets
 

@@ -51,19 +51,20 @@ impl AppState {
         body_size: usize,
         cache_hit: bool,
         payload_hash: &str,
+        tenant: &str,
     ) {
         let format = crate::report::collector::format_from_content_type(content_type);
 
         // Observability (always on): metrics + structured audit event. These
         // are cheap and independent of whether the report store is configured.
         crate::util::metrics::global().record(report, cache_hit);
-        crate::util::audit::scan_event(report, source, &format, body_size, cache_hit);
+        crate::util::audit::scan_event(report, source, &format, body_size, cache_hit, tenant);
 
         // SIEM export — queues and returns immediately, never blocks the scan
         // path and never affects the verdict.
         if self.settings.siem.enabled {
             let event = crate::util::siem::SiemEvent::from_scan(
-                report, source, &format, body_size, cache_hit,
+                report, source, &format, body_size, cache_hit, tenant,
             );
             crate::util::siem::export(&event, &self.settings.siem);
         }
