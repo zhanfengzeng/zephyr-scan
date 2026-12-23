@@ -652,13 +652,32 @@ mod tests {
         assert!(line.contains("cs1=x act\\=allow injected\\=1"), "{line}");
     }
 
-    /// Negative: a syslog structured-data value cannot close its own bracket.
+    /// Negative: a syslog structured-data value cannot close its own bracket
+    /// and open a new element.
+    ///
+    /// RFC 5424 §6.3.3 requires `"`, `\` and `]` to be escaped inside a
+    /// PARAM-VALUE; `[` needs no escaping there, so the injected bracket is
+    /// inert rather than absent. What matters is that the payload stays inside
+    /// the `id` value and cannot terminate the structured-data element.
     #[test]
     fn syslog_sd_escaping_prevents_injection() {
         let mut e = event(Verdict::Clean, Action::Allow);
         e.id = "a\"] [injected=\"1".to_string();
         let line = render_syslog(&e, &cfg(SiemFormat::Syslog));
-        assert!(line.contains("id=\"a\\\"\\] \\[injected=\\\"1\""), "{line}");
+
+        // The quote and the closing bracket the attacker supplied are escaped.
+        assert!(line.contains("id=\"a\\\"\\] [injected=\\\"1\""), "{line}");
+
+        // The injected text stays inside the id value: the structured-data
+        // element still terminates exactly once, immediately before the MSG.
+        let sd_end = line
+            .find("] scan verdict=")
+            .expect("structured data must close before the message");
+        let after_id = &line[line.find("id=\"").unwrap()..sd_end];
+        assert!(
+            after_id.starts_with("id=\"a\\\"\\] [injected=\\\"1\" tenant="),
+            "injected text must remain inside the id value: {after_id}"
+        );
     }
 
     /// Positive: severity mapping covers every verdict.

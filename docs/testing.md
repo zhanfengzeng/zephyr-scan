@@ -22,6 +22,7 @@ zephyr-scan/
 │   │   ├── pdf.rs                # 16 PDF detection tests
 │   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
+│   │   ├── llm.rs                # 6 LLM analyzer tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 18 pipeline orchestration tests
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
@@ -39,7 +40,7 @@ zephyr-scan/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 45 HTTP API tests
+│       ├── http.rs               # 46 HTTP API tests
 │       ├── icap.rs               # 15 ICAP protocol tests
 │       └── tasks.rs              # 4 async task registry tests
 │
@@ -64,20 +65,24 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Totals (last executed run, commit `e07fb58`):** unit (lib) tests = 366;
-integration tests = 34 + 15 + 7 = 56; 422 passing, 0 failed.
+**Measured totals (executed 2026-12-23, `cargo test --all-features`, three
+consecutive clean runs):** unit (lib) tests = 485; integration tests =
+34 + 15 + 8 + 7 = 64; **549 passing, 0 failed**.
 
-**Not yet executed.** The suite has **not been run** since P2-1 — see the
-policy note under [Running Tests](#running-tests). Authored and compiling, but
-unverified:
+| Suite | Count | Result |
+|---|---|---|
+| Unit (lib) | 485 | pass |
+| `tests/test_parser.rs` | 34 | pass |
+| `tests/test_rules.rs` | 15 | pass |
+| `tests/test_cdr.rs` | 8 | pass |
+| `tests/test_robustness.rs` | 7 | pass |
 
-| Change | Tests added |
-|---|---|
-| P2-1 CDR | 21 in `cdr.rs`, 2 in `decode.rs`, 4 in `http.rs`, 2 in `config/mod.rs`, 8 integration in `tests/test_cdr.rs` |
-| P2-2 SIEM + SLO | 12 in `siem.rs`, 12 in `slo.rs`, 5 in `config/mod.rs`, assertions on the new `/metrics` counters |
-| P2-5 RBAC + tenancy | 17 in `rbac.rs`, 17 in `tenant.rs`, 2 in `acl.rs`, 3 in `cache/mod.rs`, 5 in `config/mod.rs`, 16 in `http.rs`, tenant assertions in `siem.rs` |
-
-Run `cargo test` to confirm, then update the measured totals above.
+The P2-1 (CDR), P2-2 (SIEM export + SLO alerting) and P2-5 (RBAC + tenant
+isolation) tests have now been executed and pass. One assertion was corrected
+during this run: `util::siem::tests::syslog_sd_escaping_prevents_injection`
+expected `[` to be escaped inside a syslog PARAM-VALUE, but RFC 5424 §6.3.3
+only requires `"`, `\` and `]` to be escaped there. The implementation was
+correct; the expectation was not.
 
 ## Test Coverage
 
@@ -101,6 +106,7 @@ Run `cargo test` to confirm, then update the measured totals above.
 | `pdf.rs` | 16 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
 | `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
+| `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
 | `config/mod.rs` | 22 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection |
@@ -115,7 +121,7 @@ Run `cargo test` to confirm, then update the measured totals above.
 | `cache/mod.rs` | 12 | Multi-level (L1/L2) lookup, hash verification, backfill, tenant-scoped key isolation and default-tenant compatibility |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 45 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header |
+| `http.rs` | 46 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 
