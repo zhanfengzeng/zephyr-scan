@@ -13,6 +13,7 @@ pub mod analyzer;
 pub mod archive_heuristic;
 pub mod binary;
 pub mod binary_heuristic;
+pub mod cdr;
 pub mod decode;
 pub mod feedback;
 pub mod heuristic;

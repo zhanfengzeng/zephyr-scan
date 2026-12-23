@@ -276,9 +276,73 @@ pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Base64-encode with the standard alphabet and `=` padding.
+///
+/// The inverse of [`base64_decode`], dependency-free for the same reason. Used
+/// where the API has to hand binary content back inside a JSON body — CDR
+/// returns reconstructed payload bytes base64-encoded.
+pub fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Positive: base64_encode/base64_decode round-trip every length class,
+    /// including both padding cases.
+    #[test]
+    fn base64_encode_round_trips() {
+        for input in [
+            &b""[..],
+            &b"a"[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"<root>ok</root>"[..],
+            &[0x00, 0xFF, 0x7F, 0x80][..],
+        ] {
+            let encoded = base64_encode(input);
+            if input.is_empty() {
+                assert!(encoded.is_empty());
+                continue;
+            }
+            assert_eq!(
+                base64_decode(encoded.as_bytes()).as_deref(),
+                Some(input),
+                "round-trip failed for {input:?}"
+            );
+        }
+    }
+
+    /// Boundary: padding is applied only where the final group is short.
+    #[test]
+    fn base64_encode_pads_correctly() {
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+    }
 
     fn cfg() -> ScanConfig {
         ScanConfig {
@@ -350,7 +414,7 @@ mod tests {
         // Base64(base64(base64(base64(X)))) nested 4 deep, cap at 2.
         let mut data = b"<script>".to_vec();
         for _ in 0..4 {
-            data = base64_encode(&data);
+            data = base64_encode(&data).into_bytes();
         }
         let c = ScanConfig {
             decode_max_layers: 2,
@@ -372,7 +436,7 @@ mod tests {
     fn volume_cap_bounds_expansion() {
         // A payload that decodes into many large views; with a tiny budget,
         // expansion stops early.
-        let big = base64_encode(&vec![b'A'; 4096]);
+        let big = base64_encode(&vec![b'A'; 4096]).into_bytes();
         let c = ScanConfig {
             decode_max_total_bytes: 16,
             decode_min_run: 4,
@@ -384,32 +448,5 @@ mod tests {
             total <= 16,
             "decoded bytes must stay within budget, got {total}"
         );
-    }
-
-    // Tiny base64 encoder used only to build nested test fixtures.
-    fn base64_encode(input: &[u8]) -> Vec<u8> {
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = Vec::new();
-        for chunk in input.chunks(3) {
-            let b = [
-                chunk[0],
-                chunk.get(1).copied().unwrap_or(0),
-                chunk.get(2).copied().unwrap_or(0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
-            out.push(T[((n >> 18) & 63) as usize]);
-            out.push(T[((n >> 12) & 63) as usize]);
-            out.push(if chunk.len() > 1 {
-                T[((n >> 6) & 63) as usize]
-            } else {
-                b'='
-            });
-            out.push(if chunk.len() > 2 {
-                T[(n & 63) as usize]
-            } else {
-                b'='
-            });
-        }
-        out
     }
 }

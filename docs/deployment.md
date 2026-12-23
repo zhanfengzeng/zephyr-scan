@@ -50,6 +50,39 @@ Config is layered — built-in defaults, TOML file, environment variables. For t
 | `cache.enabled` | `true` | Avoids re-scanning identical payloads |
 | `scan.max_body_bytes` | As low as traffic allows | Caps worst-case memory usage |
 | `server.max_concurrency` | Set per CPU core count | Prevents queue collapse under load |
+| `cdr.enabled` | `false` unless deliberately wanted | CDR changes the bytes a recipient receives |
+
+### Enabling CDR (content disarm and reconstruction)
+
+CDR is **off by default** and must be enabled deliberately — it rewrites the
+content a recipient receives, which is a business decision, not just a security
+one. See `conf/cdr.toml.example` and the CDR section of `docs/architecture.md`.
+
+```toml
+# conf/cdr.toml
+[cdr]
+enabled = true
+max_bytes = 16777216            # keep at or below scan.max_body_bytes
+max_archive_entries = 1000     # keep in step with scan.binary_unpack_max_entries
+max_decompressed_bytes = 67108864
+```
+
+Operational notes:
+
+- **It does not replace blocking.** A rebuilt payload is delivered only after a
+  full re-scan of it returns `clean`. Every other outcome declines and the
+  original block/quarantine decision stands.
+- **Budget for the extra scan.** Each CDR request costs one scan of the
+  original plus one scan of the rebuilt payload, and archive rebuilds are
+  CPU-bound. Keep `cdr.max_bytes` well below `scan.max_body_bytes` on busy
+  gateways.
+- **Monitor the decline reasons.** A high `rescan_not_clean` rate means threats
+  are surviving reconstruction (expected for most malware); a high
+  `unsupported_type` rate means the traffic is dominated by formats CDR cannot
+  rebuild — both are signals about policy, not failures.
+- **CDR is not wired into ICAP yet.** It is reachable only through
+  `POST /api/v1/scan/cdr`; ICAP REQMOD/RESPMOD still blocks or passes whole
+  payloads.
 
 ## Signatures Repository
 

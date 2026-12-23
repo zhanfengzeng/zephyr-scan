@@ -39,6 +39,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/scan/async", post(scan_async))
         .route("/api/v1/scan/async/{id}", get(scan_async_status))
         .route("/api/v1/scan/batch", post(scan_batch))
+        .route("/api/v1/scan/cdr", post(scan_cdr))
         .route(
             "/api/v1/feedback",
             post(feedback_submit).get(feedback_summary),
@@ -190,6 +191,7 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "ioc_loaded": pipeline::ioc::loaded_count(),
         "max_body_bytes": scan.max_body_bytes,
         "cache_enabled": state.settings.cache.enabled,
+        "cdr_enabled": state.settings.cdr.enabled,
     }))
 }
 
@@ -450,6 +452,104 @@ async fn feedback_summary(Query(q): Query<FeedbackQuery>) -> impl IntoResponse {
     (StatusCode::OK, Json(pipeline::feedback::summary(limit))).into_response()
 }
 
+/// Scan a payload and, where possible, return a **reconstructed** copy that has
+/// been disarmed and then verified by a full re-scan (CDR — content disarm and
+/// reconstruction).
+///
+/// The response always carries the scan report for the *original* payload. The
+/// `cdr` object reports whether a rebuilt copy is deliverable:
+///
+/// - `deliverable: true` — `sanitized_b64` holds the reconstructed bytes,
+///   which re-scanned clean and may be forwarded to the recipient.
+/// - `deliverable: false` — no copy is offered. `reason` says why, and the
+///   caller must keep its original block/quarantine decision. This covers an
+///   unsupported format, a reconstruction failure, and — importantly — a
+///   rebuilt payload whose re-scan was *not* clean.
+///
+/// Returns `403` when `cdr.enabled` is false. CDR never turns a blocking
+/// verdict into a `200` with deliverable bytes unless the rebuilt payload is
+/// proven clean.
+async fn scan_cdr(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let cdr_cfg = &state.settings.cdr;
+    let scan_cfg = &state.settings.scan;
+
+    if !cdr_cfg.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "CDR is disabled by configuration",
+                "deliverable": false,
+                "reason": pipeline::cdr::DeclineReason::Disabled.as_str(),
+            })),
+        )
+            .into_response();
+    }
+
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "empty payload", "deliverable": false })),
+        )
+            .into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let req = ScanRequest::new(Source::Http, content_type.clone(), body.clone());
+    let report = pipeline::run(&req, scan_cfg);
+
+    // Reconstruction is CPU-bound (archive rebuilds plus a full re-scan), so it
+    // runs on the blocking pool rather than stalling the async worker.
+    let cdr_req = req.clone();
+    let scan_cfg_owned = scan_cfg.clone();
+    let cdr_cfg_owned = cdr_cfg.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        pipeline::cdr::reconstruct(&cdr_req, &scan_cfg_owned, &cdr_cfg_owned)
+    })
+    .await;
+
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(err) => {
+            // Fail-closed: a failed reconstruction task yields no deliverable
+            // copy, and the original report still carries the blocking verdict.
+            tracing::error!(error = %err, "CDR task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "CDR reconstruction failed",
+                    "deliverable": false,
+                    "reason": pipeline::cdr::DeclineReason::Malformed.as_str(),
+                    "report": report,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let summary = outcome.summary();
+    let mut payload = json!({
+        "report": report,
+        "deliverable": summary.deliverable,
+        "reason": summary.reason.map(|r| r.as_str()),
+        "removals": summary.removals,
+        "original_len": summary.original_len,
+        "sanitized_len": summary.sanitized_len,
+        "rescan_verdict": summary.rescan_verdict,
+    });
+
+    if let Some(bytes) = outcome.bytes() {
+        payload["sanitized_b64"] = json!(pipeline::decode::base64_encode(bytes));
+    }
+
+    // The verdict is always reported honestly; CDR changes what may be
+    // delivered, never what was found.
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
 /// OpenAPI 3.0 description of the scan API.
 async fn openapi() -> impl IntoResponse {
     (StatusCode::OK, Json(openapi_spec())).into_response()
@@ -515,6 +615,17 @@ fn openapi_spec() -> serde_json::Value {
                     }
                 }
             },
+            "/api/v1/scan/cdr": {
+                "post": {
+                    "summary": "Scan a payload and return a disarmed, re-scanned copy (CDR)",
+                    "requestBody": { "content": { "*/*": {} } },
+                    "responses": {
+                        "200": { "description": "Original report plus CDR outcome; deliverable only when the rebuilt payload re-scanned clean", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CdrResponse" } } } },
+                        "400": { "description": "Empty payload" },
+                        "403": { "description": "CDR disabled by configuration" }
+                    }
+                }
+            },
             "/api/v1/feedback": {
                 "post": {
                     "summary": "Label a scan outcome as false positive or false negative",
@@ -577,6 +688,28 @@ fn openapi_spec() -> serde_json::Value {
                         "status": { "type": "string", "enum": ["pending", "running", "completed", "failed"] },
                         "report": { "$ref": "#/components/schemas/ScanReport" },
                         "error": { "type": "string" }
+                    }
+                },
+                "CdrResponse": {
+                    "type": "object",
+                    "properties": {
+                        "report": { "$ref": "#/components/schemas/ScanReport" },
+                        "deliverable": { "type": "boolean", "description": "True only when the rebuilt payload re-scanned clean" },
+                        "reason": { "type": "string", "enum": ["disabled", "unsupported_type", "too_large", "malformed", "limit_exceeded", "rescan_not_clean", "output_too_large"] },
+                        "removals": { "type": "array", "items": { "$ref": "#/components/schemas/Removal" } },
+                        "original_len": { "type": "integer" },
+                        "sanitized_len": { "type": "integer" },
+                        "rescan_verdict": { "type": "string", "enum": ["clean", "suspicious", "malicious", "error"] },
+                        "sanitized_b64": { "type": "string", "description": "Base64 of the rebuilt payload; present only when deliverable" }
+                    }
+                },
+                "Removal": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["script", "event_handler", "external_entity", "stylesheet", "pdf_keyword", "archive_entry", "conditional_comment"] },
+                        "location": { "type": "string", "description": "Construct name or archive entry path; never payload bytes" },
+                        "offset": { "type": "integer" },
+                        "count": { "type": "integer" }
                     }
                 },
                 "FeedbackRequest": {
@@ -1287,33 +1420,120 @@ mod tests {
         assert!(body["recent"].as_array().unwrap().len() <= 500);
     }
 
-    /// Base64-encode a string (test helper, uses the pipeline decoder's twin).
+    // ── CDR (P2-1) ───────────────────────────────────────────────────────
+
+    /// Settings with CDR switched on, for the deliverable-path tests.
+    fn cdr_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.cdr.enabled = true;
+        settings
+    }
+
+    /// POST a raw body to a path with the given content type.
+    fn raw_request(uri: &str, content_type: &str, body: &[u8]) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body.to_vec()))
+            .unwrap()
+    }
+
+    /// Positive: a payload with an embedded script is disarmed and the
+    /// reconstructed copy is returned, verified by a clean re-scan.
+    #[tokio::test]
+    async fn cdr_disarms_markup_and_returns_rebuilt_payload() {
+        let res = app_with(cdr_settings())
+            .oneshot(raw_request(
+                "/api/v1/scan/cdr",
+                "application/xml",
+                b"<patient><name>x</name><script>alert(1)</script></patient>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["deliverable"], true, "body: {body}");
+        let b64 = body["sanitized_b64"].as_str().expect("sanitized_b64");
+        let rebuilt = pipeline::decode::base64_decode(b64.as_bytes()).unwrap();
+        let text = String::from_utf8_lossy(&rebuilt);
+        assert!(!text.contains("<script"), "script survived: {text}");
+        assert!(text.contains("<name>x</name>"), "benign content lost");
+        assert_eq!(body["rescan_verdict"], "clean");
+        assert!(!body["removals"].as_array().unwrap().is_empty());
+    }
+
+    /// Negative: a payload whose threat survives reconstruction is not
+    /// delivered, and the original blocking verdict is still reported.
+    #[tokio::test]
+    async fn cdr_does_not_deliver_when_threat_survives() {
+        let res = app_with(cdr_settings())
+            .oneshot(raw_request(
+                "/api/v1/scan/cdr",
+                "application/xml",
+                b"<root>X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["deliverable"], false, "body: {body}");
+        assert_eq!(body["reason"], "rescan_not_clean");
+        assert!(body["sanitized_b64"].is_null(), "must not hand back bytes");
+        // The original verdict is reported honestly, not laundered by CDR.
+        assert_eq!(body["report"]["verdict"], "malicious");
+    }
+
+    /// Switch: with CDR disabled the endpoint refuses with 403 and never
+    /// produces bytes.
+    #[tokio::test]
+    async fn cdr_disabled_is_rejected_with_403() {
+        let res = app()
+            .oneshot(raw_request(
+                "/api/v1/scan/cdr",
+                "application/xml",
+                b"<root>ok</root>",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = json_body(res).await;
+        assert_eq!(body["deliverable"], false);
+        assert_eq!(body["reason"], "disabled");
+    }
+
+    /// Boundary: an empty payload is rejected with 400.
+    #[tokio::test]
+    async fn cdr_empty_payload_is_400() {
+        let res = app_with(cdr_settings())
+            .oneshot(raw_request("/api/v1/scan/cdr", "application/xml", b""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Negative: a format with no safe reconstruction is declined, not
+    /// returned corrupted.
+    #[tokio::test]
+    async fn cdr_unsupported_type_is_declined() {
+        // HL7 carries no active content and has no CDR strategy.
+        let res = app_with(cdr_settings())
+            .oneshot(raw_request(
+                "/api/v1/scan/cdr",
+                "x-application/hl7-v2+er7",
+                b"MSH|^~\\&|A|B|C|D|20240101||ADT^A01|1|P|2.3",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["deliverable"], false, "body: {body}");
+        assert!(body["sanitized_b64"].is_null());
+    }
+
+    /// Base64-encode a string (test helper, delegates to the pipeline encoder).
     fn base64_of(s: &str) -> String {
-        // Encode using a tiny standard-alphabet encoder.
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let input = s.as_bytes();
-        let mut out = String::new();
-        for chunk in input.chunks(3) {
-            let b = [
-                chunk[0],
-                chunk.get(1).copied().unwrap_or(0),
-                chunk.get(2).copied().unwrap_or(0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
-            out.push(T[((n >> 18) & 63) as usize] as char);
-            out.push(T[((n >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                T[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                T[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
+        pipeline::decode::base64_encode(s.as_bytes())
     }
 
     /// Build a scan request for the concurrency tests.

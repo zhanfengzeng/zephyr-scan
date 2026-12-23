@@ -25,6 +25,8 @@ pub struct Settings {
     #[serde(default)]
     pub sandbox: crate::pipeline::sandbox::SandboxConfig,
     #[serde(default)]
+    pub cdr: crate::pipeline::cdr::CdrConfig,
+    #[serde(default)]
     pub cache: CacheConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -814,6 +816,28 @@ mod tests {
         assert_eq!(s.scan.ai_inference_timeout_ms, 2000);
         assert!((s.scan.ai_drift_threshold_delta - 0.25).abs() < f32::EPSILON);
         assert!(s.scan.feedback_enabled);
+    }
+
+    /// Switch: CDR is off by default — reconstruction changes the bytes a
+    /// recipient receives, so it must be opted into explicitly.
+    #[test]
+    fn cdr_is_disabled_by_default() {
+        let s = Settings::default();
+        assert!(!s.cdr.enabled);
+        assert!(s.cdr.max_bytes > 0);
+        assert!(s.cdr.max_archive_entries > 0);
+    }
+
+    /// Boundary: CDR limits are representable at their smallest meaningful
+    /// value and still validate.
+    #[test]
+    fn cdr_limits_accept_small_values() {
+        let mut s = Settings::default();
+        s.cdr.enabled = true;
+        s.cdr.max_bytes = 1;
+        s.cdr.max_archive_entries = 1;
+        s.cdr.max_decompressed_bytes = 1;
+        assert!(s.validate().is_ok());
     }
 
     /// Boundary: disabling the inference budget and drift monitoring is

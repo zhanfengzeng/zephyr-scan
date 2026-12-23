@@ -25,6 +25,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **Understands documents** — parses XML, HL7, and JSON to catch injection, entity attacks, and structural abuse that byte-matching misses
 - **Understands binaries too** — PE/ELF structure, archives, Office macros, PDF threats
 - **Never fails open** — errors, timeouts, and uncertainty all block
+- **Can clean, not just block** — optional CDR rebuilds a document without its active content, and only delivers it once a full re-scan proves it clean
 
 ## ✨ Highlights
 
@@ -32,6 +33,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🔌 Gateway native** — ICAP + HTTP, streaming scan with early verdict
 - **📦 Binary aware** — PE/ELF heuristics, recursive archive unpacking (ZIP/TAR/GZIP/7z), VBA macros, PDF threats
 - **🛡️ Fail-closed** — anything not explicitly clean is blocked
+- **🧼 Disarm and reconstruct (CDR)** — strip scripts, macros, XXE and PDF actions, then deliver the rebuilt copy only if it re-scans clean
 - **⚡ Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
 - **🔥 Hot-reload** — update YARA rules at runtime without restarting
 
@@ -150,6 +152,12 @@ ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdic
 | GET | `/health` | Liveness probe |
 | GET | `/api/v1/status` | Engine status, loaded rule count, active backend |
 | POST | `/api/v1/scan` | Scan a raw payload (`Content-Type` drives format detection) |
+| POST | `/api/v1/scan/cdr` | Scan and return a disarmed, re-scanned copy (requires `cdr.enabled`) |
+| POST | `/api/v1/scan/async` | Submit a payload for background scanning |
+| POST | `/api/v1/scan/batch` | Scan a batch of payloads |
+| POST/GET | `/api/v1/feedback` | Record / review false-positive and false-negative labels |
+| GET | `/api/v1/openapi.json` | OpenAPI 3.0 description of the scan API |
+| GET | `/metrics` | Prometheus metrics |
 | POST | `/api/v1/rules/reload` | Hot-reload YARA rules from `rules_dir` |
 
 Management endpoints can be restricted with IP allowlists and API keys (`conf/acl.toml`).

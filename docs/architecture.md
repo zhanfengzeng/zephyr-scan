@@ -59,6 +59,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | PDF Detection | `src/pipeline/pdf.rs` | PDF JS/embedded files, FlateDecode stream recovery |
 | Archive Heuristic | `src/pipeline/archive_heuristic.rs` | 7z/RAR structural anomaly detection |
 | Verdict | `src/pipeline/verdict.rs` | Finding fusion, threshold scoring |
+| CDR | `src/pipeline/cdr.rs` | Content disarm and reconstruction, mandatory re-scan gate |
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication |
@@ -429,6 +430,45 @@ poller ──task_state──> pending / failed / finished
 
 Sandbox failures produce `Severity::Warn` findings — never a silent pass. **Privacy:** enabling the sandbox sends full payload bytes to the sandbox endpoint; see the warnings in `conf/sandbox.toml.example`.
 
+### 6. Content Disarm and Reconstruction (CDR)
+
+CDR answers a different question from scanning. Scanning decides *"is this payload bad?"*. CDR asks *"can I hand the recipient a rebuilt version that is structurally safe, so the business flow does not have to break?"* It is optional, off by default, and reached only through `POST /api/v1/scan/cdr` — it is **not** a pipeline stage, and `run()` never invokes it.
+
+```
+payload ──> scan (original verdict, always reported)
+   │
+   └──> reconstruct ──> rebuilt bytes ──> full pipeline re-scan
+                              │                    │
+                              │              clean ┴ not clean
+                              │                │         │
+                              │          deliverable   declined
+                              │          (+ base64)    (keep the block)
+```
+
+**The safety contract.** Reconstruction is never trusted on its own — a sanitiser is a parser, and parsers have bugs. So there are two steps, and the second is mandatory:
+
+1. **Reconstruct** — strip active content and rebuild the payload.
+2. **Re-scan** — run the *full* pipeline over the rebuilt bytes.
+
+The rebuilt copy is deliverable **only if the re-scan comes back `Clean`**. A surviving hit, a reconstruction failure, an unsupported format, or a size limit all produce a *decline*, and the caller keeps its original block/quarantine decision. There is deliberately **no configuration knob to skip the re-scan** — a "trust the sanitiser" switch would be a fail-open footgun.
+
+| Format | Strategy |
+|---|---|
+| XML / HTML markup | Strip `<!DOCTYPE`/`<!ENTITY`, `<?xml-stylesheet?>`, `<script>`-family elements, XSLT, `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` URLs, conditional comments |
+| JSON | Re-parse and re-serialise — neutralises trailing garbage and polyglots |
+| PDF | **Offset-preserving** neutralisation of active-content keywords |
+| ZIP (incl. OOXML) | Drop macro-bearing and non-clean entries, rebuild the archive |
+| GZIP | Decompress (bounded), reconstruct the inner payload, recompress |
+| OLE, PE/ELF/Mach-O, 7z, RAR, TAR, HL7, unknown | **Declined** — no safe reconstruction exists |
+
+**PDF: why offsets are preserved.** Each active keyword (`/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, `/EmbeddedFile`, `/RichMedia`, `/XFA`, `/AA`, …) is overwritten with spaces of exactly the same length. PDF permits arbitrary whitespace between tokens, so every object offset in the `xref` table stays valid and the document still opens — it simply no longer carries an open action or a JavaScript entry point. Rebuilding the file from scratch would invalidate the xref table.
+
+*Known limitation, and why it is safe:* keywords inside a `FlateDecode` stream are compressed and are therefore invisible to this pass. That is not a hole — the mandatory re-scan runs `pdf::analyze`, which *does* decompress and inspect those streams. If a live `/JS` survives inside a compressed stream, the re-scan is not clean and the reconstruction is declined. The gate converts a sanitiser blind spot into a decline rather than a bypass.
+
+**Why CDR is not part of `ScanReport`.** The report is cached in Redis and persisted to the database. Carrying reconstructed payload bytes inside it would put payload content into the cache and the report store, weakening the "no payload bytes outside the payload path" invariant. The CDR endpoint therefore returns its own response object: the original report, a payload-free `CdrSummary` (removal kinds, construct names or entry paths, offsets, counts), and the rebuilt bytes base64-encoded only when they are deliverable.
+
+**Resource bounds.** Reconstruction is bounded by `cdr.max_bytes`, `cdr.max_archive_entries`, `cdr.max_decompressed_bytes` and `scan.binary_unpack_max_depth`, so a disarm attempt cannot become a decompression-bomb or unbounded-recursion vector. Archive entries that are oversized, unreadable, or that do not themselves scan clean are dropped; an archive exceeding the entry limit is declined outright rather than partially rebuilt.
+
 ## Fail-Closed
 
 The engine **never fails open**:
@@ -437,6 +477,7 @@ The engine **never fails open**:
 - `ScanReport::is_blocking()` returns `true` for any result that is not explicitly `Clean`.
 - Cache failures degrade to a re-scan, never to a cached wrong answer.
 - A missing AI model produces a `warn` finding and degraded operation, not a silent pass.
+- CDR never delivers a reconstructed payload unless a full re-scan of it returns `Clean`; every other outcome declines and leaves the original block in place.
 
 The one deliberate exception: Redis unavailability is treated as a performance issue, not a correctness issue. Scanning still runs.
 

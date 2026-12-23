@@ -1,0 +1,58 @@
+# =============================================================================
+#  ZephyrScan — CDR (Content Disarm and Reconstruction)
+# =============================================================================
+#
+#  CDR asks a different question from scanning. Scanning decides "is this
+#  payload bad?". CDR asks "can I hand the recipient a rebuilt version that is
+#  structurally safe, so the business flow does not have to break?"
+#
+#  The safety contract
+#  -------------------
+#  Reconstruction is never trusted on its own. Every rebuilt payload is run
+#  through the FULL scan pipeline, and it is delivered ONLY if that re-scan
+#  comes back clean. If the threat survives reconstruction, if the format has
+#  no safe reconstruction, or if anything goes wrong, CDR declines and the
+#  caller keeps its original block/quarantine decision.
+#
+#  There is deliberately no setting to skip the re-scan. A "trust the
+#  sanitiser" switch would be a fail-open footgun.
+#
+#  Supported formats: XML/HTML markup, JSON, PDF, ZIP (including OOXML
+#  .docx/.xlsx/.pptx), GZIP. Legacy OLE (.doc/.xls), PE/ELF executables, 7z,
+#  RAR, TAR and HL7 are declined — there is no safe way to rebuild them.
+#
+#  NOTE: CDR changes the bytes a recipient receives. It is off by default and
+#  must be enabled deliberately, per deployment.
+# =============================================================================
+
+[cdr]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+#   Meaning: When false, POST /api/v1/scan/cdr returns 403 and no rebuilt
+#            payload is ever produced.
+enabled = false
+
+# Maximum input payload size CDR will attempt to reconstruct
+#   Type:    Integer (bytes)
+#   Default: 16777216 (16 MiB)
+#   Meaning: Larger payloads are declined rather than processed, so a disarm
+#            attempt cannot become a resource-exhaustion vector. Should not
+#            exceed scan.max_body_bytes.
+max_bytes = 16777216
+
+# Maximum archive entries considered when rebuilding a ZIP
+#   Type:    Integer
+#   Default: 1000
+#   Meaning: An archive holding more entries than this is declined outright
+#            rather than partially rebuilt — a half-rebuilt archive is not a
+#            safe deliverable. Mirrors scan.binary_unpack_max_entries.
+max_archive_entries = 1000
+
+# Maximum decompressed bytes read out of a GZIP member
+#   Type:    Integer (bytes)
+#   Default: 67108864 (64 MiB)
+#   Meaning: Bounds decompression so a gzip bomb cannot exhaust memory during
+#            reconstruction. Mirrors scan.binary_unpack_max_total_bytes.
+max_decompressed_bytes = 67108864

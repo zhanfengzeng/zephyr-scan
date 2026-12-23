@@ -9,10 +9,11 @@ zephyr-scan/
 │   │   ├── precheck.rs           # 19 precheck tests
 │   │   ├── parser.rs             # 18 parser tests
 │   │   ├── rules.rs              # 23 rule engine tests
-│   │   ├── decode.rs             # 9 decode / multi-view tests
+│   │   ├── decode.rs             # 11 decode / multi-view + base64 codec tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
 │   │   ├── analyzer.rs           # 35 AI analyzer tests
 │   │   ├── feedback.rs           # 4 FP/FN feedback loop tests
+│   │   ├── cdr.rs                # 21 CDR reconstruction tests
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
 │   │   ├── ioc.rs                # 7 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
@@ -23,7 +24,7 @@ zephyr-scan/
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 18 pipeline orchestration tests
-│   ├── config/mod.rs             # 10 config loading tests
+│   ├── config/mod.rs             # 12 config loading tests
 │   ├── util/logger.rs            # 6 logging tests
 │   ├── util/metrics.rs           # 4 metrics tests
 │   └── util/audit.rs             # 3 audit event tests
@@ -32,7 +33,7 @@ zephyr-scan/
 │   │   ├── collector.rs          # 7 report collector tests
 │   │   └── mod.rs                # 4 report schema tests
 │   └── server/
-│       ├── http.rs               # 25 HTTP API tests
+│       ├── http.rs               # 29 HTTP API tests
 │       ├── icap.rs               # 15 ICAP protocol tests
 │       └── tasks.rs              # 4 async task registry tests
 │
@@ -40,6 +41,7 @@ zephyr-scan/
     ├── test_parser.rs            # 34 end-to-end pipeline tests
     ├── test_rules.rs             # 15 rule engine integration tests
     ├── test_robustness.rs        # 7 fuzz-style no-panic robustness tests
+    ├── test_cdr.rs               # 8 CDR integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
         │   ├── adt_a01.hl7       # HL7 ADT^A01 event message
@@ -56,7 +58,15 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals:** unit (lib) tests = 366; integration tests = 34 + 15 + 7 = 56.
+**Totals (last executed run, commit `e07fb58`):** unit (lib) tests = 366;
+integration tests = 34 + 15 + 7 = 56; 422 passing, 0 failed.
+
+**Not yet executed (P2-1, CDR):** 21 unit tests in `cdr.rs`, 2 new unit tests
+in `decode.rs`, 4 new unit tests in `http.rs`, 2 in `config/mod.rs`, and 8
+integration tests in `tests/test_cdr.rs`. These are authored and compile, but
+the suite has **not been run** since they landed — see the policy note under
+[Running Tests](#running-tests). Run `cargo test` to confirm, then update the
+measured totals above.
 
 ## Test Coverage
 
@@ -67,10 +77,11 @@ zephyr-scan/
 | `precheck.rs` | 19 | Size limit, type sniffing, bomb guard, master switch, type allowlist, timeout budget, error policy, format detection |
 | `parser.rs` | 18 | XML/HL7/JSON parsing, field extraction, depth limit, node limit, entity detection |
 | `rules.rs` | 23 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout, versioning, rollback/redo |
-| `decode.rs` | 9 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap |
+| `decode.rs` | 11 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap, base64 encode/decode round-trip and padding |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
 | `analyzer.rs` | 35 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary |
 | `feedback.rs` | 4 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary |
+| `cdr.rs` | 21 | Markup disarm (script, DOCTYPE/ENTITY, event handlers, js URLs, stylesheet PI), JSON round-trip, PDF offset-preserving neutralisation, ZIP/OOXML macro and malicious-entry dropping, benign input delivered unchanged, re-scan gate declining a surviving threat, switch off, oversized/empty/unsupported boundaries, byte-helper edges |
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
 | `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
@@ -81,14 +92,14 @@ zephyr-scan/
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 10 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values |
+| `config/mod.rs` | 12 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR off-by-default and small-limit boundaries |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
 | `cache/mod.rs` | 9 | Multi-level (L1/L2) lookup, hash verification, backfill |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 25 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping |
+| `http.rs` | 29 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint deliver/decline/switch-off/empty/unsupported paths |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 
@@ -99,6 +110,7 @@ zephyr-scan/
 | `test_parser.rs` | 34 | End-to-end pipeline, test sample validation, heuristic analysis, precheck enhancements, decode layer, IOC matching |
 | `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
+| `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
 
 ## Test Sample Descriptions
 

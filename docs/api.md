@@ -180,6 +180,84 @@ an error for that slot without failing the whole batch.
 | `400` | Empty batch |
 | `413` | Batch exceeds 100 items |
 
+### `POST /api/v1/scan/cdr`
+
+Scan a payload and, where a safe reconstruction exists, return a **disarmed
+copy** that has been verified by a full re-scan. This is CDR — content disarm
+and reconstruction.
+
+Send the raw payload as the request body, with its `Content-Type` header set.
+The response always carries the scan report for the **original** payload; the
+`cdr` fields describe whether a rebuilt copy may be delivered.
+
+```bash
+curl -sS -X POST http://localhost:8080/api/v1/scan/cdr \
+  -H 'Content-Type: application/xml' \
+  --data-binary @infected.xml
+```
+
+Deliverable response:
+
+```json
+{
+  "report": { "id": "…", "verdict": "malicious", "action": "block", "findings": [] },
+  "deliverable": true,
+  "reason": null,
+  "removals": [
+    { "kind": "script", "location": "script", "offset": 24, "count": 1 }
+  ],
+  "original_len": 96,
+  "sanitized_len": 62,
+  "rescan_verdict": "clean",
+  "sanitized_b64": "PHBhdGllbnQ+…"
+}
+```
+
+Declined response — note that the original verdict is still reported honestly:
+
+```json
+{
+  "report": { "id": "…", "verdict": "malicious", "action": "block" },
+  "deliverable": false,
+  "reason": "rescan_not_clean",
+  "removals": [],
+  "original_len": 68,
+  "sanitized_len": 0,
+  "rescan_verdict": "malicious"
+}
+```
+
+| Field | Description |
+|---|---|
+| `report` | Scan report for the **original** payload. Never altered by CDR |
+| `deliverable` | `true` only when the rebuilt payload re-scanned clean |
+| `reason` | Why it was declined; `null` when deliverable |
+| `removals` | What was removed — kind, construct name or archive entry path, offset, count. **Never payload bytes** |
+| `original_len` / `sanitized_len` | Byte counts of the input and the rebuilt output |
+| `rescan_verdict` | Verdict of the mandatory re-scan of the rebuilt bytes |
+| `sanitized_b64` | Base64 of the rebuilt payload. **Present only when `deliverable` is `true`** |
+
+| Code | Meaning |
+|---|---|
+| `200` | Scan completed; check `deliverable` to learn whether a copy is offered |
+| `400` | Empty payload |
+| `403` | CDR is disabled (`cdr.enabled = false`) |
+| `500` | The reconstruction task itself failed (fail-closed: no bytes are returned) |
+
+`reason` values: `disabled`, `unsupported_type`, `too_large`, `malformed`,
+`limit_exceeded`, `rescan_not_clean`, `output_too_large`.
+
+**Contract.** A rebuilt payload is offered **only** when a full re-scan of it
+returns `clean`. If the threat survives reconstruction, if the format has no
+safe reconstruction, or if anything errors, `deliverable` is `false`, no bytes
+are returned, and the caller must keep its original block/quarantine decision.
+CDR never launders a blocking verdict into a `200` with deliverable bytes.
+
+Supported formats: XML/HTML markup, JSON, PDF, ZIP (including OOXML
+`.docx`/`.xlsx`/`.pptx`), GZIP. Legacy OLE (`.doc`/`.xls`), PE/ELF/Mach-O
+executables, 7z, RAR, TAR and HL7 are **declined** — there is no safe way to
+rebuild them.
+
 ### `GET /api/v1/openapi.json`
 
 OpenAPI 3.0 description of the HTTP scan API.
