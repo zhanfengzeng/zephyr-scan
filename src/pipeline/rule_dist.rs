@@ -843,17 +843,49 @@ mod tests {
 
     // ── Verification: rejection paths ───────────────────────────────────
 
-    /// Negative: a file whose contents no longer match the manifest is
-    /// rejected — this is the corruption/truncation guard.
+    /// Negative: a file whose bytes no longer match the manifest digest is
+    /// rejected — this is the corruption guard.
+    ///
+    /// The replacement is deliberately the **same length** as the original, so
+    /// the size check passes and the digest check is the one that fires. That
+    /// matters: a same-length edit is what a targeted tamper looks like, and it
+    /// proves the digest is actually being verified rather than the file merely
+    /// being checked for truncation.
     #[test]
     fn tampered_file_is_rejected() {
         let dir = bundle_dir("tamper", &[("a.yar", RULE)]);
         publish(&dir, 1, "");
-        // Rewrite the rule after the manifest was written.
-        std::fs::write(dir.join("a.yar"), "rule x { condition: false }").unwrap();
+
+        // Same length, different bytes.
+        let tampered = RULE.replace("needle", "needlX");
+        assert_eq!(
+            tampered.len(),
+            RULE.len(),
+            "the tamper fixture must preserve length to exercise the digest check"
+        );
+        assert_ne!(tampered, RULE);
+        std::fs::write(dir.join("a.yar"), &tampered).unwrap();
+
         assert_eq!(
             verify_bundle(&dir, &unsigned_cfg()).unwrap_err(),
             RejectReason::DigestMismatch("a.yar".to_string())
+        );
+    }
+
+    /// Negative: a file whose length differs from the manifest is rejected too,
+    /// by the cheaper size check that runs before hashing. Reported separately
+    /// from a digest mismatch because it is a different failure with a different
+    /// cause — truncation or a partial write, rather than altered content.
+    #[test]
+    fn truncated_file_is_rejected_by_the_size_check() {
+        let dir = bundle_dir("trunc", &[("a.yar", RULE)]);
+        publish(&dir, 1, "");
+
+        std::fs::write(dir.join("a.yar"), &RULE[..RULE.len() / 2]).unwrap();
+
+        assert_eq!(
+            verify_bundle(&dir, &unsigned_cfg()).unwrap_err(),
+            RejectReason::SizeMismatch("a.yar".to_string())
         );
     }
 

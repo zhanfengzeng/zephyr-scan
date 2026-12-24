@@ -9,7 +9,7 @@ zephyr-scan/
 │   │   ├── precheck.rs           # 19 precheck tests
 │   │   ├── parser.rs             # 18 parser tests
 │   │   ├── rules.rs              # 23 rule engine tests
-│   │   ├── rule_dist.rs          # 23 rule distribution tests
+│   │   ├── rule_dist.rs          # 24 rule distribution tests
 │   │   ├── decode.rs             # 11 decode / multi-view + base64 codec tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
 │   │   ├── analyzer.rs           # 35 AI analyzer tests
@@ -68,36 +68,50 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals (executed 2026-12-23, `cargo test --all-features`, three
-consecutive clean runs):** unit (lib) tests = 485; integration tests =
-34 + 15 + 8 + 7 = 64; **549 passing, 0 failed**.
+**Measured totals (executed 2026-12-24, `cargo test --all-features`, three
+consecutive clean runs at `--test-threads=2`):** unit (lib) tests = 542;
+integration tests = 34 + 15 + 8 + 7 + 8 = 72; **614 passing, 0 failed**.
 
-**Not yet executed.** Everything written after the run above is authored and
-compiles, but the suite has **not been run** since — see the policy note under
-[Running Tests](#running-tests). Re-run `cargo test` and update the totals above
-once executed.
-
-| Batch | Written but not executed |
-|---|---|
-| Rolling upgrade (P2-5) | 11 in `lifecycle.rs`, 7 in `http.rs`, 2 in `config/mod.rs`, 1 added assertion in `rbac.rs` |
-| Shutdown grace-clock fix | 3 in `lifecycle.rs` (`wait_for_drain`) |
-| Rule distribution (P2-5) | 23 in `rule_dist.rs`, 7 in `config/mod.rs` |
-| CI gates (P2-6) | 8 in `tests/test_corpus_regression.rs`, 5 in `config/mod.rs` (missing includes) |
+Nothing is pending execution. Every test in this repository has been run.
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 485 | pass |
+| Unit (lib) | 542 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
 | `tests/test_robustness.rs` | 7 | pass |
+| `tests/test_corpus_regression.rs` | 8 | pass |
 
-The P2-1 (CDR), P2-2 (SIEM export + SLO alerting) and P2-5 (RBAC + tenant
-isolation) tests have now been executed and pass. One assertion was corrected
-during this run: `util::siem::tests::syslog_sd_escaping_prevents_injection`
-expected `[` to be escaped inside a syslog PARAM-VALUE, but RFC 5424 §6.3.3
-only requires `"`, `\` and `]` to be escaped there. The implementation was
-correct; the expectation was not.
+The 2026-12-24 run covered everything written since the previous run, in
+batches: rule distribution (24 in `rule_dist.rs`), lifecycle and the shutdown
+grace clock (11 in `lifecycle.rs`), config validation and missing includes (36
+in `config/mod.rs`), the rolling-upgrade HTTP probes (54 in `http.rs`), and the
+corpus regression gate (8). No test was flaky across three consecutive runs,
+despite several modules touching process-global state — each such test uses a
+local instance where one exists.
+
+**One assertion was faulty and was corrected during this run.**
+`pipeline::rule_dist::tests::tampered_file_is_rejected` rewrote a rule file
+with content of a *different length* and then asserted `DigestMismatch`. The
+implementation checks size before hashing — deliberately, as a cheap first check
+— so it correctly returned `SizeMismatch`. The implementation was right and the
+expectation was wrong.
+
+The fix made the test stronger rather than merely correct: the tamper fixture now
+replaces a single character (`needle` → `needlX`), preserving the length exactly,
+so the size check passes and the digest check is genuinely exercised. A
+same-length edit is what a targeted tamper actually looks like, and this now
+proves the digest is being verified rather than the file merely being checked for
+truncation. A separate test, `truncated_file_is_rejected_by_the_size_check`,
+covers the length-changing case and its distinct `SizeMismatch` reason.
+
+This is the second assertion found wrong by executing the suite rather than by
+reading it; the first was `util::siem::tests::syslog_sd_escaping_prevents_injection`,
+which expected `[` to be escaped inside a syslog PARAM-VALUE when RFC 5424 §6.3.3
+only requires `"`, `\` and `]` there. Both implementations were correct. This is
+the concrete cost of write-but-not-run, and it is why the policy below requires
+the suite to be executed before a result is ever reported as passing.
 
 **Defects found by running the binary rather than the tests.** Starting the
 server against the example config and watching its log found a shutdown bug the
@@ -150,7 +164,7 @@ fresh checkout where only the `.example` files exist.
 | `precheck.rs` | 19 | Size limit, type sniffing, bomb guard, master switch, type allowlist, timeout budget, error policy, format detection |
 | `parser.rs` | 18 | XML/HL7/JSON parsing, field extraction, depth limit, node limit, entity detection |
 | `rules.rs` | 23 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout, versioning, rollback/redo |
-| `rule_dist.rs` | 23 | Bundle verification, digest/size/signature rejection, unsigned and wrong-key refusal, require-signature without key, missing manifest and missing listed file, empty bundle, unsupported schema, file-count and byte limits, path-traversal rejection on manifest names and archive members, downgrade refusal, HMAC-SHA256 against the RFC 4231 vector incl. long keys, order-independent signing payload, publish/verify round trip, off-by-default switch, empty-directory boundary, digest stability |
+| `rule_dist.rs` | 24 | Bundle verification, same-length tamper rejected by the digest check, truncated file rejected by the size check, signature refusal under a wrong key, unsigned bundle refused when a key is configured, require-signature without key, missing manifest and missing listed file, empty bundle, unsupported schema, file-count and byte limits, path-traversal rejection on manifest names and archive members, downgrade refusal, HMAC-SHA256 against the RFC 4231 vector incl. long keys, order-independent signing payload, publish/verify round trip, off-by-default switch, empty-directory boundary, digest stability |
 | `decode.rs` | 11 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap, base64 encode/decode round-trip and padding |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
 | `analyzer.rs` | 35 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary |
