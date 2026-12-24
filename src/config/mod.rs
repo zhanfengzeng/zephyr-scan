@@ -183,6 +183,12 @@ pub struct ScanConfig {
     /// Enable IOC (hash) matching. When on, the payload's MD5/SHA-1/SHA-256 is
     /// checked against the loaded hash blocklist and a hit produces an
     /// `ioc.hash_match` finding.
+    ///
+    /// On by default. The hash corpus ships in the repository
+    /// (`zephyr-scan-signatures/hashes`, ~3,000 digests) and `ioc_dir` already
+    /// points at it, so leaving this off meant the default configuration
+    /// carried a blocklist it never consulted. An exact digest match cannot
+    /// false-positive, so enabling it costs nothing but the hash.
     pub ioc_enabled: bool,
     /// Directory containing IOC hash files (`md5.txt`, `sha1.txt`,
     /// `sha256.txt`), one hex digest per line.
@@ -204,7 +210,17 @@ pub struct ScanConfig {
     /// Decode/normalization layer: enable multi-view re-scanning. When on, the
     /// payload is decoded (base64, hex, URL/percent) up to `decode_max_layers`
     /// deep and each decoded view is scanned independently, so an encoded
-    /// threat is still matched. Off by default.
+    /// threat is still matched.
+    ///
+    /// On by default. A single base64 pass hides a payload from every raw-byte
+    /// rule, so leaving this off meant the default configuration was bypassable
+    /// by encoding. Measured before changing it: against the committed corpus
+    /// and a battery of realistic benign payloads — base64 of plain text,
+    /// base64 of JSON, URL-encoded queries, hex digests, a long base64
+    /// attachment, clinical XML and an HL7 message — enabling this produced
+    /// zero new false positives, with detection unchanged at 7/7 and clean
+    /// samples unchanged at 0/4 flagged. `decode_min_run` is what keeps ordinary
+    /// short tokens from being decoded at all.
     pub decode_enabled: bool,
     /// Decode layer: maximum nesting depth of recursive decoding. A payload
     /// nested deeper than this is not decoded further (budget, not failure).
@@ -348,14 +364,14 @@ impl Default for ScanConfig {
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
-            ioc_enabled: false,
+            ioc_enabled: true,
             ioc_dir: PathBuf::from("./zephyr-scan-signatures/hashes"),
             rules_hot_reload: true,
             rules_reload_interval_secs: 60,
             rules_scan_timeout_ms: crate::pipeline::rules::DEFAULT_SCAN_TIMEOUT_MS,
             request_deadline_ms: 30_000,
             icap_preview_bytes: 1024,
-            decode_enabled: false,
+            decode_enabled: true,
             decode_max_layers: 3,
             decode_max_total_bytes: 8 * 1024 * 1024,
             decode_min_run: 16,
@@ -1015,6 +1031,64 @@ mod tests {
         assert!(!s.cdr.enabled);
         assert!(s.cdr.max_bytes > 0);
         assert!(s.cdr.max_archive_entries > 0);
+    }
+
+    /// Positive: the shipped defaults actually use the detection capability the
+    /// repository ships.
+    ///
+    /// The signature corpus and the hash blocklist are both committed and
+    /// `rules_dir` / `ioc_dir` already point at them, so a default that left
+    /// these off was carrying detection assets it never consulted. Turning them
+    /// on was measured first — see
+    /// `enabling_ioc_and_decode_adds_no_false_positives` — so this test pins
+    /// both the switch and the reasoning.
+    #[test]
+    fn detection_layers_ship_enabled() {
+        let s = Settings::default();
+        assert!(s.scan.rules_enabled, "L1 signatures must be on by default");
+        assert!(
+            s.scan.heuristic_enabled,
+            "L1.5 heuristics must be on by default"
+        );
+        assert!(
+            s.scan.binary_enabled,
+            "binary detection must be on by default"
+        );
+        assert!(s.scan.precheck_enabled, "precheck must be on by default");
+        assert!(
+            s.scan.ioc_enabled,
+            "IOC matching must be on: the ~3,000-digest corpus is committed and ioc_dir points at it"
+        );
+        assert!(
+            s.scan.decode_enabled,
+            "the decode layer must be on: otherwise a single base64 pass bypasses every raw-byte rule"
+        );
+        assert!(s.scan.vba_decompress);
+        assert!(s.scan.pdf_decompress_streams);
+    }
+
+    /// Switch: the layers that legitimately stay off by default, and why.
+    ///
+    /// These are not oversights. Each needs something the repository cannot
+    /// supply — a trained model, a network service, or a policy decision that
+    /// belongs to the operator.
+    #[test]
+    fn layers_needing_external_supply_stay_off() {
+        let s = Settings::default();
+        assert!(
+            !s.scan.ai_enabled,
+            "no trained model ships with the repository; enabling AI by default would mean scoring against a placeholder"
+        );
+        assert!(!s.llm.enabled, "L3 sends full payloads to a third party");
+        assert!(!s.sandbox.enabled, "sandbox needs an external service");
+        assert!(
+            !s.scan.shadow_mode,
+            "shadow mode would stop enforcement silently"
+        );
+        assert!(
+            !s.cdr.enabled,
+            "CDR rewrites the content a recipient receives"
+        );
     }
 
     /// Switch: SIEM export is off by default — it ships scan metadata off-box.

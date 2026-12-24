@@ -19,7 +19,7 @@ zephyr-scan/
 │   │   ├── ioc.rs                # 7 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
 │   │   ├── unpack.rs             # 7 archive extraction tests
-│   │   ├── vba.rs                # 16 VBA macro detection tests
+│   │   ├── vba.rs                # 22 VBA macro detection tests
 │   │   ├── pdf.rs                # 16 PDF detection tests
 │   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
@@ -29,7 +29,7 @@ zephyr-scan/
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
 │   ├── rbac.rs                  # 17 role and permission tests
 │   ├── tenant.rs                # 17 tenant isolation tests
-│   ├── config/mod.rs             # 36 config loading tests
+│   ├── config/mod.rs             # 40 config loading tests
 │   ├── cache/mod.rs              # 12 multi-level cache tests
 │   ├── util/
 │   │   ├── logger.rs            # 6 logging tests
@@ -50,7 +50,7 @@ zephyr-scan/
     ├── test_parser.rs            # 34 end-to-end pipeline tests
     ├── test_rules.rs             # 15 rule engine integration tests
     ├── test_robustness.rs        # 7 fuzz-style no-panic robustness tests
-    ├── test_corpus_regression.rs # 8 corpus regression + FP baseline tests
+    ├── test_corpus_regression.rs # 11 corpus regression + FP baseline tests
     ├── test_example_config.rs    # 7 shipped-example-config tests
     ├── test_cdr.rs               # 8 CDR integration tests
     └── test_samples/              # Test samples
@@ -69,20 +69,21 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals (executed 2026-12-24, `cargo test --all-features`, three
-consecutive clean runs at `--test-threads=2`):** unit (lib) tests = 542;
-integration tests = 34 + 15 + 8 + 7 + 8 + 7 = 79; **621 passing, 0 failed**.
+**Measured totals (executed 2026-12-24, `cargo test -j1`, with
+`RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
+unit (lib) tests = 552; integration tests = 34 + 15 + 8 + 7 + 11 + 7 = 82;
+**634 passing, 0 failed**.
 
 Nothing is pending execution. Every test in this repository has been run.
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 542 | pass |
+| Unit (lib) | 552 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
 | `tests/test_robustness.rs` | 7 | pass |
-| `tests/test_corpus_regression.rs` | 8 | pass |
+| `tests/test_corpus_regression.rs` | 11 | pass |
 | `tests/test_example_config.rs` | 7 | pass |
 
 The 2026-12-24 run covered everything written since the previous run, in
@@ -199,6 +200,45 @@ compared against the default. Verified by fault injection — restoring the old
 `acl.toml.example: keys silently ignored: acl.acl.enabled (written as true), …`,
 naming each wrong path.
 
+**Turning detection on by default, and the measurement that justified it.**
+`ioc_enabled` and `decode_enabled` were flipped from `false` to `true`. They had
+been off while the corpus and the code both shipped: `zephyr-scan-signatures/hashes`
+holds about 3,000 digests and `ioc_dir` already pointed at it, and the decode
+layer was implemented and tested — so the default configuration carried detection
+assets it never consulted and was bypassable by a single base64 pass.
+
+Enabling detection in a fail-closed gateway is only acceptable if it does not
+raise the false-positive rate, because there a false positive blocks legitimate
+traffic instead of logging. That was measured before the change, not after:
+
+| Configuration | Corpus detection | Corpus FP | New FP on benign battery |
+|---|---|---|---|
+| previous defaults | 7/7 | 0/4 | — |
+| `ioc_enabled` | 7/7 | 0/4 | 0 |
+| `decode_enabled` | 7/7 | 0/4 | 0 |
+| both | 7/7 | 0/4 | 0 |
+
+The benign battery is base64 of plain text, base64 of JSON, a URL-encoded query,
+a hex digest, a long base64 attachment, clinical XML and an HL7 message. The one
+already-`Suspicious` result in it comes from the existing entropy heuristic and
+was unchanged by the new layers.
+
+`enabling_ioc_and_decode_adds_no_false_positives` keeps that true, and was itself
+validated by fault injection — twice, because the first two attempts used the
+wrong lever and passed when they should have failed:
+
+- Lowering `decode_min_run` to 1 changed nothing, since every encoded run in the
+  battery is already longer than 16. Wrong lever, guard not exercised.
+- Adding base64 of `<script>alert(1)</script>` also did not trip it, because that
+  content is already flagged `Suspicious` by the entropy heuristic *without* the
+  decode layer, so it is not a *new* false positive. The guard's condition is
+  correct; the injection was wrong.
+
+The injection that does exercise it is a URL-encoded script: clean without the
+decode layer, `Malicious` with it (`decoder.active.script_tag`). Adding that to
+the battery makes the guard fail with a message naming the sample and the rule,
+which is the proof that it works.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -218,14 +258,14 @@ naming each wrong path.
 | `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
-| `vba.rs` | 16 | Office macro / VBA detection, MS-OVBA decompression |
+| `vba.rs` | 22 | Office macro / VBA detection, MS-OVBA decompression, file-system API (dropper) detection incl. single-API false-positive guard and inclusive threshold |
 | `pdf.rs` | 16 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
 | `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 36 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
+| `config/mod.rs` | 40 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
 | `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
@@ -251,7 +291,7 @@ naming each wrong path.
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 | `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
 | `test_example_config.rs` | 7 | Every key declared in every shipped `conf/*.toml.example` actually takes effect (each value replaced by a non-default sentinel and the resolved path compared against the default); the main example loads on its own; it declares no missing includes; every split example file loads individually; the ACL example really enables access control when followed; the include mechanism still works when used; no config file yields defaults and reports nothing missing |
-| `test_corpus_regression.rs` | 8 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary |
+| `test_corpus_regression.rs` | 11 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary; **the shipped defaults add no false positives on a battery of realistic benign content**; an encoded threat is caught by default; turning decode off loses that detection |
 
 ## Test Sample Descriptions
 

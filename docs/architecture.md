@@ -244,7 +244,7 @@ finding carrying the matched algorithm and a truncated digest for attribution.
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `ioc_enabled` | false | Master switch (additive signal — off by default) |
+| `ioc_enabled` | **true** | Master switch. The hash corpus ships in the repository and `ioc_dir` already points at it, so a default of `false` meant the shipped blocklist was never consulted. An exact digest match cannot false-positive |
 | `ioc_dir` | `./zephyr-scan-signatures/hashes` | Corpus directory |
 
 The blocklist is loaded once at startup and shared immutably; a missing or
@@ -285,9 +285,17 @@ Decoding is attacker-controlled, so it is strictly budgeted:
 | Total bytes | `decode_max_total_bytes` | 8 MiB | Bounds cumulative decoded output, defeating decode bombs |
 | Min run | `decode_min_run` | 16 | Shorter runs are skipped, avoiding false positives on ordinary words |
 
-Master switch `decode_enabled` is **off by default**; enable it to close the
-single-encoding bypass. The layer runs after the raw rule stage and produces
-`Engine::Decoder` findings.
+Master switch `decode_enabled` is **on by default**, which closes the
+single-encoding bypass. It was off, which meant the default configuration could
+be evaded by one base64 pass. It was turned on only after measuring the effect on
+false positives, since in a fail-closed engine a false positive blocks legitimate
+traffic rather than logging: against the committed corpus and a battery of
+realistic benign payloads — base64 of plain text and of JSON, a URL-encoded
+query, a hex digest, a long base64 attachment, clinical XML, an HL7 message — it
+produced **zero new false positives**, with detection unchanged at 7/7 and clean
+samples unchanged at 0/4 flagged. `enabling_ioc_and_decode_adds_no_false_positives`
+in `tests/test_corpus_regression.rs` keeps that true. The layer runs after the raw
+rule stage and produces `Engine::Decoder` findings.
 
 ### 4.5 Heuristic Analysis (L1.5)
 
