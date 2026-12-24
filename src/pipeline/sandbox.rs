@@ -1445,7 +1445,22 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Serializes tests that touch the process-global pending-task registry.
-    static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ///
+    /// A `tokio::sync::Mutex` rather than a `std::sync::Mutex`: five of the
+    /// callers are `async` tests that hold the guard across an `.await` on
+    /// `poll_once`. Blocking a thread while holding a non-async mutex across an
+    /// await point is a real deadlock pattern — if the runtime ever needed to
+    /// schedule another task on that thread, it could not, and the guard would
+    /// never be released. An async-aware mutex yields instead of blocking, so
+    /// the serialization this test needs is preserved without the hazard.
+    static REGISTRY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Acquire the registry lock in an async test. One place, so the five async
+    /// tests and the one synchronous test (which must use `blocking_lock`) cannot
+    /// drift apart.
+    async fn registry_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        REGISTRY_LOCK.lock().await
+    }
 
     /// In-memory cache store that records what was written.
     #[derive(Default)]
@@ -1546,7 +1561,7 @@ mod tests {
 
     #[test]
     fn pending_task_registry_roundtrip() {
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = REGISTRY_LOCK.blocking_lock();
         register_pending_task("task-reg".into(), sample_pending("key-x", Duration::ZERO));
         let task = peek_pending_task("task-reg").expect("registered task");
         assert_eq!(task.cache_key, "key-x");
@@ -1584,7 +1599,7 @@ mod tests {
     async fn poll_once_writes_result_under_full_cache_key() {
         // Regression: the writeback must use the full scan-path cache key
         // (`{prefix}:scan:{sha256}`), not the bare payload hash.
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = registry_guard().await;
         let store = Arc::new(MemoryStore::default());
         let cache = CacheManager::new(Some(store.clone()), None);
         let cache_key = "zephyr:scan:abc123";
@@ -1620,7 +1635,7 @@ mod tests {
     async fn poll_once_keeps_task_on_report_fetch_failure() {
         // Regression: a transient report-fetch failure must not lose the
         // analysis — the task stays registered for the next poll.
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = registry_guard().await;
         let cache = CacheManager::disabled();
 
         register_pending_task(
@@ -1643,7 +1658,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_once_failed_task_writes_error_finding() {
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = registry_guard().await;
         let store = Arc::new(MemoryStore::default());
         let cache = CacheManager::new(Some(store.clone()), None);
 
@@ -1675,7 +1690,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_once_expires_stale_tasks() {
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = registry_guard().await;
         let store = Arc::new(MemoryStore::default());
         let cache = CacheManager::new(Some(store.clone()), None);
 
@@ -1710,7 +1725,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_once_keeps_pending_tasks() {
-        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = registry_guard().await;
         let cache = CacheManager::disabled();
 
         register_pending_task(

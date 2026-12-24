@@ -292,10 +292,10 @@ fn extract_vba_from_ooxml(body: &[u8]) -> Option<Vec<u8>> {
         let name = file.name().to_string();
         if name.ends_with(".xml") || name.ends_with(".rels") {
             let mut content = Vec::new();
-            if std::io::Read::read_to_end(&mut file, &mut content).is_ok() {
-                if contains_vba_reference(&content) {
-                    return Some(content);
-                }
+            if std::io::Read::read_to_end(&mut file, &mut content).is_ok()
+                && contains_vba_reference(&content)
+            {
+                return Some(content);
             }
         }
     }
@@ -393,6 +393,34 @@ fn analyze_vba_content(data: &[u8], findings: &mut Vec<Finding>) {
             format!(
                 "VBA macro contains {} network APIs (possible download)",
                 net_count
+            ),
+        ));
+    }
+
+    // Check for file-system APIs.
+    //
+    // These were declared but never consulted, so a macro that drops a file to
+    // disk and deletes the evidence — `Kill`, `RmDir`, `FileCopy`, `Open … For
+    // Binary`, `Put`/`Write` — was reported only if it also happened to use an
+    // execution or network API. Dropping a payload to disk is the commonest
+    // reason a macro touches the file system at all, so it gets its own signal.
+    //
+    // Threshold is 2 rather than 1: `Open` and `Get` alone are ordinary VBA, and
+    // a single hit would flag benign documents. Two or more file APIs in a macro
+    // is a deliberate choice, so this stays a Warn rather than a Critical.
+    let file_count = SUSPICIOUS_FILE
+        .iter()
+        .filter(|api| text.contains(*api))
+        .count();
+
+    if file_count >= 2 {
+        findings.push(Finding::new(
+            Engine::Rule,
+            "vba.file_api",
+            Severity::Warn,
+            format!(
+                "VBA macro contains {} file-system APIs (possible dropper behaviour)",
+                file_count
             ),
         ));
     }
@@ -691,5 +719,112 @@ mod tests {
     fn ms_ovba_malformed_is_rejected() {
         assert!(ms_ovba_decompress(&[], 1024).is_none());
         assert!(ms_ovba_decompress(&[0x02, 0x00, 0x00], 1024).is_none());
+    }
+
+    // ─── File-system API detection ──────────────────────────────────────
+    //
+    // SUSPICIOUS_FILE was declared but never consulted, so these tests exist
+    // because the capability did not previously work at all.
+
+    fn findings_for(text: &str) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        analyze_vba_content(text.as_bytes(), &mut findings);
+        findings
+    }
+
+    /// Positive: a macro that drops a file and deletes the evidence is
+    /// reported. This is the commonest reason a macro touches the file system.
+    #[test]
+    fn file_dropper_apis_are_detected() {
+        let text = r#"Sub AutoOpen()
+  Open "C:\x.exe" For Binary As #1
+  Put #1, , buf
+  Kill "C:\x.exe"
+End Sub"#;
+        let findings = findings_for(text);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.file_api"),
+            "expected vba.file_api, got: {:?}",
+            findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+        let f = findings
+            .iter()
+            .find(|f| f.rule_id == "vba.file_api")
+            .unwrap();
+        assert_eq!(f.severity, Severity::Warn, "file APIs alone are a Warn");
+    }
+
+    /// Negative: a single file API is ordinary VBA and must not be reported.
+    /// `Open` and `Get` appear in benign documents constantly, so the threshold
+    /// is 2 rather than 1 — a lower one would flag legitimate spreadsheets.
+    #[test]
+    fn single_file_api_is_not_reported() {
+        let text = r#"Sub FormatSheet()
+  Open "readme.txt" For Input As #1
+End Sub"#;
+        let findings = findings_for(text);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "vba.file_api"),
+            "one file API must not be reported: {:?}",
+            findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+    }
+
+    /// Negative: a macro with no file APIs at all produces no file finding, even
+    /// when it is malicious by other means — the signals stay independent.
+    #[test]
+    fn exec_only_macro_has_no_file_api_finding() {
+        let text = r#"Sub AutoOpen()
+  Shell "cmd.exe /c whoami"
+  CreateObject("WScript.Shell")
+End Sub"#;
+        let findings = findings_for(text);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.suspicious_exec"),
+            "sanity: exec detection still works"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "vba.file_api"),
+            "must not report file APIs that are not present"
+        );
+    }
+
+    /// Switch: with VBA detection off, no file-API finding is produced, because
+    /// `analyze` returns before reaching the content analysis.
+    #[test]
+    fn file_api_detection_respects_the_switch() {
+        let cfg = ScanConfig {
+            binary_heuristic_enabled: true,
+            binary_heuristic_detect_vba: false,
+            ..Default::default()
+        };
+        let text = br#"Sub AutoOpen()
+  Kill "a"
+  RmDir "b"
+End Sub"#;
+        assert!(analyze(text, &cfg).is_empty(), "VBA detection is off");
+    }
+
+    /// Boundary: exactly two file APIs is the threshold and must be reported,
+    /// so the comparison is `>= 2` and not `> 2`.
+    #[test]
+    fn exactly_two_file_apis_is_reported() {
+        // "kill" and "rmdir" — two distinct entries from SUSPICIOUS_FILE.
+        let text = r#"Sub Cleanup()
+  Kill tmp
+  RmDir old
+End Sub"#;
+        let findings = findings_for(text);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "vba.file_api"),
+            "the threshold must be inclusive: {:?}",
+            findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+    }
+
+    /// Boundary: empty content yields no findings rather than panicking.
+    #[test]
+    fn empty_vba_content_is_safe() {
+        assert!(findings_for("").is_empty());
     }
 }

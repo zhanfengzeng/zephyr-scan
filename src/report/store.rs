@@ -208,7 +208,7 @@ impl ReportStore {
             .into_iter()
             .map(|(rule_id, count)| RuleCount { rule_id, count })
             .collect();
-        sorted.sort_by(|a, b| b.count.cmp(&a.count));
+        sorted.sort_by_key(|r| std::cmp::Reverse(r.count));
         sorted.truncate(limit);
 
         Ok(sorted)

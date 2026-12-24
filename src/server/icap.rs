@@ -268,10 +268,8 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
                 "preview" => {
                     preview_size = value.parse::<usize>().ok();
                 }
-                "connection" => {
-                    if value.eq_ignore_ascii_case("close") {
-                        close_connection = true;
-                    }
+                "connection" if value.eq_ignore_ascii_case("close") => {
+                    close_connection = true;
                 }
                 _ => {}
             }
@@ -359,12 +357,15 @@ async fn handle_scan(
     state
         .record_scan(
             &report,
-            Source::Icap,
-            content_type.as_deref(),
-            body.len(),
-            report.cached,
-            &payload_hash,
-            "default",
+            crate::server::ScanContext {
+                source: Source::Icap,
+                content_type: content_type.as_deref(),
+                body_size: body.len(),
+                cache_hit: report.cached,
+                payload_hash: &payload_hash,
+                // ICAP connections carry no tenant identity; see docs/architecture.md.
+                tenant: "default",
+            },
         )
         .await;
 
@@ -420,12 +421,14 @@ async fn handle_preview(
         state
             .record_scan(
                 &early_report,
-                Source::Icap,
-                content_type.as_deref(),
-                preview_body.len(),
-                early_report.cached,
-                &payload_hash,
-                "default",
+                crate::server::ScanContext {
+                    source: Source::Icap,
+                    content_type: content_type.as_deref(),
+                    body_size: preview_body.len(),
+                    cache_hit: early_report.cached,
+                    payload_hash: &payload_hash,
+                    tenant: "default",
+                },
             )
             .await;
 
@@ -457,12 +460,14 @@ async fn handle_preview(
     state
         .record_scan(
             &report,
-            Source::Icap,
-            content_type.as_deref(),
-            full_body.len(),
-            report.cached,
-            &payload_hash,
-            "default",
+            crate::server::ScanContext {
+                source: Source::Icap,
+                content_type: content_type.as_deref(),
+                body_size: full_body.len(),
+                cache_hit: report.cached,
+                payload_hash: &payload_hash,
+                tenant: "default",
+            },
         )
         .await;
 

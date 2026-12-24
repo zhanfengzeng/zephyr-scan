@@ -100,7 +100,7 @@ impl Default for ServerConfig {
 /// Controls who can access the HTTP API and ICAP listener. When disabled
 /// (default), all connections are allowed — suitable for development.
 /// Enable in production to restrict access.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AclConfig {
     /// Master switch. When disabled, all connections are allowed.
@@ -119,24 +119,20 @@ pub struct AclConfig {
     pub require_key_for_health: bool,
 }
 
-impl Default for AclConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            allow_ips: vec![],
-            deny_ips: vec![],
-            api_key: String::new(),
-            require_key_for_health: false,
-        }
-    }
-}
+// `Default` is derived rather than hand-written: every field defaults to false
+// or empty, so the derived impl is identical. Hand-writing it meant a new field
+// would silently keep its old value here instead of its own default — which for
+// an access-control struct is the wrong direction to drift.
 
 /// Policy when the precheck stage itself encounters an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PrecheckErrorPolicy {
     /// Skip the precheck and let the engine decide. The engine still
-    /// scans the payload.
+    /// scans the payload. This is the default: a precheck that cannot reach a
+    /// decision is not itself evidence of a threat, and the payload is still
+    /// scanned by every later stage.
+    #[default]
     Skip,
     /// Reject the payload outright. For deployments requiring strict
     /// fail-closed semantics.
@@ -155,12 +151,6 @@ pub enum ActionOnMalicious {
     /// Quarantine the payload (record as malicious but allow routing to a
     /// quarantine sink rather than a hard block).
     Quarantine,
-}
-
-impl Default for PrecheckErrorPolicy {
-    fn default() -> Self {
-        Self::Skip
-    }
 }
 
 /// Scan pipeline behavior.
@@ -441,21 +431,16 @@ pub struct LlmConfig {
 }
 
 /// Prompt mode for LLM analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PromptMode {
     /// Use built-in prompt template.
+    #[default]
     Builtin,
     /// Use custom prompt from file.
     Custom,
     /// Combine built-in prompt with custom additions.
     Hybrid,
-}
-
-impl Default for PromptMode {
-    fn default() -> Self {
-        Self::Builtin
-    }
 }
 
 impl Default for LlmConfig {
@@ -560,10 +545,11 @@ pub enum PersistenceType {
 }
 
 /// Log output destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogOutput {
     /// Output to stdout only. Recommended for container deployments.
+    #[default]
     Stdout,
     /// Output to file only. Recommended for traditional deployments.
     File,
@@ -571,28 +557,17 @@ pub enum LogOutput {
     Both,
 }
 
-impl Default for LogOutput {
-    fn default() -> Self {
-        Self::Stdout
-    }
-}
-
 /// Log rotation policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RotationPolicy {
     /// Rotate daily.
+    #[default]
     Daily,
     /// Rotate hourly.
     Hourly,
     /// Rotate by file size.
     Size,
-}
-
-impl Default for RotationPolicy {
-    fn default() -> Self {
-        Self::Daily
-    }
 }
 
 /// Log file output settings.
@@ -1463,6 +1438,35 @@ mod tests {
         std::fs::write(&bad, "this is not = valid toml [[[\n").unwrap();
         assert!(Settings::missing_includes(Some(&bad)).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Refactor guard: the enum defaults are pinned.
+    ///
+    /// These five enums moved from hand-written `impl Default` to a derived
+    /// `Default` with a `#[default]` variant. The two forms must produce the
+    /// same value, and for `AclConfig` the stakes are higher still — a default
+    /// that drifted to `enabled: true` would turn access control on for every
+    /// deployment that relies on built-in defaults. Pinned here so any future
+    /// change to a default is a deliberate, visible act.
+    #[test]
+    fn enum_defaults_are_pinned() {
+        assert_eq!(PrecheckErrorPolicy::default(), PrecheckErrorPolicy::Skip);
+        assert_eq!(PromptMode::default(), PromptMode::Builtin);
+        assert_eq!(LogOutput::default(), LogOutput::Stdout);
+        assert_eq!(RotationPolicy::default(), RotationPolicy::Daily);
+        assert_eq!(ActionOnMalicious::default(), ActionOnMalicious::Block);
+    }
+
+    /// Refactor guard: the derived `AclConfig::default()` is the same as the
+    /// hand-written one it replaced — access control off, no allowlist, no key.
+    #[test]
+    fn acl_default_is_still_fully_open_and_disabled() {
+        let acl = AclConfig::default();
+        assert!(!acl.enabled);
+        assert!(acl.allow_ips.is_empty());
+        assert!(acl.deny_ips.is_empty());
+        assert!(acl.api_key.is_empty());
+        assert!(!acl.require_key_for_health);
     }
 
     /// Boundary: a config file with no `include` key at all reports nothing.

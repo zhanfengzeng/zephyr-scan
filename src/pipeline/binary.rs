@@ -244,7 +244,7 @@ fn looks_like_structured(body: &[u8]) -> bool {
     // Text: mostly printable ASCII
     let printable_ratio = head
         .iter()
-        .filter(|&&b| b >= 0x20 && b <= 0x7E || b == b'\n' || b == b'\r' || b == b'\t')
+        .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t')
         .count() as f64
         / head.len().max(1) as f64;
     printable_ratio > 0.9

@@ -22,6 +22,29 @@ pub struct AppState {
     pub task_store: tasks::TaskStore,
 }
 
+/// Everything about a scan that observability needs, other than the verdict
+/// itself.
+///
+/// Grouping these removes a seven-positional-argument call where `body_size`,
+/// `cache_hit` and two `&str` sat next to each other and could be transposed
+/// without the compiler noticing.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanContext<'a> {
+    /// Which frontend the request arrived on.
+    pub source: crate::pipeline::Source,
+    /// Caller-declared Content-Type, if any.
+    pub content_type: Option<&'a str>,
+    /// Payload size in bytes.
+    pub body_size: usize,
+    /// True when the verdict came from cache rather than being computed.
+    pub cache_hit: bool,
+    /// SHA-256 of the scanned bytes, hex, so records for identical payloads can
+    /// be correlated.
+    pub payload_hash: &'a str,
+    /// Tenant the scan was attributed to, `default` when tenancy is off.
+    pub tenant: &'a str,
+}
+
 impl AppState {
     pub fn new(settings: Settings, cache: CacheManager) -> Self {
         Self {
@@ -40,19 +63,21 @@ impl AppState {
 
     /// Record a scan result, if reporting is enabled.
     ///
-    /// `payload_hash` is the SHA-256 of the scanned bytes (hex) so records for
-    /// identical payloads can be correlated. Failures are logged and
-    /// swallowed — reporting is observability, never a correctness dependency.
-    pub async fn record_scan(
-        &self,
-        report: &crate::pipeline::ScanReport,
-        source: crate::pipeline::Source,
-        content_type: Option<&str>,
-        body_size: usize,
-        cache_hit: bool,
-        payload_hash: &str,
-        tenant: &str,
-    ) {
+    /// Takes a [`ScanContext`] rather than seven loose arguments. The arguments
+    /// were easy to transpose — `body_size: usize` next to `cache_hit: bool`
+    /// next to two `&str` — and every caller had to be read against the
+    /// signature to know what each positional value meant. Failures are logged
+    /// and swallowed — reporting is observability, never a correctness
+    /// dependency.
+    pub async fn record_scan(&self, report: &crate::pipeline::ScanReport, ctx: ScanContext<'_>) {
+        let ScanContext {
+            source,
+            content_type,
+            body_size,
+            cache_hit,
+            payload_hash,
+            tenant,
+        } = ctx;
         let format = crate::report::collector::format_from_content_type(content_type);
 
         // Observability (always on): metrics + structured audit event. These

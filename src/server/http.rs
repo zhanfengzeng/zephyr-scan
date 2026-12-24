@@ -488,12 +488,14 @@ async fn scan(
         state
             .record_scan(
                 &report,
-                Source::Http,
-                content_type.as_deref(),
-                body_bytes.len(),
-                false,
-                &cache::hash_payload(&body_bytes),
-                &tenant,
+                crate::server::ScanContext {
+                    source: Source::Http,
+                    content_type: content_type.as_deref(),
+                    body_size: body_bytes.len(),
+                    cache_hit: false,
+                    payload_hash: &cache::hash_payload(&body_bytes),
+                    tenant: &tenant,
+                },
             )
             .await;
         return Json(report).into_response();
@@ -513,12 +515,14 @@ async fn scan(
             state
                 .record_scan(
                     &report,
-                    Source::Http,
-                    content_type.as_deref(),
-                    req.len(),
-                    true,
-                    &payload_hash,
-                    &tenant,
+                    crate::server::ScanContext {
+                        source: Source::Http,
+                        content_type: content_type.as_deref(),
+                        body_size: req.len(),
+                        cache_hit: true,
+                        payload_hash: &payload_hash,
+                        tenant: &tenant,
+                    },
                 )
                 .await;
             return Json(report).into_response();
@@ -557,12 +561,14 @@ async fn scan(
     state
         .record_scan(
             &report,
-            Source::Http,
-            content_type.as_deref(),
-            req.len(),
-            false,
-            &payload_hash,
-            &tenant,
+            crate::server::ScanContext {
+                source: Source::Http,
+                content_type: content_type.as_deref(),
+                body_size: req.len(),
+                cache_hit: false,
+                payload_hash: &payload_hash,
+                tenant: &tenant,
+            },
         )
         .await;
 

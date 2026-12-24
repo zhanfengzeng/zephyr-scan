@@ -177,9 +177,10 @@ impl FileWriter {
 
     /// Perform log rotation.
     fn rotate(&self) -> std::io::Result<()> {
-        let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
-        })?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
 
         // Close current file and rename it.
         let rotated_path = rotated_filename(&inner.path, &inner.policy);
@@ -217,9 +218,10 @@ impl FileWriter {
 
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
-        })?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
 
         let n = inner.file.write(buf)?;
         inner.written += n as u64;
@@ -238,9 +240,10 @@ impl Write for FileWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut inner = self.inner.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "log file lock poisoned")
-        })?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
         inner.file.flush()
     }
 }

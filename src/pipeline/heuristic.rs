@@ -263,10 +263,6 @@ mod tests {
         }
     }
 
-    fn default_cfg() -> ScanConfig {
-        ScanConfig::default()
-    }
-
     // ─── Switch ─────────────────────────────────────────────────────────
 
     #[test]

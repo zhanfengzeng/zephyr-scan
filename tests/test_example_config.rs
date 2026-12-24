@@ -42,6 +42,28 @@ fn conf_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("conf")
 }
 
+/// A temp directory unique to this *call*, not merely to this process.
+///
+/// Naming it after the pid and the file under test is not enough: two different
+/// tests in this binary process the same example files, so under
+/// `--test-threads > 1` they raced on the same path — one removed the directory
+/// while the other was reading it, and `every_example_config_key_takes_effect`
+/// failed intermittently. A process-wide counter makes every call distinct.
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "zephyr_examplecfg_{}_{}_{}",
+        std::process::id(),
+        n,
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
 /// Every split example file, excluding the main one and local overrides.
 fn example_files() -> Vec<PathBuf> {
     let dir = conf_dir();
@@ -189,14 +211,9 @@ fn silently_ignored_keys(example: &Path) -> Result<(usize, Vec<String>), String>
         return Ok((0, Vec::new()));
     }
 
-    // A private directory per call so tests can run in parallel.
-    let dir = std::env::temp_dir().join(format!(
-        "zephyr_examplecfg_{}_{}",
-        std::process::id(),
-        example.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Unique per call — two tests in this binary examine the same files, so a
+    // path derived only from pid + filename would be shared between them.
+    let dir = unique_temp_dir(&example.file_name().unwrap_or_default().to_string_lossy());
 
     std::fs::write(dir.join("inc.toml"), &rewritten).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("main.toml"), "include = [\"inc.toml\"]\n")
@@ -339,9 +356,7 @@ fn acl_example_actually_enables_access_control() {
         "the example no longer contains the expected keys"
     );
 
-    let dir = std::env::temp_dir().join(format!("zephyr_acl_example_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = unique_temp_dir("acl_example");
     std::fs::write(dir.join("acl.toml"), edited).unwrap();
     std::fs::write(dir.join("main.toml"), "include = [\"acl.toml\"]\n").unwrap();
 
@@ -360,9 +375,7 @@ fn acl_example_actually_enables_access_control() {
 /// the shipped list did not break the mechanism it documents.
 #[test]
 fn include_mechanism_still_works_when_used() {
-    let dir = std::env::temp_dir().join(format!("zephyr_inc_used_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = unique_temp_dir("inc_used");
     std::fs::write(dir.join("scan.toml"), "[scan]\nmax_body_bytes = 65536\n").unwrap();
     std::fs::write(
         dir.join("main.toml"),

@@ -223,6 +223,15 @@ impl TaskStore {
     pub async fn len(&self) -> usize {
         self.inner.read().await.len()
     }
+
+    /// Whether no tasks are retained.
+    ///
+    /// Present because a public `len` without `is_empty` is an API wart: it
+    /// forces clippy's `len_without_is_empty` and leaves callers writing
+    /// `len() == 0`.
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.is_empty()
+    }
 }
 
 /// Submit a payload for asynchronous scanning and return the task id.
