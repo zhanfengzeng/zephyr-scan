@@ -15,6 +15,20 @@ python scripts/make_placeholder_model.py
 
 It computes `sigmoid(mean(input_ids) / 1000)` — not a classifier, but it matches the contract and produces different outputs for different inputs, so it validates the full path (load → tokenize → infer → verdict).
 
+> **The engine refuses to score against it.** The placeholder is 370 bytes, and
+> the documented contract (input `[batch, 512]` int64, output `[batch, 1]` f32)
+> needs at least one f32 weight per input feature — 2048 bytes — before any graph
+> overhead. `Analyzer::load` therefore rejects anything below
+> `analyzer::MIN_MODEL_BYTES` (1024) and says so.
+>
+> This guard exists because without it the placeholder's output was treated as a
+> classification: with `scan.ai_enabled = true`, ordinary benign documents were
+> scored 1.000 and the engine returned **Malicious, action Block** — a gateway
+> that blocked all legitimate traffic, from a setting the documentation supports
+> and a model the documentation tells you to generate. The refusal degrades to
+> `ai.model_missing` (Warn → Suspicious → Monitor), so the engine reports the
+> layer as unavailable instead of asserting nonsense with confidence.
+
 ## Expected File
 
 ```

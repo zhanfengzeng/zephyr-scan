@@ -296,18 +296,81 @@ pub struct Analyzer {
     threshold: f32,
 }
 
+/// Smallest plausible ONNX classifier for this engine's documented contract.
+///
+/// The contract (see `models/README.md`) is input `input_ids`, `int64`, shape
+/// `[batch, 512]` and output `malicious_prob`, `float32`, shape `[batch, 1]`. The
+/// smallest model that can implement any such function has at least one weight
+/// per input feature: 512 × 4 bytes of `f32` is 2048 bytes before any graph or
+/// tensor-name overhead. A file smaller than this therefore cannot be a
+/// classifier for this contract, whatever it claims to be.
+///
+/// This bound exists because the repository ships a 370-byte *placeholder*
+/// model, and `models/README.md` tells users to generate it. The placeholder
+/// computes `sigmoid(mean(input_ids) / 1000)` and the README says in as many
+/// words that it is "not a classifier" — but the engine had no way to tell, so
+/// with `ai_enabled = true` it treated the placeholder's output as a
+/// classification and returned **Malicious, score 1.000, action Block** for
+/// ordinary benign documents. Enabling a documented, supported setting produced
+/// a gateway that blocked all legitimate traffic, with no warning at runtime.
+///
+/// Refusing it turns that into the existing honest degradation — an
+/// `ai.model_missing` Warn finding, verdict Suspicious, action Monitor — so the
+/// engine says the layer is unavailable instead of asserting nonsense with
+/// confidence.
+pub const MIN_MODEL_BYTES: u64 = 1024;
+
 impl Analyzer {
+    /// Whether a model file is plausibly a real classifier rather than a
+    /// placeholder, by the bound documented on [`MIN_MODEL_BYTES`].
+    pub fn is_plausible_classifier(path: &Path) -> std::io::Result<bool> {
+        let len = std::fs::metadata(path)?.len();
+        Ok(len >= MIN_MODEL_BYTES)
+    }
+
     /// Load a model from disk.
     ///
     /// # Errors
-    /// Returns an error when the file is missing, unreadable, or not a valid
-    /// ONNX model matching the expected contract.
+    /// Returns an error when the file is missing, unreadable, not a valid
+    /// ONNX model matching the expected contract, **or too small to be a
+    /// classifier for that contract** — see [`MIN_MODEL_BYTES`]. A placeholder
+    /// model is refused rather than silently used, so the AI layer degrades
+    /// visibly instead of producing confident verdicts from a model that the
+    /// repository itself documents as not being a classifier.
     pub fn load(path: &Path, threshold: f32) -> Result<Self> {
         if !path.exists() {
             return Err(Error::Other(anyhow::anyhow!(
                 "model file not found: {}",
                 path.display()
             )));
+        }
+
+        // Refuse a file too small to implement the documented contract. This is
+        // checked before the ONNX runtime is even initialised, because the
+        // failure it prevents is a silently wrong verdict rather than a load
+        // error.
+        match Self::is_plausible_classifier(path) {
+            Ok(true) => {}
+            Ok(false) => {
+                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                return Err(Error::Other(anyhow::anyhow!(
+                    concat!(
+                        "model at {} is {} bytes, below the {}-byte minimum for a ",
+                        "[batch,512] -> [batch,1] classifier; this is a placeholder, not a trained model. ",
+                        "Refusing to score against it. Train a real model (see models/README.md) or set ",
+                        "scan.ai_fast_mode = true for statistical analysis without a model.",
+                    ),
+                    path.display(),
+                    len,
+                    MIN_MODEL_BYTES
+                )));
+            }
+            Err(e) => {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "cannot stat model file {}: {e}",
+                    path.display()
+                )));
+            }
         }
 
         let environment = ort::init()
@@ -859,6 +922,138 @@ mod tests {
         let findings = analyze_or_degraded(&parsed);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule_id, "ai.model_missing");
+    }
+
+    // ── Placeholder model guard ────────────────────────────────────────
+
+    /// Positive: a file too small to be a [batch,512] -> [batch,1] classifier is
+    /// refused, so the shipped 370-byte placeholder can never be used to score.
+    #[test]
+    fn placeholder_model_is_refused() {
+        let path = std::env::temp_dir().join("zephyr_placeholder_model.onnx");
+        std::fs::write(&path, vec![0u8; 370]).unwrap();
+
+        assert!(
+            !Analyzer::is_plausible_classifier(&path).unwrap(),
+            "370 bytes is below the minimum"
+        );
+
+        // Analyzer owns an ONNX session and is not Debug, so unwrap_err() is not
+        // available; match on the Result directly.
+        let err = match Analyzer::load(&path, 0.5) {
+            Ok(_) => panic!("a placeholder model must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("placeholder"),
+            "the error must say what is wrong, got: {err}"
+        );
+        assert!(
+            err.contains("ai_fast_mode"),
+            "the error must offer the supported alternative, got: {err}"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Positive: the refusal converts into the honest degradation path rather
+    /// than into silence or a confident wrong verdict. With no analyzer
+    /// installed, a benign payload reports the AI layer as unavailable instead
+    /// of being flagged Malicious — which is exactly what happened before the
+    /// guard, when the placeholder scored ordinary documents at 1.000 and the
+    /// engine returned Block.
+    #[test]
+    fn refused_model_degrades_instead_of_blocking_benign_traffic() {
+        let parsed = Parsed {
+            format: crate::pipeline::Format::Xml,
+            fields: vec![],
+            node_count: 0,
+            max_depth: 0,
+            findings: vec![],
+            text: "<patient><name>ok</name></patient>".to_string(),
+            values: vec![],
+        };
+        let findings = analyze_or_degraded(&parsed);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "ai.model_missing"),
+            "an unavailable AI layer must be visible, not silent"
+        );
+        assert!(
+            findings.iter().all(|f| f.severity != Severity::Critical),
+            "degradation must not claim a critical verdict"
+        );
+    }
+
+    /// Boundary: exactly the minimum size passes the size gate, so the
+    /// comparison is `>=` and not `>`.
+    #[test]
+    fn model_at_minimum_size_passes_the_gate() {
+        let path = std::env::temp_dir().join("zephyr_min_size_model.onnx");
+        std::fs::write(&path, vec![0u8; MIN_MODEL_BYTES as usize]).unwrap();
+        assert!(Analyzer::is_plausible_classifier(&path).unwrap());
+
+        // One byte under must fail — the boundary is exact.
+        let small = std::env::temp_dir().join("zephyr_under_min_model.onnx");
+        std::fs::write(&small, vec![0u8; (MIN_MODEL_BYTES - 1) as usize]).unwrap();
+        assert!(!Analyzer::is_plausible_classifier(&small).unwrap());
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&small).ok();
+    }
+
+    /// Negative: a large file is not refused for size — it fails later at ONNX
+    /// parsing instead, so the guard cannot reject a legitimate trained model.
+    #[test]
+    fn large_model_is_not_refused_for_size() {
+        let path = std::env::temp_dir().join("zephyr_large_model.onnx");
+        std::fs::write(&path, vec![0u8; 64 * 1024]).unwrap();
+        assert!(Analyzer::is_plausible_classifier(&path).unwrap());
+
+        // Loading still fails, but because the bytes are not valid ONNX — not
+        // because of the size gate. The two failures must be distinguishable.
+        let err = match Analyzer::load(&path, 0.5) {
+            Ok(_) => panic!("zeroes are not a valid ONNX model"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !err.contains("placeholder"),
+            "a large invalid file must not be reported as a placeholder, got: {err}"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Boundary: a missing file still fails closed, and reports the file rather
+    /// than the size gate.
+    #[test]
+    fn missing_model_is_not_reported_as_placeholder() {
+        let err = match Analyzer::load(Path::new("does/not/exist.onnx"), 0.5) {
+            Ok(_) => panic!("a missing file must not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("not found"), "got: {err}");
+        assert!(!err.contains("placeholder"), "got: {err}");
+    }
+
+    /// Positive: the minimum is a real bound, not an arbitrary number — one
+    /// f32 weight per input feature of the documented contract already exceeds
+    /// it, so no genuine classifier can fall below it.
+    ///
+    /// Stated as compile-time assertions rather than runtime ones, because both
+    /// sides are constants: a runtime `assert!` on constants is always true and
+    /// clippy rightly rejects it. This way the build fails if the bound is ever
+    /// edited into nonsense, which is stronger than a test that can only fail
+    /// after compilation.
+    #[test]
+    fn minimum_size_bound_is_derived_from_the_contract() {
+        // Input is [batch, 512] int64; a single dense layer to [batch, 1] f32
+        // needs 512 * 4 bytes of weights before any graph overhead.
+        const WEIGHTS_ONLY: u64 = 512 * 4;
+
+        // The minimum must not exceed the smallest possible real classifier.
+        const _: () = assert!(MIN_MODEL_BYTES <= WEIGHTS_ONLY);
+        // And must exclude the 370-byte placeholder the repository ships.
+        const _: () = assert!(MIN_MODEL_BYTES > 370);
     }
 
     /// Positive: the model version is exposed and stable.

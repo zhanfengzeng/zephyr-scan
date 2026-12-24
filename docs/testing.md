@@ -12,7 +12,7 @@ zephyr-scan/
 │   │   ├── rule_dist.rs          # 24 rule distribution tests
 │   │   ├── decode.rs             # 11 decode / multi-view + base64 codec tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
-│   │   ├── analyzer.rs           # 35 AI analyzer tests
+│   │   ├── analyzer.rs           # 41 AI analyzer tests
 │   │   ├── feedback.rs           # 4 FP/FN feedback loop tests
 │   │   ├── cdr.rs                # 21 CDR reconstruction tests
 │   │   ├── heuristic.rs          # 13 heuristic analysis tests
@@ -71,14 +71,14 @@ zephyr-scan/
 
 **Measured totals (executed 2026-12-24, `cargo test -j1`, with
 `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
-unit (lib) tests = 552; integration tests = 34 + 15 + 8 + 7 + 11 + 7 = 82;
-**634 passing, 0 failed**.
+unit (lib) tests = 558; integration tests = 34 + 15 + 8 + 7 + 11 + 7 = 82;
+**640 passing, 0 failed**.
 
 Nothing is pending execution. Every test in this repository has been run.
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 552 | pass |
+| Unit (lib) | 558 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
@@ -239,6 +239,38 @@ decode layer, `Malicious` with it (`decoder.active.script_tag`). Adding that to
 the battery makes the guard fail with a message naming the sample and the rule,
 which is the proof that it works.
 
+**A fourth defect, found while working the detection-capability gap.** The
+repository ships a 370-byte *placeholder* ONNX model, and `models/README.md`
+tells users to generate it. The README states plainly that it is "not a
+classifier" — it computes `sigmoid(mean(input_ids) / 1000)` — but the engine had
+no way to tell a placeholder from a trained model. Measured behaviour with
+`scan.ai_enabled = true`:
+
+| Payload | With the placeholder loaded | With no model |
+|---|---|---|
+| `<patient><name>ok</name></patient>` | **Malicious, score 1.000, action Block** | Clean, Allow |
+| ordinary clinical text | **Malicious, score 1.000, action Block** | Clean, Allow |
+
+So a documented, supported setting plus a model the documentation tells you to
+generate produced a gateway that blocked all legitimate traffic, with no warning
+at runtime. `ai_enabled` defaults to `false`, which is why nobody had hit it.
+
+`Analyzer::load` now refuses any model below `analyzer::MIN_MODEL_BYTES` (1024).
+The bound is derived rather than chosen: the documented contract is input
+`[batch, 512]` int64 to output `[batch, 1]` f32, and the smallest possible such
+model needs one f32 weight per input feature — 2048 bytes — before any graph
+overhead, so nothing genuine can fall below the floor while the 370-byte
+placeholder is excluded. Measured after the change, the same benign payloads give
+Suspicious / Monitor via the existing `ai.model_missing` degradation — visible,
+and traffic still flowing. `ai_fast_mode = true` is unaffected and still returns
+Clean / Allow.
+
+Two clippy findings came out of writing these tests and both were real: an
+`unwrap_err()` that could not compile because `Analyzer` is not `Debug` (it owns
+an ONNX session), and two `assert!` calls on constant expressions, which are
+always true at runtime. The latter became compile-time `const _ = assert!(…)`
+assertions, so the bound now fails the build rather than a test.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -251,7 +283,7 @@ which is the proof that it works.
 | `rule_dist.rs` | 24 | Bundle verification, same-length tamper rejected by the digest check, truncated file rejected by the size check, signature refusal under a wrong key, unsigned bundle refused when a key is configured, require-signature without key, missing manifest and missing listed file, empty bundle, unsupported schema, file-count and byte limits, path-traversal rejection on manifest names and archive members, downgrade refusal, HMAC-SHA256 against the RFC 4231 vector incl. long keys, order-independent signing payload, publish/verify round trip, off-by-default switch, empty-directory boundary, digest stability |
 | `decode.rs` | 11 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap, base64 encode/decode round-trip and padding |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
-| `analyzer.rs` | 35 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary |
+| `analyzer.rs` | 41 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary, **placeholder-model refusal**, refusal degrades instead of blocking benign traffic, exact size boundary, large invalid file not misreported as a placeholder, missing file not misreported as a placeholder, minimum-size bound derived from the model contract |
 | `feedback.rs` | 4 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary |
 | `cdr.rs` | 21 | Markup disarm (script, DOCTYPE/ENTITY, event handlers, js URLs, stylesheet PI), JSON round-trip, PDF offset-preserving neutralisation, ZIP/OOXML macro and malicious-entry dropping, benign input delivered unchanged, re-scan gate declining a surviving threat, switch off, oversized/empty/unsupported boundaries, byte-helper edges |
 | `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
