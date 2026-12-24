@@ -31,6 +31,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2), timeout degradation, drift monitoring |
 | Feedback | `src/pipeline/feedback.rs` | FP/FN feedback loop |
 | Rule Engine | `src/pipeline/rules.rs` | YARA matching (L1), hot reload |
+| Rule Distribution | `src/pipeline/rule_dist.rs` | Verified rule bundles across a cluster (SHA-256 + HMAC + replay protection) |
 | Heuristic | `src/pipeline/heuristic.rs` | Structural and content anomaly detection (L1.5) |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
 | VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
@@ -48,6 +49,8 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
 | Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation |
 | Lifecycle | `src/util/lifecycle.rs` | Readiness, draining and graceful shutdown |
+
+Rule distribution is a **detection-disablement channel**: whoever can write to the distribution source can replace the fleet's rules with ones that match nothing, and every node then reports `clean`. Keep `signing_key` set and `require_signature = true` — per-file SHA-256 alone only proves the files match a manifest the same attacker can rewrite. A bundle failing any check is rejected and the running rule set is kept unchanged.
 
 ## Non-Negotiable Invariants
 
@@ -94,7 +97,8 @@ conf/
 ├── siem.toml.example         ← SIEM export (CEF / LEEF / Syslog)
 ├── slo.toml.example          ← SLO alerting
 ├── rbac.toml.example         ← Role-based access control
-└── tenancy.toml.example      ← Multi-tenant policy isolation
+├── tenancy.toml.example      ← Multi-tenant policy isolation
+└── rules_dist.toml.example   ← Cluster rule distribution
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

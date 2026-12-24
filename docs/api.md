@@ -335,9 +335,14 @@ zephyrscan_siem_events_total{outcome="sent"} 42
 zephyrscan_siem_events_total{outcome="dropped"} 0
 # TYPE zephyrscan_slo_alerts_total counter
 zephyrscan_slo_alerts_total{objective="latency"} 0
+# TYPE zephyrscan_rule_dist_total counter
+zephyrscan_rule_dist_total{outcome="installed"} 1
+zephyrscan_rule_dist_total{outcome="rejected"} 0
+# TYPE zephyrscan_rule_dist_sequence gauge
+zephyrscan_rule_dist_sequence 42
 ```
 
-SIEM export and SLO alerting append their own counters to the same document:
+SIEM export, SLO alerting, lifecycle and rule distribution append their own counters to the same document:
 
 | Metric | Labels | Meaning |
 |---|---|---|
@@ -346,6 +351,8 @@ SIEM export and SLO alerting append their own counters to the same document:
 | `zephyrscan_ready` | — | Gauge: `1` when this instance should receive traffic |
 | `zephyrscan_in_flight_requests` | — | Gauge: requests currently being served |
 | `zephyrscan_lifecycle_state` | `state` = `starting` / `ready` / `draining` / `stopped` | Gauge: `1` for the active state |
+| `zephyrscan_rule_dist_total` | `outcome` = `installed` / `up_to_date` / `rejected` / `fetch_failed` | Rule distribution attempts. **A rising `rejected` means this node has stopped taking rule updates** and the fleet is drifting apart in what it can detect |
+| `zephyrscan_rule_dist_sequence` | — | Gauge: `sequence` of the installed distributed rule set. Compare across nodes to confirm they run the same rules |
 
 ### `POST /api/v1/feedback`
 
@@ -457,6 +464,13 @@ Revert to the most recently replaced rule engine. Each successful reload
 retains the outgoing engine in a bounded history; rollback restores it
 atomically, so a bad rule update can be undone without a restart. The
 restored version is returned.
+
+Rule sets installed by **rule distribution** (`rules_dist.enabled`) share this
+history, so a bad distributed bundle is reverted exactly like a bad local
+reload. Distribution itself is configured and operated through config and
+`/metrics` only — there is no endpoint for it, because an endpoint that can
+replace the rule set is a detection-disablement channel and should not exist on
+the scan API.
 
 **Response** (success)
 

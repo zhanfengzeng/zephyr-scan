@@ -56,6 +56,8 @@ Config is layered — built-in defaults, TOML file, environment variables. For t
 | `acl.enabled` | `true` in production | The management API should never be open |
 | `rbac.enabled` | `true` when more than one system uses the API | Stops a scanning proxy from rolling back your rules |
 | `tenancy.trust_tenant_header` | `false` unless a proxy you control sets it | A caller-chosen tenant is an escalation vector |
+| `rules_dist.require_signature` | `true` whenever `rules_dist.enabled` | Rule distribution is a detection-disablement channel; unsigned bundles can be replaced by anyone who can write to the source |
+| `rules_dist.allow_downgrade` | `false` | Refusing an older bundle is what makes a replay of a known-weak rule set detectable |
 
 ### Enabling CDR (content disarm and reconstruction)
 
@@ -267,6 +269,125 @@ rules_hot_reload = true              # Enable auto-reload (default: true)
 rules_reload_interval_secs = 60      # Check interval (default: 60s)
 ```
 
+## Distributing Rules to a Cluster
+
+Hot-reload updates one node. For a cluster, use **rule distribution**: every
+node pulls the same signed bundle and installs it atomically, so nodes cannot
+drift apart in what they are able to detect.
+
+> **Rule distribution is a detection-disablement channel.** Anyone who can write
+> to the distribution source can replace the fleet's rules with a set that
+> matches nothing — and every node will then report `clean` for everything while
+> the dashboards stay green. Set `signing_key` **and** `require_signature = true`.
+
+### 1. Publish a bundle
+
+A bundle is a directory of `*.yar` files plus a `manifest.json` describing them.
+
+```text
+bundle/
+├── manifest.json
+├── base.yar
+└── webshells.yar
+```
+
+The manifest carries a monotonic `sequence`, a version, the SHA-256 and size of
+every rule file, and — when a signing key is supplied — an HMAC-SHA256 over the
+whole thing. `sequence` must increase with every published bundle; it is what
+lets a node refuse a replay of an older rule set.
+
+Generate it from the publishing side (any language; the format is plain JSON):
+
+```rust
+use zephyr_scan::pipeline::rule_dist::{build_manifest, write_manifest};
+
+let manifest = build_manifest(dir, sequence, "2026-01-15.1", signing_key)?;
+write_manifest(dir, &manifest)?;
+```
+
+`build_manifest` sorts entries by name, so two runs over the same directory
+produce byte-identical manifests.
+
+For `source = "http"`, publish the same directory as a `.tar.gz`:
+
+```bash
+tar -czf bundle.tar.gz -C ./bundle .
+```
+
+### 2. Configure every node
+
+```toml
+# conf/rules_dist.toml
+[rules_dist]
+enabled  = true
+source   = "dir"              # or "http"
+dir      = "/etc/zephyr/rules-dist"
+interval_secs = 300
+
+signing_key        = ""       # or ZEPHYR_RULES_DIST__SIGNING_KEY
+require_signature  = true     # do not skip this in production
+allow_downgrade    = false    # replay protection — leave off
+```
+
+Kubernetes, mounting a ConfigMap or an NFS share:
+
+```yaml
+volumeMounts:
+  - name: rules-dist
+    mountPath: /etc/zephyr/rules-dist
+    readOnly: true
+volumes:
+  - name: rules-dist
+    configMap:
+      name: zephyr-rules
+```
+
+Verify the key arrives from the secret rather than the file:
+
+```bash
+kubectl set env deployment/zephyr-scan \
+  ZEPHYR_RULES_DIST__SIGNING_KEY=...   # better: from secretKeyRef
+```
+
+### 3. Confirm the fleet converged
+
+```bash
+curl -s localhost:8080/metrics | grep rule_dist
+# zephyrscan_rule_dist_total{outcome="installed"} 1
+# zephyrscan_rule_dist_total{outcome="up_to_date"} 42
+# zephyrscan_rule_dist_total{outcome="rejected"} 0
+# zephyrscan_rule_dist_sequence 42
+```
+
+The engine's own rule version is still reported by `GET /api/v1/status`
+(`rules_version`, `rules_loaded`), so comparing that field across nodes is the
+quick way to confirm they are all running the same rule set.
+
+**Alert on `zephyrscan_rule_dist_total{outcome="rejected"}`.** It rising means
+nodes have stopped accepting rule updates, which in practice means the fleet is
+drifting apart in what it can detect. The log names the reason
+(`bad_signature`, `digest_mismatch`, `downgrade_refused`, …); payload and rule
+contents are never logged.
+
+### Failure behaviour
+
+A bundle that fails **any** check is rejected and the **currently loaded rule set
+is kept unchanged**. There is no partial install. Distribution failing is an
+availability problem for rule updates, never a reason to weaken detection that
+is already running.
+
+A distributed update shares the rollback history with a local hot-reload, so a
+bad bundle is reverted the same way:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/rules/rollback
+```
+
+If you genuinely need to roll the fleet back to an older rule set, publish a new
+bundle with a **higher** `sequence` containing the older rules. Only set
+`allow_downgrade = true` for a deliberate, temporary rollback — it is the flag
+that disables replay protection.
+
 ## Rolling Upgrades
 
 The engine distinguishes **liveness** from **readiness**, and shutting down
@@ -301,7 +422,10 @@ Shutdown sequence on `SIGTERM`:
    alike; ICAP connections already being served are drained rather than cut off
    mid-response
 4. after `server.shutdown_grace_ms` (default 30000) the process exits anyway and
-   logs how many requests were abandoned
+   logs how many requests were abandoned — `abandoned` in the log line. The
+   grace clock starts when the drain begins, so a server that has been up for
+   longer than the grace period still gets its full grace at shutdown rather
+   than an instantly-expired one
 
 Set `terminationGracePeriodSeconds` above the sum of the drain delay and the
 grace period, or Kubernetes will `SIGKILL` the process part-way through its own
@@ -342,6 +466,17 @@ These defend against zip bombs, XML bombs, and deeply nested documents. Lower th
 | `GET /api/v1/status` | Readiness check + config introspection |
 
 Logs are structured JSON. Each scan emits a `scan complete` (or `icap scan complete`) event carrying `id`, `verdict`, `score`, `findings`, `bytes`, and `elapsed_ms`. Payload content is never logged.
+
+`GET /metrics` exposes Prometheus counters and gauges. The ones worth alerting on
+rather than graphing:
+
+| Metric | Alert when |
+|---|---|
+| `zephyrscan_rule_dist_total{outcome="rejected"}` | Rising — nodes stopped taking rule updates, so the fleet is drifting apart in what it can detect |
+| `zephyrscan_rule_dist_sequence` | Differs across nodes — they are running different rule sets |
+| `zephyrscan_siem_events_total{outcome="dropped"}` | Rising — verdicts are not reaching the SIEM |
+| `zephyrscan_ready` | 0 for longer than a deploy should take |
+| `zephyrscan_slo_alerts_total` | Any increase |
 
 ### Log Rotation
 

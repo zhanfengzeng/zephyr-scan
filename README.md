@@ -35,11 +35,12 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🛡️ Fail-closed** — anything not explicitly clean is blocked
 - **🧼 Disarm and reconstruct (CDR)** — strip scripts, macros, XXE and PDF actions, then deliver the rebuilt copy only if it re-scans clean
 - **⚡ Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
-- **🔥 Hot-reload** — update YARA rules at runtime without restarting
+- **🔥 Hot-reload** — update YARA rules at runtime without restarting; optionally distributed to every node as a signed bundle
 - **📡 SIEM native** — CEF, LEEF and RFC 5424 Syslog export over UDP/TCP, on a bounded queue so a dead collector can never stall a scan
 - **📈 SLO alerting** — p99 latency, error-rate and block-rate objectives with cooldown and no cold-start paging
 - **👥 Multi-tenant and role-scoped** — per-tenant policies with per-tenant caches, and admin/operator/scanner/readonly roles on API keys
 - **🔄 Clean rolling upgrades** — separate readiness probe, drain delay and a grace cap, so a deploy does not drop in-flight scans
+- **🚢 Fleet-wide rule distribution** — signed, digest-verified rule bundles with replay protection, installed atomically; a bundle that fails any check is refused and the running rules stay untouched
 
 ## 🧬 Detection Layers
 
@@ -164,10 +165,16 @@ ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdic
 | GET | `/api/v1/openapi.json` | OpenAPI 3.0 description of the scan API |
 | GET | `/metrics` | Prometheus metrics |
 | POST | `/api/v1/rules/reload` | Hot-reload YARA rules from `rules_dir` (admin role) |
+| POST | `/api/v1/rules/rollback` | Revert to the previous rule set, distributed updates included (admin role) |
 
 Access control is layered and off by default: IP allowlists and API keys
 (`acl.toml`), per-key roles (`rbac.toml`), and per-tenant policy isolation
 (`tenancy.toml`).
+
+Rule distribution has **no API endpoint** — it is configured in
+`rules_dist.toml` and observed through `/metrics`. An endpoint able to replace
+the rule set is a detection-disablement channel and does not belong on the scan
+API.
 
 Management endpoints can be restricted with IP allowlists and API keys (`conf/acl.toml`).
 
@@ -204,6 +211,19 @@ rules_dir = "./zephyr-scan-signatures/yara"
 
 Rules hot-reload automatically when files change. Community rules can be imported with `scripts/import_rules.py`.
 
+For a cluster, distribute the rule set to every node as a **signed bundle** instead of copying files by hand:
+
+```toml
+[rules_dist]
+enabled           = true
+dir               = "/etc/zephyr/rules-dist"
+signing_key       = "..."   # HMAC-SHA256 over the manifest
+require_signature = true    # do not skip in production
+allow_downgrade   = false   # replay protection
+```
+
+Every file's SHA-256 is verified, the manifest's HMAC is checked, and a `sequence` counter refuses a replay of an older rule set. A bundle failing any check is rejected and the currently loaded rules are kept unchanged. **Rule distribution is a detection-disablement channel** — without `signing_key` and `require_signature`, anyone who can write to the distribution source can replace the fleet's rules with ones that match nothing.
+
 ## ⚙️ Configuration
 
 ```
@@ -215,7 +235,13 @@ conf/
 ├── cache.toml         # Redis → Database
 ├── logging.toml       # Structured logs + rotation
 ├── report.toml        # Scan reporting
-└── acl.toml           # IP allowlist + API keys
+├── acl.toml           # IP allowlist + API keys
+├── cdr.toml           # Content disarm and reconstruction
+├── siem.toml          # SIEM export (CEF / LEEF / Syslog)
+├── slo.toml           # SLO alerting
+├── rbac.toml          # Role-based access control
+├── tenancy.toml       # Multi-tenant policy isolation
+└── rules_dist.toml    # Cluster rule distribution
 ```
 
 Precedence: included < main file < environment variables.

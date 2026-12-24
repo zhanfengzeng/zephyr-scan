@@ -9,6 +9,7 @@ zephyr-scan/
 │   │   ├── precheck.rs           # 19 precheck tests
 │   │   ├── parser.rs             # 18 parser tests
 │   │   ├── rules.rs              # 23 rule engine tests
+│   │   ├── rule_dist.rs          # 23 rule distribution tests
 │   │   ├── decode.rs             # 11 decode / multi-view + base64 codec tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
 │   │   ├── analyzer.rs           # 35 AI analyzer tests
@@ -28,13 +29,13 @@ zephyr-scan/
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
 │   ├── rbac.rs                  # 17 role and permission tests
 │   ├── tenant.rs                # 17 tenant isolation tests
-│   ├── config/mod.rs             # 24 config loading tests
+│   ├── config/mod.rs             # 31 config loading tests
 │   ├── cache/mod.rs              # 12 multi-level cache tests
 │   ├── util/
 │   │   ├── logger.rs            # 6 logging tests
 │   │   ├── metrics.rs           # 4 metrics tests
 │   │   ├── audit.rs             # 3 audit event tests
-│   │   ├── lifecycle.rs         # 8 lifecycle / rolling upgrade tests
+│   │   ├── lifecycle.rs         # 11 lifecycle / rolling upgrade tests
 │   │   ├── siem.rs              # 12 SIEM export tests
 │   │   └── slo.rs               # 12 SLO alerting tests
 │   ├── report/
@@ -70,11 +71,16 @@ zephyr-scan/
 consecutive clean runs):** unit (lib) tests = 485; integration tests =
 34 + 15 + 8 + 7 = 64; **549 passing, 0 failed**.
 
-**Not yet executed (rolling upgrade, P2-5 remainder):** 8 tests in
-`lifecycle.rs`, 7 in `http.rs`, 2 in `config/mod.rs`, and one added assertion in
-`rbac.rs`. These are authored and compile, but the suite has **not been run**
-since they landed — see the policy note under [Running Tests](#running-tests).
-Re-run `cargo test` and update the totals above once executed.
+**Not yet executed.** Everything written after the run above is authored and
+compiles, but the suite has **not been run** since — see the policy note under
+[Running Tests](#running-tests). Re-run `cargo test` and update the totals above
+once executed.
+
+| Batch | Written but not executed |
+|---|---|
+| Rolling upgrade (P2-5) | 11 in `lifecycle.rs`, 7 in `http.rs`, 2 in `config/mod.rs`, 1 added assertion in `rbac.rs` |
+| Shutdown grace-clock fix | 3 in `lifecycle.rs` (`wait_for_drain`) |
+| Rule distribution (P2-5) | 23 in `rule_dist.rs`, 7 in `config/mod.rs` |
 
 | Suite | Count | Result |
 |---|---|---|
@@ -91,6 +97,27 @@ expected `[` to be escaped inside a syslog PARAM-VALUE, but RFC 5424 §6.3.3
 only requires `"`, `\` and `]` to be escaped there. The implementation was
 correct; the expectation was not.
 
+**Defects found by running the binary rather than the tests.** Starting the
+server against the example config and watching its log found a shutdown bug the
+unit tests could not see: the grace period was applied by wrapping `axum::serve`
+in `tokio::time::timeout(grace + drain_delay, …)`, whose timer is armed on first
+poll — i.e. at *process start*. Any process alive longer than
+`shutdown_grace_ms + shutdown_drain_delay_ms` therefore hit the expiry branch on a
+perfectly ordinary shutdown, logged "HTTP grace period expired; exiting with
+requests still in flight" with `in_flight: 0`, and had its real drain running
+under an already-expired timer. In production that is every deployment, since
+the defaults are 30 s + 5 s and real processes run for days. The observed run
+confirmed the arithmetic exactly: ready at `01:42:21.317`, expiry logged at
+`01:42:56.322` — 35.004 s later.
+
+Fixed by arming the grace timer when the drain begins (`Lifecycle::wait_for_drain`)
+and by reporting the real `abandoned` count, logging at `info` when nothing was in
+flight. The three `wait_for_drain` tests above include the regression guard
+(`wait_for_drain_does_not_resolve_while_serving`). Both expiry branches and the
+long-uptime path were additionally exercised out-of-tree against a faithful model
+of the shutdown sequence, since this environment cannot deliver a graceful
+SIGTERM to a child process.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -100,6 +127,7 @@ correct; the expectation was not.
 | `precheck.rs` | 19 | Size limit, type sniffing, bomb guard, master switch, type allowlist, timeout budget, error policy, format detection |
 | `parser.rs` | 18 | XML/HL7/JSON parsing, field extraction, depth limit, node limit, entity detection |
 | `rules.rs` | 23 | YARA loading, built-in fallback, case-insensitive, EICAR, hot reload, scan timeout, versioning, rollback/redo |
+| `rule_dist.rs` | 23 | Bundle verification, digest/size/signature rejection, unsigned and wrong-key refusal, require-signature without key, missing manifest and missing listed file, empty bundle, unsupported schema, file-count and byte limits, path-traversal rejection on manifest names and archive members, downgrade refusal, HMAC-SHA256 against the RFC 4231 vector incl. long keys, order-independent signing payload, publish/verify round trip, off-by-default switch, empty-directory boundary, digest stability |
 | `decode.rs` | 11 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap, base64 encode/decode round-trip and padding |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
 | `analyzer.rs` | 35 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary |
@@ -116,14 +144,14 @@ correct; the expectation was not.
 | `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 24 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values |
+| `config/mod.rs` | 31 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated |
 | `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
-| `lifecycle.rs` | 8 | Normal state transitions, ready cannot override a requested drain, drain idempotence, drain after stop is a no-op, stopped is terminal, in-flight guard counting, stable state identifiers, unknown stored state decodes safely |
+| `lifecycle.rs` | 11 | Normal state transitions, ready cannot override a requested drain, drain idempotence, drain after stop is a no-op, stopped is terminal, in-flight guard counting, stable state identifiers, unknown stored state decodes safely, `wait_for_drain` resolves once draining, resolves immediately when already draining, and **stays pending while merely serving** (the regression guard for the shutdown grace clock) |
 | `siem.rs` | 12 | CEF/LEEF/syslog rendering, format selection, field-injection escaping on both CEF and syslog, severity mapping, disabled switch, severity floor, empty rule ids, missing sender no-op, metadata-only event shape |
 | `slo.rs` | 12 | Nearest-rank percentile, latency/error-rate/block-rate breaches, healthy scan raises nothing, disabled switch, zero target disables an objective, min-samples boundary, window bounded, zero-capacity window clamped, cooldown suppression, stable alert ids |
 | `cache/mod.rs` | 12 | Multi-level (L1/L2) lookup, hash verification, backfill, tenant-scoped key isolation and default-tenant compatibility |

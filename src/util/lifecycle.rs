@@ -171,6 +171,23 @@ impl Lifecycle {
         self.drain_requested.load(Ordering::SeqCst) == 1
     }
 
+    /// Resolve once a drain has been requested.
+    ///
+    /// Used to arm the shutdown grace period at the moment the drain actually
+    /// begins. Awaiting on a flag rather than on a timer started at process
+    /// start is what keeps the grace period meaningful: a server that has been
+    /// up for longer than `shutdown_grace_ms` must not treat every ordinary
+    /// SIGTERM as a grace-period expiry.
+    ///
+    /// Polls rather than using a condvar because this runs exactly once, on the
+    /// shutdown path, where a 10 ms granularity is far below any configured
+    /// grace period and the simplicity is worth more than the wakeup latency.
+    pub async fn wait_for_drain(&self) {
+        while !self.drain_requested() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Move to [`LifecycleState::Stopped`]. Terminal.
     pub fn mark_stopped(&self) {
         self.state
@@ -311,5 +328,62 @@ mod tests {
     #[test]
     fn unknown_state_decodes_to_starting() {
         assert_eq!(LifecycleState::from_u8(200), LifecycleState::Starting);
+    }
+
+    // ─── wait_for_drain (shutdown grace period) ──────────────────────────
+
+    /// Positive: wait_for_drain resolves promptly once a drain is requested.
+    #[tokio::test]
+    async fn wait_for_drain_resolves_once_draining() {
+        let lc = std::sync::Arc::new(Lifecycle::new());
+        lc.mark_ready();
+        assert!(!lc.drain_requested());
+
+        let waiter = {
+            let lc = std::sync::Arc::clone(&lc);
+            tokio::spawn(async move { lc.wait_for_drain().await })
+        };
+
+        lc.begin_drain();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("wait_for_drain must resolve once draining")
+            .expect("waiter task must not panic");
+    }
+
+    /// Boundary: wait_for_drain resolves immediately when the drain was already
+    /// requested before it was called — the shutdown path must never block on a
+    /// signal that has already arrived.
+    #[tokio::test]
+    async fn wait_for_drain_resolves_when_already_draining() {
+        let lc = Lifecycle::new();
+        lc.mark_ready();
+        lc.begin_drain();
+        tokio::time::timeout(std::time::Duration::from_secs(1), lc.wait_for_drain())
+            .await
+            .expect("must not wait when the drain has already been requested");
+    }
+
+    /// Regression: wait_for_drain does NOT resolve while the process is merely
+    /// running. This is what keeps the grace period honest — the shutdown grace
+    /// timer is armed when the drain begins, so a server up for longer than
+    /// `shutdown_grace_ms` must not have its drain deadline already expired.
+    /// Timing the grace period from process start made every ordinary SIGTERM on
+    /// a long-lived process log a spurious "grace period expired" warning.
+    #[tokio::test]
+    async fn wait_for_drain_does_not_resolve_while_serving() {
+        let lc = Lifecycle::new();
+        lc.mark_ready();
+
+        let resolved =
+            tokio::time::timeout(std::time::Duration::from_millis(200), lc.wait_for_drain()).await;
+
+        assert!(
+            resolved.is_err(),
+            "wait_for_drain must stay pending while the instance is only serving"
+        );
+        assert!(!lc.drain_requested());
+        assert!(lc.is_ready(), "state must be untouched by a pending wait");
     }
 }

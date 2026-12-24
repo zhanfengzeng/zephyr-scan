@@ -52,7 +52,8 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
 | AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference, inference timeout degradation, score drift monitoring (Phase 3) |
 | Feedback | `src/pipeline/feedback.rs` | FP/FN labeling loop, bounded in-memory store |
-| Rule Engine | `src/pipeline/rules.rs` | L1 signature matching |
+| Rule Engine | `src/pipeline/rules.rs` | L1 signature matching, hot reload, version history |
+| Rule Distribution | `src/pipeline/rule_dist.rs` | Verified rule bundles across a cluster (SHA-256 + HMAC + replay protection) |
 | Heuristic Analysis | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
 | VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
@@ -196,6 +197,43 @@ curl -X POST http://localhost:8080/api/v1/rules/rollback
 Rollback restores the most recently replaced engine and makes the reload/rollback pair reversible (the engine being replaced becomes the new history head). Rolling back with an empty history returns `409 Conflict`.
 
 **YARA `meta` convention:** rule severity comes from `meta.severity` (`critical` / `warn` / `info`, default `warn`); the finding message comes from `meta.description`. Rules without these fields still load and match, but carry default severity and a generic message.
+
+#### Rule Distribution Across a Cluster
+
+Hot-reload solves updating rules on *one* node. A cluster needs the same rules everywhere, and needs a way to notice when node 7 is still running last month's rule set. Distribution delivers the rule set to every node as a **verified bundle** and installs it through the same atomic swap a hot-reload uses (`src/pipeline/rule_dist.rs`).
+
+**Rule distribution is a detection-disablement channel.** Anyone who can write to the distribution source can replace the fleet's rules with a set that matches nothing, and every node will then report `clean` for everything while every dashboard stays green. Three separate properties defend against that — and they are not the same property:
+
+| Property | Mechanism | What it stops |
+|---|---|---|
+| **Integrity** | SHA-256 per file, listed in the manifest | A truncated or corrupted download becoming the active rule set |
+| **Authenticity** | HMAC-SHA256 over the manifest, keyed by `signing_key` | An attacker who can write to the distribution source |
+| **Freshness** | Monotonic `sequence`, downgrade refused by default | Replay of an older rule set whose gaps are already known |
+
+The distinction between the first two matters and is easy to get wrong. **Per-file digests alone prove only that the files match the manifest sitting beside them** — an attacker who can rewrite the rules can rewrite the manifest too. Authenticity is therefore a separate switch, and `require_signature` refuses an unsigned bundle outright rather than accepting it with a warning. Configuration validation rejects plain `http://` distribution unless `require_signature` is true, since over plaintext anyone on the path can replace the fleet's rules.
+
+**Fail-closed:** a bundle that fails *any* check is rejected and the currently loaded rule set is kept unchanged. There is no partial install and no "install what verified" — distribution failing is an availability problem for rule updates, never a reason to weaken detection that is already running.
+
+Verification order (first failure wins, nothing installed):
+
+1. manifest present and well-formed JSON, `schema` supported
+2. bundle non-empty, within `max_files` and `max_total_bytes`
+3. signature valid under `signing_key` — checked *before* the digests, so an unsigned bundle is reported as unsigned rather than as some downstream mismatch
+4. each manifest entry names a plain `.yar` file — separators, `..`, absolute paths, drive letters and control characters are rejected, because **the manifest arrives from outside the process and its file names are untrusted input**
+5. each file present, size matches, SHA-256 matches (compared in constant time)
+6. `sequence` not below the installed one, unless `allow_downgrade`
+7. rules compile — compiled into a fresh engine *first*, so a broken bundle never touches the running one
+
+| Source | Use |
+|---|---|
+| `dir` | A mounted directory — Kubernetes ConfigMap, NFS, a sidecar-written volume |
+| `http` | An HTTP(S) endpoint serving the bundle as `.tar.gz`, downloaded into a staging directory and verified identically |
+
+Both transports converge on the same verification path, so a downloaded bundle is checked exactly as strictly as a mounted one. The staging directory is emptied before each download, so a rule file removed from the bundle cannot linger from a previous one and be compiled in. Archive members are accepted only if they are flat paths with safe names — the same boundary check as manifest entries, since those names also come from the network.
+
+A bundle already installed is detected from the manifest alone, so a steady state costs a manifest read rather than a full rule compile. Distributed updates share the undo history with hot-reload, so `POST /api/v1/rules/rollback` reverts a distributed rule set exactly as it reverts a local one.
+
+Rejections are counted in `zephyrscan_rule_dist_total{outcome="rejected"}`. **Alert on that counter**: it means nodes have stopped taking rule updates, and in practice that means the fleet is drifting apart in what it can detect.
 
 #### IOC Hash Matching (L1)
 
@@ -630,7 +668,15 @@ Three details that matter:
 
 - **The grace cap is not optional in practice.** Without it, one stuck scan
   holds the process open until the orchestrator sends SIGKILL, which then drops
-  every *other* in-flight request as well.
+  every *other* in-flight request as well. **The grace clock starts when the drain
+  begins, not when the process starts** — a server that has been up for longer
+  than `shutdown_grace_ms` must still get its full grace at shutdown. Timing it
+  from process start instead (by wrapping `serve` in a `timeout`, which arms its
+  timer on first poll) means every ordinary SIGTERM on a long-lived process hits
+  the expiry branch, and the warning about abandoned requests fires when there
+  were none. The abandonment count is reported as `abandoned`, and the branch
+  with nothing in flight logs at `info` rather than `warn`, so the warning stays
+  meaningful.
 - **ICAP drains too.** Previously the accept loop was aborted and the process
   exited, cutting in-flight ICAP scans off mid-response — the proxy received a
   truncated reply rather than the real verdict. In a fail-closed gateway that
@@ -715,7 +761,7 @@ The resolved tenant and its source (`api_key` / `header` / `default`) are record
 
 ### What is not covered yet
 
-Tenant identity is available on the HTTP path. ICAP connections carry no tenant identity, so ICAP scans are attributed to the `default` tenant. Per-tenant filtering of the report database is not implemented — reports are stored together, and the tenant label is carried in the audit/SIEM stream instead. Rule distribution between cluster nodes, mTLS and rolling upgrade remain open.
+Tenant identity is available on the HTTP path. ICAP connections carry no tenant identity, so ICAP scans are attributed to the `default` tenant. Per-tenant filtering of the report database is not implemented — reports are stored together, and the tenant label is carried in the audit/SIEM stream instead. mTLS between nodes remains open; see "Rule Distribution Across a Cluster" above for how rules reach a cluster.
 
 ## Cache
 

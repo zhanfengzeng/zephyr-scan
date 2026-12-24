@@ -8,6 +8,7 @@
 //! Both listeners share a single [`AppState`], so config and result cache
 //! are process-wide.
 
+use std::future::IntoFuture;
 use std::path::PathBuf;
 
 use zephyr_scan::config::Settings;
@@ -286,9 +287,13 @@ async fn main() -> Result<()> {
     // than simply resolving axum's graceful shutdown.
     let drain_delay = std::time::Duration::from_millis(settings.server.shutdown_drain_delay_ms);
     let grace = std::time::Duration::from_millis(settings.server.shutdown_grace_ms);
-    let http_shutdown = {
+
+    // Resolve the shutdown future exactly once, from a task that owns the
+    // signal and the drain delay.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    {
         let lifecycle = lifecycle.clone();
-        async move {
+        tokio::spawn(async move {
             wait_for_shutdown_signal().await;
 
             // 1. Stop advertising readiness. /ready now returns 503, so the
@@ -307,31 +312,59 @@ async fn main() -> Result<()> {
                 );
                 tokio::time::sleep(drain_delay).await;
             }
-        }
-    };
 
-    // 3. Stop accepting new HTTP connections and let in-flight requests finish,
-    //    bounded by the grace period so one stuck scan cannot hang the process
-    //    until the orchestrator sends SIGKILL.
+            // 3. Signal axum to stop accepting and drain in-flight requests.
+            let _ = shutdown_tx.send(());
+        });
+    }
+
+    let mut serve = std::pin::pin!(axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future());
+
+    // 4. Bound the drain so one stuck scan cannot hang the process until the
+    //    orchestrator sends SIGKILL.
+    //
+    //    The grace clock must start when the DRAIN starts, not when the server
+    //    starts. Wrapping `serve` in `tokio::time::timeout(grace, …)` looks
+    //    equivalent but is not: the timer is armed on first poll, i.e. at
+    //    startup, so any process alive for longer than `grace` — which is every
+    //    real deployment — would hit the "grace period expired" branch on a
+    //    perfectly normal shutdown, with a message about abandoned requests
+    //    that never existed. So the timer is armed here, only once the drain
+    //    has actually begun.
     let serve_result = if grace.is_zero() {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(http_shutdown)
-            .await
+        serve.await
     } else {
-        match tokio::time::timeout(
-            grace + drain_delay,
-            axum::serve(listener, app).with_graceful_shutdown(http_shutdown),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::warn!(
-                    grace_ms = grace.as_millis() as u64,
-                    in_flight = lifecycle.in_flight(),
-                    "HTTP grace period expired; exiting with requests still in flight"
-                );
-                Ok(())
+        tokio::select! {
+            result = &mut serve => result,
+            _ = lifecycle.wait_for_drain() => {
+                match tokio::time::timeout(grace, &mut serve).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // Report what was actually abandoned. Warning about
+                        // "requests still in flight" when the count is zero
+                        // trains operators to ignore this line, and the count is
+                        // the point of logging it — it is what tells you whether
+                        // the grace period is too short for your slowest scan.
+                        let abandoned = lifecycle.in_flight();
+                        if abandoned > 0 {
+                            tracing::warn!(
+                                grace_ms = grace.as_millis() as u64,
+                                abandoned,
+                                "HTTP grace period expired; abandoning requests still in flight"
+                            );
+                        } else {
+                            tracing::info!(
+                                grace_ms = grace.as_millis() as u64,
+                                "HTTP listener did not close within the grace period, but nothing was in flight"
+                            );
+                        }
+                        Ok(())
+                    }
+                }
             }
         }
     };
