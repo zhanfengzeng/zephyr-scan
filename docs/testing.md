@@ -29,7 +29,7 @@ zephyr-scan/
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
 │   ├── rbac.rs                  # 17 role and permission tests
 │   ├── tenant.rs                # 17 tenant isolation tests
-│   ├── config/mod.rs             # 31 config loading tests
+│   ├── config/mod.rs             # 36 config loading tests
 │   ├── cache/mod.rs              # 12 multi-level cache tests
 │   ├── util/
 │   │   ├── logger.rs            # 6 logging tests
@@ -50,6 +50,7 @@ zephyr-scan/
     ├── test_parser.rs            # 34 end-to-end pipeline tests
     ├── test_rules.rs             # 15 rule engine integration tests
     ├── test_robustness.rs        # 7 fuzz-style no-panic robustness tests
+    ├── test_corpus_regression.rs # 8 corpus regression + FP baseline tests
     ├── test_cdr.rs               # 8 CDR integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
@@ -81,6 +82,7 @@ once executed.
 | Rolling upgrade (P2-5) | 11 in `lifecycle.rs`, 7 in `http.rs`, 2 in `config/mod.rs`, 1 added assertion in `rbac.rs` |
 | Shutdown grace-clock fix | 3 in `lifecycle.rs` (`wait_for_drain`) |
 | Rule distribution (P2-5) | 23 in `rule_dist.rs`, 7 in `config/mod.rs` |
+| CI gates (P2-6) | 8 in `tests/test_corpus_regression.rs`, 5 in `config/mod.rs` (missing includes) |
 
 | Suite | Count | Result |
 |---|---|---|
@@ -118,6 +120,27 @@ long-uptime path were additionally exercised out-of-tree against a faithful mode
 of the shutdown sequence, since this environment cannot deliver a graceful
 SIGTERM to a child process.
 
+A second defect was found the same way, while adding the CI performance job:
+**`include` entries naming files that do not exist were silently ignored.**
+`Settings::load` registers each include with `required(false)`, so a missing file
+is not an error — correct for an optional override — but the `config` crate
+ignores it entirely, and the whole section falls back to built-in defaults with
+nothing anywhere to say so. A misspelled `acl.toml`, or a ConfigMap volume that
+failed to mount, silently disables access control while the process starts
+cleanly and logs `ready`. Confirmed by running the binary against a config whose
+includes were all absent: no warning of any kind, `zephyr-scan ready`.
+
+It cannot simply be `tracing::warn!` inside `Settings::load`, because loading
+the config is what tells the process where to log — `logger::init` runs
+afterwards, so anything logged during load is discarded. (An intermediate attempt
+that initialised logging twice was worse: `logger::init` uses `try_init` and
+discards the error, so the first call wins and the configured `[logging]` section
+would have been ignored — verified by checking that `output = "file"` still
+produces a file and leaves stdout empty.) The fix is `Settings::missing_includes`,
+which reports the absent entries so `main` can warn *after* logging is up.
+Confirmed: the warnings now appear, correctly including for `conf/scan.toml` on a
+fresh checkout where only the `.example` files exist.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -144,7 +167,7 @@ SIGTERM to a child process.
 | `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 31 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated |
+| `config/mod.rs` | 36 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
 | `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
@@ -169,6 +192,7 @@ SIGTERM to a child process.
 | `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 | `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
+| `test_corpus_regression.rs` | 8 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary |
 
 ## Test Sample Descriptions
 

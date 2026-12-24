@@ -80,6 +80,10 @@ cargo build
 # Rule import
 python scripts/import_rules.py https://github.com/Yara-Rules/rules
 curl -X POST http://localhost:8080/api/v1/rules/reload
+
+# Detection and performance gates (used by CI)
+cargo test --test test_corpus_regression
+python scripts/benchmark.py --url http://127.0.0.1:8080 --gate
 ```
 
 ## Configuration Structure
@@ -140,7 +144,7 @@ nothing about running tests, do not run them.
 | `docs/api.md` | HTTP/ICAP API reference |
 | `docs/deployment.md` | Deployment guide |
 | `docs/testing.md` | Testing documentation |
-| `docs/supply-chain.md` | SBOM and robustness regression |
+| `docs/supply-chain.md` | SBOM, robustness regression, corpus and performance gates |
 | `.skills/` | AI agent skill definitions |
 
 ## Environment Constraints

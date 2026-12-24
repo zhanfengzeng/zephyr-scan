@@ -719,6 +719,19 @@ impl Settings {
             // so add them first.
             for inc in &include_paths {
                 let resolved = resolve_include_path(path, inc);
+                // `required(false)` keeps a missing include non-fatal. That is
+                // the right behaviour for an optional override file, but a
+                // *declared* include that is absent must not be silent: the
+                // `config` crate ignores it, so the whole section falls back to
+                // built-in defaults with nothing anywhere to say so. A
+                // misspelled `acl.toml`, or a ConfigMap volume that failed to
+                // mount, then silently disables access control while the process
+                // starts cleanly and reports ready.
+                //
+                // The warning cannot be logged from here — `Settings::load`
+                // runs before any tracing subscriber is installed, so it would
+                // be discarded. Callers report it after logging is up; see
+                // `Settings::missing_includes`.
                 builder = builder.add_source(::config::File::from(resolved).required(false));
             }
 
@@ -904,6 +917,51 @@ impl Settings {
         if raw.get_table("rules_dist").is_err() {
             self.rules_dist = crate::pipeline::rule_dist::RuleDistConfig::default();
         }
+    }
+}
+
+/// An `include` entry that names a file which does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInclude {
+    /// The name as written in the config file's `include` list.
+    pub include: String,
+    /// Where it was looked for, after resolving relative to the main file.
+    pub path: PathBuf,
+}
+
+impl Settings {
+    /// List the `include` entries that name files which do not exist.
+    ///
+    /// A declared include that is absent is not an error — every section has a
+    /// working default — but it silently reverts that section to defaults, and
+    /// in a security tool that can mean access control is off when the operator
+    /// believes it is on. Callers use this to warn *after* logging has been
+    /// initialised, because anything logged from inside [`Settings::load`] is
+    /// discarded: loading the config is what tells the process where to log.
+    ///
+    /// Returns an empty list when there is no config file, it cannot be read,
+    /// or it declares no includes — none of which are worth warning about here.
+    pub fn missing_includes(path: Option<&Path>) -> Vec<MissingInclude> {
+        let Some(path) = path else {
+            return Vec::new();
+        };
+        let Ok(includes) = extract_includes(path) else {
+            return Vec::new();
+        };
+        includes
+            .into_iter()
+            .filter_map(|inc| {
+                let resolved = resolve_include_path(path, &inc);
+                if resolved.exists() {
+                    None
+                } else {
+                    Some(MissingInclude {
+                        include: inc,
+                        path: resolved,
+                    })
+                }
+            })
+            .collect()
     }
 }
 
@@ -1334,5 +1392,89 @@ mod tests {
         s.rules_dist.interval_secs = 0;
         s.rules_dist.require_signature = true; // with no key
         assert!(s.validate().is_ok());
+    }
+
+    // ─── Missing includes ───────────────────────────────────────────────
+
+    /// Positive: includes that exist are not reported as missing.
+    #[test]
+    fn present_includes_are_not_reported_missing() {
+        let dir = std::env::temp_dir().join("zephyr_inc_present");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.toml"), "[scan]\nmax_body_bytes = 4096\n").unwrap();
+        let main = dir.join("main.toml");
+        std::fs::write(&main, "include = [\"a.toml\"]\n").unwrap();
+
+        assert!(Settings::missing_includes(Some(&main)).is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Positive: a declared include that does not exist IS reported, with the
+    /// name as written and the path it was looked for at.
+    #[test]
+    fn absent_includes_are_reported() {
+        let dir = std::env::temp_dir().join("zephyr_inc_absent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("main.toml");
+        std::fs::write(&main, "include = [\"gone.toml\", \"also-gone.toml\"]\n").unwrap();
+
+        let missing = Settings::missing_includes(Some(&main));
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].include, "gone.toml");
+        assert!(missing[0].path.ends_with("gone.toml"));
+        assert_eq!(missing[1].include, "also-gone.toml");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Mixed: only the absent entries are reported, and the present ones are
+    /// unaffected — the caller can warn precisely about what is wrong.
+    #[test]
+    fn only_absent_includes_are_reported() {
+        let dir = std::env::temp_dir().join("zephyr_inc_mixed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.toml"), "[scan]\nmax_body_bytes = 2048\n").unwrap();
+        let main = dir.join("main.toml");
+        std::fs::write(&main, "include = [\"real.toml\", \"ghost.toml\"]\n").unwrap();
+
+        let missing = Settings::missing_includes(Some(&main));
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].include, "ghost.toml");
+
+        // And the config still loads, using defaults for the missing section.
+        let s = Settings::load(Some(&main)).unwrap();
+        assert_eq!(s.scan.max_body_bytes, 2048);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Boundary: no config path, an unreadable file and a malformed file all
+    /// yield an empty list rather than panicking — none of those is this
+    /// function's job to complain about.
+    #[test]
+    fn missing_includes_is_empty_when_it_cannot_tell() {
+        assert!(Settings::missing_includes(None).is_empty());
+        assert!(Settings::missing_includes(Some(Path::new("conf/no-such-file.toml"))).is_empty());
+
+        let dir = std::env::temp_dir().join("zephyr_inc_malformed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "this is not = valid toml [[[\n").unwrap();
+        assert!(Settings::missing_includes(Some(&bad)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Boundary: a config file with no `include` key at all reports nothing.
+    #[test]
+    fn config_without_includes_reports_nothing_missing() {
+        let dir = std::env::temp_dir().join("zephyr_inc_none");
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("main.toml");
+        std::fs::write(&main, "[scan]\nmax_body_bytes = 8192\n").unwrap();
+
+        assert!(Settings::missing_includes(Some(&main)).is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

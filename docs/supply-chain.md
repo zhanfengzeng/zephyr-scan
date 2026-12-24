@@ -55,8 +55,96 @@ added later for coverage-guided fuzzing without changing these guarantees.
 
 ## Malicious Sample Corpus
 
-`tests/test_samples/malicious/` holds adversarial fixtures exercised by the
-integration tests (XXE, entity expansion, XSLT exfiltration, script/SQL
-injection, EICAR). Each is asserted to block; benign counterparts in
-`tests/test_samples/clean/` are asserted to stay clean, guarding against false
-positives.
+`tests/test_samples/malicious/` holds adversarial fixtures (XXE, entity expansion,
+XSLT exfiltration, script/SQL injection, EICAR). Benign counterparts live in
+`tests/test_samples/clean/`.
+
+## Corpus Regression and False-Positive Baseline
+
+`tests/test_corpus_regression.rs` turns that corpus into an enforced gate rather
+than a set of individual per-sample assertions.
+
+The distinction matters. Per-sample tests are necessary but are not a regression
+gate, for two reasons:
+
+1. **A new fixture does not add an assertion.** Adding a file to
+   `tests/test_samples/` changes nothing unless someone also writes a test for
+   it, so a fixture can sit there untested indefinitely and CI stays green.
+2. **Nothing states the aggregate floor.** If detection drops from 7/7 to 5/7,
+   the tests that remain still pass.
+
+So this file walks the corpus **from disk**, not from a hard-coded list — every
+fixture that exists is asserted whether or not anyone remembered it — and pins
+the baselines as numbers:
+
+| Floor | Value | Enforced by |
+|---|---|---|
+| Malicious corpus detected | 100% (7/7) | `every_malicious_corpus_sample_blocks`, `detection_baseline_is_one_hundred_percent` |
+| Clean corpus flagged | **0%** (0/4) | `no_clean_corpus_sample_is_flagged`, `false_positive_baseline_is_zero` |
+| Corpus sizes | 7 malicious, 4 clean | pinned constants, so a shrinking corpus fails rather than improving the ratio |
+
+The corpus sizes are asserted deliberately: deleting a fixture makes the
+detection ratio trivially perfect, so the counts are pinned and a removal has to
+update the constant in the same commit, where review will see it.
+
+**The two directions are not symmetric.** A missed malicious sample is a false
+negative — the threat is delivered. A flagged clean sample is a false positive,
+and because this engine is fail-closed and sits in front of a gateway, that is
+not a line in a log: it is a legitimate clinical message being blocked from
+delivery. The FP floor is therefore **zero**, not "a small percentage", and the
+assertion names the offending file and the rules that fired so nobody has to
+bisect to find the cause.
+
+```bash
+cargo test --test test_corpus_regression
+```
+
+CI runs this as a dedicated step on both Linux and Windows.
+
+## Performance and Detection Thresholds
+
+Targets were documented and printed in `docs/benchmark.md`, but **nothing enforced
+them** — detection could regress to 60% and the benchmark script would still
+exit 0. `scripts/benchmark.py --gate` turns those targets into a gate:
+
+```bash
+# Terminal: measure, write the report, and fail if any target is breached
+python scripts/benchmark.py --url http://127.0.0.1:8080 --gate
+```
+
+| Threshold | Gate | Measured baseline |
+|---|---|---|
+| Detection rate | `>= 100%` | 100% (7/7) |
+| False-positive rate | `== 0%` | 0% (0/4) |
+| 10 MB payload p99 | `<= 2000 ms` | 94 ms |
+| 1 KB payload p99 | `<= 250 ms` | 27 ms |
+| Throughput at concurrency 50 | `>= 200 req/s` | 2820 req/s |
+| Server RSS | `<= 512 MB` | 22.3 MB |
+
+Two deliberate choices in those numbers:
+
+- **Detection and FP thresholds are exact, latency ones are loose.** A shared CI
+  runner fluctuates; a gate set near the measured baseline goes red at random,
+  and a gate people learn to ignore protects nothing. The latency numbers catch
+  regressions of *magnitude* — a rule introducing catastrophic backtracking that
+  takes 10 MB from 77 ms to 30 s — rather than 15% jitter.
+- **An unavailable measurement does not fail the gate.** RSS is only implemented
+  for Windows, so on the Linux runner it is always absent; counting that as a
+  failure would make the gate permanently red. The same applies to a missing
+  measurement row, which is reported as such rather than silently skipped.
+
+Each failure message states the measured value and the threshold, so the CI log
+alone locates the problem:
+
+```text
+✗ 检出率 85.7% 低于门槛 100.0%（漏检：eicar.txt）
+✗ 10 MB 载荷 p99 延迟 5000.0 ms 超过门槛 2000.0 ms
+```
+
+`--json <path>` additionally writes the raw measurements, thresholds and
+failures, so a run can be archived and compared against previous ones.
+
+The `performance` CI job builds the release binary, starts it, waits for
+`/health` to answer rather than sleeping a fixed interval, runs the benchmark with
+`--gate`, and uploads both the report and the JSON as artifacts (the server log
+too, on failure).

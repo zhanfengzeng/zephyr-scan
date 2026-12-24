@@ -267,6 +267,7 @@ Runs ZephyrScan (HTTP `:8080`, ICAP `:1344`) with a Redis cache, health-checked 
 | 🔌 [API Reference](docs/api.md) | Scan and management endpoints |
 | 🚀 [Deployment](docs/deployment.md) | Production setup, signature auto-update |
 | 🧪 [Testing](docs/testing.md) | Test strategy and samples |
+| 🛡️ [Supply Chain](docs/supply-chain.md) | SBOM, robustness, corpus and performance gates |
 
 ## 🛠️ Development
 

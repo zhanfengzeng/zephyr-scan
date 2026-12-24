@@ -47,6 +47,35 @@ ITERATIONS = {"1 KB": 200, "100 KB": 100, "1 MB": 30, "10 MB": 10}
 
 CONCURRENCY_LEVELS = [1, 10, 50, 100]
 
+# ---------------------------------------------------------------------------
+# 性能门槛
+# ---------------------------------------------------------------------------
+#
+# 目标值此前只写在文档和报告里，没有任何东西强制执行它们 —— 报告打印
+# "目标 >= 99%"，但回归到 60% 时脚本仍然返回 0。这些常量把目标变成门槛：
+# `--gate` 下任何一条被突破即以非零码退出，供 CI 作为门禁。
+#
+# 延迟门槛刻意比 docs/benchmark.md 中的实测基线宽松得多。CI runner 共享
+# 且性能波动很大，把门槛设在基线附近会得到一个随机变红的门禁，而人们很快
+# 就会学会忽略它。这里的数字用于捕捉**量级**的回归（例如某个规则引入了
+# 灾难性回溯，10 MB 扫描从 77 ms 变成 30 s），而不是 15% 的抖动。
+GATE = {
+    # 恶意样本必须全部检出。语料库很小，因此这里可以要求 100% 而非 99% ——
+    # 允许漏检就意味着接受一个已知缺口被放行。
+    "min_detection_rate": 100.0,
+    # 误报必须为零。引擎是 fail-closed 且位于网关位置，误报不是日志里的
+    # 警告，而是合法业务报文被拦截。
+    "max_fp_rate": 0.0,
+    # 10 MB 载荷的 p99 扫描延迟上限（毫秒）。实测基线约 94 ms。
+    "max_p99_ms_10mb": 2000.0,
+    # 1 KB 载荷的 p99 扫描延迟上限（毫秒）。实测基线约 27 ms。
+    "max_p99_ms_1kb": 250.0,
+    # 50 并发下的最小吞吐（req/s）。实测基线约 2820 req/s。
+    "min_rps_50": 200.0,
+    # 服务端 RSS 上限（MB）。目标 512 MB，CI runner 上放宽到同一数量级。
+    "max_rss_mb": 512.0,
+}
+
 
 # ---------------------------------------------------------------------------
 # 载荷生成
@@ -251,6 +280,76 @@ def bench_memory(url: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 门槛评估
+# ---------------------------------------------------------------------------
+
+def evaluate_gates(
+    latency: list[dict],
+    throughput: list[dict],
+    detection: dict,
+    memory: dict,
+) -> list[str]:
+    """对照 GATE 逐项检查，返回被突破的条目说明列表（空列表 = 全部通过）。
+
+    每个失败项都说明测得的数值和门槛值，因此 CI 的日志本身就足以定位问题，
+    不需要再去翻报告。
+    """
+    failures: list[str] = []
+
+    # 检测能力。这两项最重要：检出率下降意味着威胁被放行，误报上升意味着
+    # 合法流量被拦截 —— 两个方向都是直接的生产事故。
+    if detection["malicious_total"] == 0:
+        failures.append("恶意语料库为空 —— 检出率门槛无法评估")
+    elif detection["detection_rate"] < GATE["min_detection_rate"]:
+        missed = ", ".join(detection["missed"]) or "?"
+        failures.append(
+            f"检出率 {detection['detection_rate']:.1f}% 低于门槛 "
+            f"{GATE['min_detection_rate']:.1f}%（漏检：{missed}）"
+        )
+
+    if detection["clean_total"] == 0:
+        failures.append("良性语料库为空 —— 误报率门槛无法评估")
+    elif detection["fp_rate"] > GATE["max_fp_rate"]:
+        flagged = ", ".join(detection["flagged"]) or "?"
+        failures.append(
+            f"误报率 {detection['fp_rate']:.1f}% 高于门槛 "
+            f"{GATE['max_fp_rate']:.1f}%（误报：{flagged}）"
+        )
+
+    # 延迟。按标签查找而非按位置，因此 SIZES 的顺序变化不会静默地检查错行。
+    by_size = {row["size"]: row for row in latency}
+    for label, key in (("1 KB", "max_p99_ms_1kb"), ("10 MB", "max_p99_ms_10mb")):
+        row = by_size.get(label)
+        if row is None:
+            failures.append(f"缺少 {label} 的延迟测量 —— 门槛无法评估")
+            continue
+        limit = GATE[key]
+        if row["p99"] > limit:
+            failures.append(
+                f"{label} 载荷 p99 延迟 {row['p99']:.1f} ms 超过门槛 {limit:.1f} ms"
+            )
+
+    # 吞吐。
+    by_concurrency = {row["concurrency"]: row for row in throughput}
+    row = by_concurrency.get(50)
+    if row is None:
+        failures.append("缺少并发=50 的吞吐测量 —— 门槛无法评估")
+    elif row["rps"] < GATE["min_rps_50"]:
+        failures.append(
+            f"并发=50 吞吐 {row['rps']:.0f} req/s 低于门槛 {GATE['min_rps_50']:.0f} req/s"
+        )
+
+    # 内存。测不到时不算失败 —— 该测量只在 Windows 上实现（见 bench_memory），
+    # 在 Linux CI runner 上始终为 None，把它算作失败会让门禁永远为红。
+    if memory.get("rss_mb") is not None and memory["rss_mb"] > GATE["max_rss_mb"]:
+        failures.append(
+            f"服务端 RSS {memory['rss_mb']:.1f} MB 超过门槛 {GATE['max_rss_mb']:.1f} MB"
+        )
+
+    return failures
+
+
+# ---------------------------------------------------------------------------
 # 报告
 # ---------------------------------------------------------------------------
 
@@ -342,10 +441,21 @@ def write_report(
 
 # ---------------------------------------------------------------------------
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "benchmark.md")
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="检查性能门槛，任一项被突破即以非零码退出（供 CI 门禁使用）",
+    )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="同时把原始测量结果写入该路径（便于 CI 归档与跨次比较）",
+    )
     args = parser.parse_args()
 
     if not health(args.url):
@@ -367,6 +477,40 @@ def main() -> None:
     memory = bench_memory(args.url)
 
     write_report(args.out, latency, throughput, detection, memory)
+
+    failures = evaluate_gates(latency, throughput, detection, memory)
+
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(
+            json.dumps(
+                {
+                    "latency": latency,
+                    "throughput": throughput,
+                    "detection": detection,
+                    "memory": memory,
+                    "gates": GATE,
+                    "failures": failures,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        print(f"测量结果已写入 {args.json}")
+
+    if args.gate:
+        print("\n性能门槛：")
+        if failures:
+            for line in failures:
+                print(f"  ✗ {line}", file=sys.stderr)
+            print(
+                f"\n{len(failures)} 项门槛被突破。",
+                file=sys.stderr,
+            )
+            return 1
+        print("  ✓ 全部通过")
+
     return 0
 
 

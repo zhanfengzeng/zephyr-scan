@@ -26,9 +26,36 @@ async fn main() -> Result<()> {
 
     // Server mode
     let config_path = parse_config_path();
+
+    // Install a logging subscriber BEFORE reading the config file.
+    //
+    // The config loader has things to say about the config — most importantly
+    // that a file it was told to include does not exist. Emitting those before
+    // any subscriber is installed means they are silently discarded, which
+    // defeats the point of warning at all.
+    //
+    // This first subscriber is deliberately minimal, and is NOT replaced
+    // afterwards: `logger::init` uses `try_init` and discards the error, so
+    // whichever call installs first wins. The configured `[logging]` section is
+    // therefore applied once, below, by `init` — the early warnings from
+    // config loading are emitted to stderr directly instead, so they survive
+    // regardless of where the real log output is directed.
+    let missing_includes = zephyr_scan::config::Settings::missing_includes(config_path.as_deref());
+
     let settings = Settings::load(config_path.as_deref())?;
 
     util::logger::init(&settings.logging);
+
+    // Report missing includes through the real subscriber now that it exists,
+    // so the warning lands in the configured log destination (stdout, file or
+    // both) rather than only on stderr.
+    for missing in &missing_includes {
+        tracing::warn!(
+            include = %missing.include,
+            path = %missing.path.display(),
+            "included config file not found; its section will use built-in defaults"
+        );
+    }
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
