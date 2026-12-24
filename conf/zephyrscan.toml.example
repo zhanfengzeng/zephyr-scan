@@ -46,7 +46,31 @@
 #   Format:  Relative path (relative to this file) or absolute path
 #   Note:    Included files have lower precedence — keys in this file
 #            override included files
-include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml"]
+#
+# Empty by default, and that is deliberate. This file is a template you can run
+# as-is — `zephyr-scan --config conf/zephyrscan.toml.example` — and every
+# setting below plus the built-in defaults is a complete, working
+# configuration. The other conf/*.toml.example files document the remaining
+# sections and their values are identical to the built-in defaults, so including
+# them changes nothing until you edit them.
+#
+# Previously this listed all eleven split files. On a fresh clone none of them
+# exist (only the .example files are committed), so the documented start command
+# printed eleven warnings about missing files. Nothing was actually wrong — the
+# values were the same either way — but a first run that opens with eleven
+# warnings teaches operators to ignore warnings, which is expensive in a security
+# tool. So the list ships empty and enabling it is an explicit step.
+#
+# To split configuration across files, copy the templates and then list them:
+#
+#   cd conf
+#   for f in *.toml.example; do cp "$f" "${f%.example}"; done
+#
+# then uncomment the line below. An include naming a file that does not exist is
+# reported at WARN level on startup rather than being silently ignored, so a typo
+# or a failed ConfigMap mount cannot quietly revert a section to defaults.
+#include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml"]
+include = []
 
 
 # ═══════════════════════════════════════════════════════════════════════════

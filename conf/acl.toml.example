@@ -3,6 +3,14 @@
 # ╠═══════════════════════════════════════════════════════════════════════════╣
 # ║ Include from main config:                                                ║
 # ║   include = ["acl.toml"]                                                  ║
+# ║                                                                          ║
+# ║  Keys go DIRECTLY under [acl] — do NOT prefix them with "acl."      ║
+# ║  inside the table. `acl.enabled` under `[acl]` resolves to           ║
+# ║  `acl.acl.enabled`, which nothing reads: serde ignores the unknown    ║
+# ║  key, so access control stays OFF with no error and no warning.     ║
+# ║  This example shipped with that mistake, so following it produced   ║
+# ║  a silently unprotected deployment. tests/test_example_config.rs    ║
+# ║  now asserts every key in every example file takes effect.          ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
 
 
@@ -19,7 +27,7 @@
 #     false  — Allow all connections (development mode)
 #   Default: false
 #   Note:    Enable in production to restrict access to known clients
-acl.enabled = false
+enabled = false
 
 # IP allowlist (CIDR notation)
 #   Type:    String array
@@ -32,7 +40,7 @@ acl.enabled = false
 #     Corporate LAN:    ["192.168.1.0/24"]
 #     All IPv4:         ["0.0.0.0/0"]
 #     IPv6 localhost:   ["::1/128"]
-acl.allow_ips = []
+allow_ips = []
 
 # IP denylist (CIDR notation)
 #   Type:    String array
@@ -43,7 +51,7 @@ acl.allow_ips = []
 #   Examples:
 #     Block one IP:     ["10.0.0.1/32"]
 #     Block a subnet:   ["192.168.100.0/24"]
-acl.deny_ips = []
+deny_ips = []
 
 # API key for HTTP authentication
 #   Type:    String
@@ -54,7 +62,7 @@ acl.deny_ips = []
 #   Security: Use a strong random key (32+ characters).
 #            Set via environment variable to avoid storing in config:
 #            ZEPHYR_ACL__API_KEY=your-secret-key
-acl.api_key = ""
+api_key = ""
 
 # Require API key for /health endpoint
 #   Type:    Boolean
@@ -63,4 +71,4 @@ acl.api_key = ""
 #     false  — /health is always accessible (for load balancer health checks)
 #   Default: false
 #   Note:    Keep false if using load balancers that probe /health
-acl.require_key_for_health = false
+require_key_for_health = false

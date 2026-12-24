@@ -41,6 +41,49 @@ cp conf/zephyrscan.toml.example conf/zephyrscan.toml
 
 Config is layered — built-in defaults, TOML file, environment variables. For the full precedence rules see `docs/api.md`; for each option see `conf/zephyrscan.toml.example`.
 
+### Running with the shipped example
+
+`conf/zephyrscan.toml.example` runs as-is and cleanly, on a fresh clone, with no
+warnings:
+
+```bash
+./target/debug/zephyr-scan --config conf/zephyrscan.toml.example
+```
+
+Its `include` list ships **empty** on purpose. The split `conf/*.toml.example`
+files document the remaining sections, and their values are identical to the
+built-in defaults, so including them changes nothing until you edit them. Listing
+eleven files that are not committed (only the `.example` versions are) made the
+documented start command print eleven warnings about missing files — harmless in
+effect, but a first run that opens with eleven warnings teaches operators to
+ignore warnings.
+
+To actually split configuration across files, copy the templates and then list
+them:
+
+```bash
+cd conf && for f in *.toml.example; do cp "$f" "${f%.example}"; done
+```
+
+```toml
+# conf/zephyrscan.toml
+include = ["scan.toml", "acl.toml", "rbac.toml", "tenancy.toml", "siem.toml", "slo.toml"]
+```
+
+An include naming a file that does not exist is reported at **WARN** level on
+startup rather than being silently ignored, so a typo or a ConfigMap volume that
+failed to mount cannot quietly revert a section to built-in defaults — which for
+`acl.toml` would mean access control silently switched off.
+
+> **Write keys directly under their table.** Inside `[acl]`, the key is
+> `enabled`, **not** `acl.enabled`. Prefixing a key with its own table name
+> inside that table makes it resolve to `acl.acl.enabled`, which nothing reads;
+> serde ignores the unknown key, so the setting silently stays at its default.
+> `conf/acl.toml.example` shipped with exactly this mistake, which meant following
+> it produced a deployment with access control off and no error or warning.
+> `tests/test_example_config.rs` now asserts every key in every example file
+> actually takes effect.
+
 ### Production Checklist
 
 | Config | Recommended value | Reason |

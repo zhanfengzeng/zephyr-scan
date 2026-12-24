@@ -72,7 +72,11 @@ cargo fmt --all -- --check     # format check
 
 # Run locally
 cargo build
-./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml.example
+./target/debug/zephyr-scan.exe --config conf/zephyrscan.toml.example   # runs clean on a fresh clone
+
+# To split configuration across files, copy the templates first:
+#   cd conf && for f in *.toml.example; do cp "$f" "${f%.example}"; done
+# then set include = [...] in conf/zephyrscan.toml
 
 # CLI reporting
 ./target/debug/zephyr-scan.exe report

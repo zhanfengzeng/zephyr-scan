@@ -51,6 +51,7 @@ zephyr-scan/
     ├── test_rules.rs             # 15 rule engine integration tests
     ├── test_robustness.rs        # 7 fuzz-style no-panic robustness tests
     ├── test_corpus_regression.rs # 8 corpus regression + FP baseline tests
+    ├── test_example_config.rs    # 7 shipped-example-config tests
     ├── test_cdr.rs               # 8 CDR integration tests
     └── test_samples/              # Test samples
         ├── clean/                # Benign samples
@@ -70,7 +71,7 @@ zephyr-scan/
 
 **Measured totals (executed 2026-12-24, `cargo test --all-features`, three
 consecutive clean runs at `--test-threads=2`):** unit (lib) tests = 542;
-integration tests = 34 + 15 + 8 + 7 + 8 = 72; **614 passing, 0 failed**.
+integration tests = 34 + 15 + 8 + 7 + 8 + 7 = 79; **621 passing, 0 failed**.
 
 Nothing is pending execution. Every test in this repository has been run.
 
@@ -82,6 +83,7 @@ Nothing is pending execution. Every test in this repository has been run.
 | `tests/test_cdr.rs` | 8 | pass |
 | `tests/test_robustness.rs` | 7 | pass |
 | `tests/test_corpus_regression.rs` | 8 | pass |
+| `tests/test_example_config.rs` | 7 | pass |
 
 The 2026-12-24 run covered everything written since the previous run, in
 batches: rule distribution (24 in `rule_dist.rs`), lifecycle and the shutdown
@@ -155,6 +157,48 @@ which reports the absent entries so `main` can warn *after* logging is up.
 Confirmed: the warnings now appear, correctly including for `conf/scan.toml` on a
 fresh checkout where only the `.example` files exist.
 
+**A third defect, and the most serious of the three.** Acting on the open question
+about `conf/zephyrscan.toml.example`'s `include` list led to measuring rather than
+reasoning, and the measurement found something worse than the question itself.
+
+First, the measurement: resolving `Settings` from the documented start command
+versus a config that really includes every `conf/*.toml.example` gives **zero
+differing settings**. The example files contain exactly the built-in defaults, so
+the `include` question had no behavioural consequence at all — only eleven
+misleading warnings on a fresh clone. That is why the list now ships empty.
+
+Second, the reason the example files looked correct is the same reason a bug in
+one of them was invisible. `conf/acl.toml.example` was written as:
+
+```toml
+[acl]
+acl.enabled = false
+acl.allow_ips = []
+```
+
+Keys prefixed with their own table name *inside* that table resolve to
+`acl.acl.enabled` — a path nothing reads. Serde ignores unknown keys, so there
+was no error and no warning. Verified by following the example exactly and
+setting `enabled = true`, `allow_ips`, `api_key`: the resolved configuration was
+`acl.enabled = false`, `acl.allow_ips = []`, `acl.api_key = ""`. **An operator who
+followed the shipped example got access control silently switched off**, and the
+process started cleanly and reported ready. In a fail-closed engine that is the
+precise failure the first invariant exists to prevent, in a file whose entire
+purpose is to be copied into production.
+
+It hid because every example value equals its default: a misspelled key is
+ignored, the field falls back to the default, and the default is the value
+written in the file. "Read my setting" and "ignored my setting and defaulted to
+the same thing" are indistinguishable unless the value is changed.
+
+`conf/acl.toml.example` is corrected, and `tests/test_example_config.rs` now makes
+the class of defect impossible to reintroduce: every key in every shipped example
+file is replaced with a non-default sentinel and the exact resolved path is
+compared against the default. Verified by fault injection — restoring the old
+`acl.` prefixes makes the test fail with
+`acl.toml.example: keys silently ignored: acl.acl.enabled (written as true), …`,
+naming each wrong path.
+
 ## Test Coverage
 
 ### Unit Tests
@@ -206,6 +250,7 @@ fresh checkout where only the `.example` files exist.
 | `test_rules.rs` | 15 | Rule matching, verdict fusion, threshold configuration |
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 | `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
+| `test_example_config.rs` | 7 | Every key declared in every shipped `conf/*.toml.example` actually takes effect (each value replaced by a non-default sentinel and the resolved path compared against the default); the main example loads on its own; it declares no missing includes; every split example file loads individually; the ACL example really enables access control when followed; the include mechanism still works when used; no config file yields defaults and reports nothing missing |
 | `test_corpus_regression.rs` | 8 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary |
 
 ## Test Sample Descriptions
