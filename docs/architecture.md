@@ -45,6 +45,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 |---|---|---|
 | ICAP Service | `src/server/icap.rs` | RFC 3507 listener, RESPMOD/REQMOD/OPTIONS |
 | HTTP API | `src/server/http.rs` | Scan endpoint, health check, status query |
+| Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; fails closed at startup |
 | Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
 | Precheck | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards |
 | Format Detection | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
@@ -67,6 +68,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Cache | `src/cache/` | Multi-level result cache (Redis L1 → persistence L2), SHA-256 key generation |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering, API key authentication, constant-time comparison |
+| Metrics | `src/util/metrics.rs` | Counters, latency histogram, Prometheus exposition |
 | RBAC | `src/rbac.rs` | Role-based permissions bound to API keys |
 | Tenancy | `src/tenant.rs` | Per-tenant policy overrides and isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env var loading |
@@ -769,7 +771,42 @@ The resolved tenant and its source (`api_key` / `header` / `default`) are record
 
 ### What is not covered yet
 
-Tenant identity is available on the HTTP path. ICAP connections carry no tenant identity, so ICAP scans are attributed to the `default` tenant. Per-tenant filtering of the report database is not implemented — reports are stored together, and the tenant label is carried in the audit/SIEM stream instead. mTLS between nodes remains open; see "Rule Distribution Across a Cluster" above for how rules reach a cluster.
+Tenant identity is available on the HTTP path. ICAP connections carry no tenant identity, so ICAP scans are attributed to the `default` tenant. Per-tenant filtering of the report database is not implemented — reports are stored together, and the tenant label is carried in the audit/SIEM stream instead.
+
+Inbound TLS and mTLS **are** implemented — see "Transport Security" below. What remains open is mTLS for **outbound and node-to-node** connections: the rule-distribution HTTP client verifies the server's certificate against the system roots but presents no client certificate, and the ICAP listener is still plaintext. See "Rule Distribution Across a Cluster" above for how rules reach a cluster.
+
+## Transport Security: TLS and mTLS
+
+ACL, RBAC and tenancy answer *"who is this caller and what may they do?"*. They say nothing about the channel the question arrives on. Over plaintext HTTP an API key is transmitted in the clear and a verdict can be rewritten in flight, so `[tls]` protects the channel — off by default, because it needs certificate material a fresh clone does not have.
+
+```
+client ──TCP──> ACL check on peer address ──> bounded TLS handshake ──> hyper ──> axum Router
+                  (denied peer never            (failure logged and        (same router as
+                   reaches the handshake,        counted, connection        the plaintext path)
+                   so it costs no key            dropped)
+                   exchange)
+```
+
+### The invariant that shapes it
+
+**With `tls.enabled = true`, a certificate that cannot be loaded stops the process from starting.** There is no "try TLS, fall back to HTTP" path — and that is enforced by the types, not just by convention: the `main.rs` branch that loads the acceptor cannot reach the plaintext `axum::serve` arm, so the tempting `warn!(...)`-and-continue fallback does not compile.
+
+This is invariant 1 (fail-closed) applied to transport. Degrading to plaintext is the failure the switch exists to prevent, and it is *invisible*: every client that was working keeps working, just unencrypted.
+
+Note where the check lives. `Settings::load` does **not** verify that the certificate files exist — it only checks that the paths are present, distinct and non-empty. Existence and parseability are enforced by `tls::load_server_config`, which runs at listener startup and is fatal. This is deliberate: config is often rendered by one system and secrets provisioned by another, and a load-time existence check would break that, as well as making the shipped example configuration untestable.
+
+### mTLS
+
+Setting `client_ca_path` makes a client certificate **mandatory**. `WebPkiClientVerifier` defaults to requiring one, and `.allow_unauthenticated()` is deliberately never called — "verify the certificate if the client happens to send one" is not mutual TLS, and it is the single easiest way to ship decorative transport security. Two tests fail if that line is ever added.
+
+A certificate that is valid but signed by a CA outside the bundle is also refused, so a correct-looking certificate from the wrong issuer does not get in.
+
+### Deliberate limitations
+
+- **HTTP listener only.** ICAP stays plaintext; the process warns about it at startup when TLS is on. ICAP clients generally do not speak `icaps`, so a TLS-terminating sidecar is the answer.
+- **No certificate hot reload.** Rotation needs a restart. A partial reload — new connections get the new cert, existing ones keep the old — invites believing a rotation completed when it did not.
+- **No revocation checking.** Chain verification and validity periods are enforced; OCSP/CRL are not.
+- **Handshakes are bounded** by `handshake_timeout_ms`, so a peer that opens a socket and never sends a `ClientHello` cannot hold a connection slot.
 
 ## Cache
 

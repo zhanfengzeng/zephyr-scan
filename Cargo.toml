@@ -25,6 +25,28 @@ axum = "0.8"
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 bytes = "1"
 
+# --- inbound transport security (TLS / mTLS) ---
+# rustls and rustls-pki-types are already in the tree via reqwest's
+# `rustls-tls`, so these add no new TLS implementation — they only expose the
+# server side of the same library. PEM parsing comes from `rustls-pki-types`'
+# built-in `pem` module, so `rustls-pemfile` is not needed.
+#
+# The crypto provider is `aws-lc-rs`, NOT `ring`. `rustls::crypto::ring` was
+# deprecated in 0.23.48 for having "no support for post-quantum algorithms",
+# and rustls's own default feature set is now aws-lc-rs. Pinning the provider
+# explicitly keeps this consistent with that default instead of selecting a
+# deprecated one by hand. aws-lc-rs is already compiled in this tree, so this
+# does not add a new cryptographic stack to the build.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
+# axum::serve cannot wrap an accepted socket in TLS — its `Accept` trait has no
+# place for a bounded, fallible handshake — so the TLS accept loop drives hyper
+# directly. Both of these are already in the tree via axum; naming them directly
+# adds no new dependency, only a use of what axum already compiles.
+hyper-util = { version = "0.1", features = ["server", "service", "tokio", "http1"] }
+hyper = { version = "1", features = ["server", "http1"] }
+
 # --- serialization & configuration ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -67,7 +89,6 @@ http-body-util = "0.1"
 # --- observability ---
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
-tracing-appender = "0.2"
 flate2 = "1"
 
 # --- errors ---
@@ -83,6 +104,10 @@ anyhow = "1"
 [dev-dependencies]
 tempfile = "3"
 hyper = "1"
+# Self-signed certificates for the TLS integration tests. Only ever used to
+# generate throwaway material inside a temp dir at test time — never at runtime,
+# so the binary carries no certificate-generation code.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,164 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                ZephyrScan Inbound TLS Configuration                       ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["tls.toml"]                                                 ║
+# ║                                                                          ║
+# ║ Gives you HTTPS on the scan/management API, and optionally mutual TLS    ║
+# ║ where every client must present a certificate you issued.                ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Why this exists
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# ZephyrScan's management API can reload the rule set, change policy and read
+# scan verdicts, and it authenticates callers with an API key. Over plaintext
+# HTTP all of that — the API key included — crosses the wire in the clear, and
+# anyone on the path can rewrite a `Block` into an `Allow`.
+#
+# The `[acl]` section (IP allow/deny + API key) and `[rbac]` (per-key roles)
+# authenticate the REQUESTER. They do not protect the CHANNEL. This section
+# does the other half.
+#
+# ═══════════════════════════════════════════════════════════════════════════
+#  The one rule that governs this section
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#   With tls.enabled = true, a certificate that cannot be loaded STOPS THE
+#   PROCESS FROM STARTING. It does not fall back to plaintext.
+#
+# This is the fail-closed invariant applied to transport. The tempting
+# alternative — "log a warning and serve HTTP" — is precisely the failure the
+# switch was turned on to prevent, and it is invisible: every client that was
+# working keeps working, just unencrypted. So the process refuses instead, and
+# the error names the file it could not read.
+
+
+[tls]
+
+# Terminate TLS on the HTTP listener
+#   Type:    Boolean
+#   Values:
+#     true   — Serve HTTPS. The certificate and key below MUST load, or the
+#              process exits at startup with an error naming the file.
+#     false  — Serve plaintext HTTP (default).
+#   Default: false
+#   Note:    Off by default so a fresh clone starts with no certificate
+#            material. Turning it on is an explicit decision.
+#   Scope:   HTTP listener ONLY. The ICAP listener stays plaintext; when this
+#            is true the process logs a warning saying so, because ICAP clients
+#            (Squid and similar) generally do not speak icaps. Terminate TLS
+#            for ICAP in a sidecar, or keep it on a trusted segment.
+enabled = false
+
+# Server certificate chain
+#   Type:    String (filesystem path)
+#   Format:  PEM, leaf certificate FIRST, then any intermediates
+#   Default: "conf/tls/server.crt"
+#   Note:    The chain must be complete. Sending only the leaf works in
+#            browsers that chase AIA and fails for most API clients, so
+#            include your intermediates in this file.
+cert_path = "conf/tls/server.crt"
+
+# Server private key
+#   Type:    String (filesystem path)
+#   Format:  PEM — PKCS#8, PKCS#1 or SEC1 are all accepted
+#   Default: "conf/tls/server.key"
+#   Note:    Must match the certificate. A mismatch is reported at startup,
+#            not discovered by the first client to connect. Keep this file
+#            readable only by the service account (chmod 600).
+key_path = "conf/tls/server.key"
+
+# Client CA bundle — turns on mutual TLS
+#   Type:    String (filesystem path), OPTIONAL — omit the key to disable mTLS
+#   Format:  PEM, one or more CA certificates
+#   Default: not set (one-way TLS, no client certificate required)
+#   Meaning: When set, EVERY client must present a certificate that chains to
+#            one of these CAs, or the TLS handshake fails. This is not
+#            "verify the certificate if the client happens to send one" — a
+#            configured CA makes the certificate MANDATORY.
+#   Note:    This is authentication at the transport layer, strictly stronger
+#            than a bearer token: the client's private key never leaves the
+#            client, so there is nothing on the wire to replay. API keys in
+#            [acl] can be layered on top for authorization.
+#   Gotcha:  An empty file here is rejected at startup rather than accepted,
+#            because an empty trust store would reject every client with an
+#            opaque certificate error.
+#client_ca_path = "conf/tls/clients.crt"
+
+# Refuse TLS 1.2
+#   Type:    Boolean
+#   Default: false
+#   Meaning: By default both TLS 1.3 and TLS 1.2 are accepted. rustls implements
+#            neither the CBC-mode suites nor renegotiation that make TLS 1.2 a
+#            problem in other stacks, so allowing it is a compatibility choice
+#            rather than a security compromise. Set true when every client is
+#            known to support 1.3.
+require_tls13 = false
+
+# TLS handshake timeout
+#   Type:    Integer (milliseconds)
+#   Default: 10000
+#   Meaning: Without a bound, a client that opens a socket and never sends a
+#            ClientHello holds a connection slot indefinitely — the slow-loris
+#            variant against a TLS listener. 0 removes the bound, which is not
+#            recommended on any network you do not fully control.
+handshake_timeout_ms = 10000
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Creating certificates for a test deployment
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Self-signed, one-way TLS (development only — clients must be told to trust it):
+#
+#   mkdir -p conf/tls && cd conf/tls
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+#     -keyout server.key -out server.crt \
+#     -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+#   chmod 600 server.key
+#
+# Mutual TLS — a private CA plus one client certificate:
+#
+#   # 1. the CA
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+#     -keyout ca.key -out ca.crt -subj "/CN=ZephyrScan Client CA"
+#
+#   # 2. a client key and signing request
+#   openssl req -newkey rsa:2048 -nodes \
+#     -keyout client.key -out client.csr -subj "/CN=scan-producer"
+#
+#   # 3. sign it with the CA
+#   openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+#     -days 365 -out client.crt
+#
+#   # 4. point the server at the CA bundle and restart
+#   #    client_ca_path = "conf/tls/ca.crt"
+#
+#   # 5. call the API with the client certificate
+#   curl --cacert server.crt --cert client.crt --key client.key \
+#        https://localhost:8080/ready
+#
+# A client presenting NO certificate, or one signed by a different CA, is
+# refused during the handshake. That refusal is counted in
+# `zephyrscan_tls_handshake_failures_total` as well as logged, so a bad
+# rotation shows up on a dashboard instead of only in a log file.
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Deliberate limitations
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# * NO certificate hot reload. Rotating a certificate requires a restart.
+#   Serving a stale certificate after an operator replaced the file would be
+#   worse than refusing to, and a partial reload — new connections get the new
+#   cert while existing ones keep the old — invites believing a rotation
+#   completed when some connections still use the old key.
+#
+# * NO revocation checking (OCSP / CRL). Certificate validity periods and chain
+#   verification ARE enforced; revocation is not. Use short-lived client
+#   certificates if you need prompt revocation.
+#
+# * NO TLS on the ICAP listener (see `enabled` above).

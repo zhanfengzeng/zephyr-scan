@@ -24,7 +24,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **Speaks your protocols** — native ICAP (RFC 3507) and HTTP, no proxy software required
 - **Understands documents** — parses XML, HL7, and JSON to catch injection, entity attacks, and structural abuse that byte-matching misses
 - **Understands binaries too** — PE/ELF structure, archives, Office macros, PDF threats
-- **Never fails open** — errors, timeouts, and uncertainty all block
+- **Never fails open** — errors, timeouts, and uncertainty all block, including at the TLS layer: a configured certificate that will not load stops the process instead of serving plaintext
 - **Can clean, not just block** — optional CDR rebuilds a document without its active content, and only delivers it once a full re-scan proves it clean
 
 ## ✨ Highlights
@@ -41,6 +41,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **👥 Multi-tenant and role-scoped** — per-tenant policies with per-tenant caches, and admin/operator/scanner/readonly roles on API keys
 - **🔄 Clean rolling upgrades** — separate readiness probe, drain delay and a grace cap, so a deploy does not drop in-flight scans
 - **🚢 Fleet-wide rule distribution** — signed, digest-verified rule bundles with replay protection, installed atomically; a bundle that fails any check is refused and the running rules stay untouched
+- **🔐 TLS and mutual TLS** — HTTPS on the API with optional client certificates, so the key that can rewrite your rules does not travel in the clear
 
 ## 🧬 Detection Layers
 
@@ -241,7 +242,8 @@ conf/
 ├── slo.toml           # SLO alerting
 ├── rbac.toml          # Role-based access control
 ├── tenancy.toml       # Multi-tenant policy isolation
-└── rules_dist.toml    # Cluster rule distribution
+├── rules_dist.toml    # Cluster rule distribution
+└── tls.toml           # Inbound TLS / mTLS
 ```
 
 Precedence: included < main file < environment variables.

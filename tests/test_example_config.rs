@@ -127,6 +127,28 @@ struct Declared {
     replacement: String,
 }
 
+/// A replacement value for one key, guaranteed to differ from the default.
+///
+/// The sentinel is derived from the key name rather than being one shared
+/// constant, and that matters for more than tidiness. A shared `"SENTINEL_XYZ"`
+/// is a legal value for each key individually but can produce a configuration
+/// that is invalid *as a set*: `tls.toml.example` declares both `cert_path` and
+/// `key_path`, and replacing both with the same string trips the validation
+/// rule that the certificate chain and the private key must be separate files.
+/// The example then appeared broken when it was not, and — worse — the check
+/// that both keys were actually being *read* could not run at all.
+///
+/// A per-key sentinel keeps every key distinct, so a load failure here is a
+/// real defect in the example rather than an artefact of the test's own
+/// rewriting.
+fn sentinel_for(path: &str, value: &str) -> String {
+    if value.starts_with('"') {
+        format!("\"SENTINEL_{}\"", path.replace(['.', '-'], "_"))
+    } else {
+        value.to_string()
+    }
+}
+
 /// Rewrite an example file so every declared key holds a non-default value,
 /// returning the rewritten text and the keys that were changed.
 fn sentinelised(raw: &str) -> (String, Vec<Declared>) {
@@ -175,13 +197,13 @@ fn sentinelised(raw: &str) -> (String, Vec<Declared>) {
         let replacement = if is_enum_key(&key) {
             value.clone() // enums cannot take a sentinel; verified by loading
         } else if value.starts_with('"') {
-            "\"SENTINEL_XYZ\"".to_string()
+            sentinel_for(&path, &value)
         } else if value == "true" {
             "false".to_string()
         } else if value == "false" {
             "true".to_string()
         } else if value.starts_with('[') {
-            "[\"SENTINEL_XYZ\"]".to_string()
+            format!("[\"SENTINEL_{}\"]", path.replace(['.', '-'], "_"))
         } else if let Ok(n) = value.parse::<i64>() {
             (n + 7).to_string()
         } else if let Ok(f) = value.parse::<f64>() {

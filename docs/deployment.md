@@ -101,6 +101,59 @@ failed to mount cannot quietly revert a section to built-in defaults — which f
 | `tenancy.trust_tenant_header` | `false` unless a proxy you control sets it | A caller-chosen tenant is an escalation vector |
 | `rules_dist.require_signature` | `true` whenever `rules_dist.enabled` | Rule distribution is a detection-disablement channel; unsigned bundles can be replaced by anyone who can write to the source |
 | `rules_dist.allow_downgrade` | `false` | Refusing an older bundle is what makes a replay of a known-weak rule set detectable |
+| `tls.enabled` | `true` whenever the API is reachable beyond loopback | API keys and verdicts cross the wire in the clear otherwise, and anyone on the path can rewrite a `Block` into an `Allow` |
+| `tls.client_ca_path` | set it if you can issue client certificates | mTLS authenticates at the transport layer — stronger than a bearer token, nothing on the wire to replay |
+
+### Enabling TLS and mutual TLS
+
+TLS is **off by default** and must be enabled deliberately, because it needs
+certificate material that a fresh clone does not have.
+
+```bash
+mkdir -p conf/tls && cd conf/tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout server.key -out server.crt \
+  -subj "/CN=zephyrscan.internal" \
+  -addext "subjectAltName=DNS:zephyrscan.internal,IP:10.0.0.5"
+chmod 600 server.key
+```
+
+```toml
+# conf/tls.toml
+[tls]
+enabled = true
+cert_path = "conf/tls/server.crt"
+key_path  = "conf/tls/server.key"
+```
+
+Then include `tls.toml` from the main config and restart. The startup log line
+tells you which mode is in force:
+
+```json
+{"level":"INFO","message":"HTTPS listener bound","chain_len":1,"client_cas":0,"mutual":false}
+```
+
+**A certificate that cannot be loaded stops the process from starting.** It
+never degrades to plaintext — an operator who set this switch asked for an
+encrypted listener, and starting without one would be invisible, because every
+existing client would keep working. See
+[Transport Security](api.md#transport-security-tls--mtls) in the API reference
+for the full behaviour, including mutual TLS and the ICAP limitation.
+
+For mutual TLS, point `client_ca_path` at the CA that signs your clients. A
+configured CA makes a client certificate **mandatory** — a client presenting
+none, or presenting a valid certificate from a different CA, fails the
+handshake. Rejected handshakes are counted in
+`zephyrscan_tls_handshake_failures_total`.
+
+Two things to plan for:
+
+* **Rotation requires a restart.** There is no certificate hot reload, so rotate
+  certificates before they expire, or put a TLS-terminating proxy in front and
+  keep ZephyrScan on loopback.
+* **ICAP stays plaintext.** Terminate TLS for ICAP in a sidecar, or keep that
+  listener on a trusted segment. The process warns about this at startup when
+  `tls.enabled = true`.
 
 ### Enabling CDR (content disarm and reconstruction)
 

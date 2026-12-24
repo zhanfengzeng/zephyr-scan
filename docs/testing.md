@@ -69,30 +69,38 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals (executed 2026-12-24, `cargo test -j1`, with
-`RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
-unit (lib) tests = 558; integration tests = 34 + 15 + 8 + 7 + 11 + 7 = 82;
-**640 passing, 0 failed**.
+**Measured totals (executed 2026-12-24, `cargo test -j1 -- --test-threads=2`,
+with `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
+unit (lib) tests = 577; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 = 91;
+**668 passing, 0 failed**.
 
 Nothing is pending execution. Every test in this repository has been run.
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 558 | pass |
+| Unit (lib) | 577 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
 | `tests/test_robustness.rs` | 7 | pass |
 | `tests/test_corpus_regression.rs` | 11 | pass |
 | `tests/test_example_config.rs` | 7 | pass |
+| `tests/test_tls.rs` | 9 | pass |
 
 The 2026-12-24 run covered everything written since the previous run, in
 batches: rule distribution (24 in `rule_dist.rs`), lifecycle and the shutdown
-grace clock (11 in `lifecycle.rs`), config validation and missing includes (36
-in `config/mod.rs`), the rolling-upgrade HTTP probes (54 in `http.rs`), and the
-corpus regression gate (8). No test was flaky across three consecutive runs,
-despite several modules touching process-global state — each such test uses a
-local instance where one exists.
+grace clock (11 in `lifecycle.rs`), config validation and missing includes (40
+in `config/mod.rs`), the rolling-upgrade HTTP probes (53 in `http.rs`), the
+corpus regression gate (11), the example-configuration sentinels (7), and
+inbound TLS — 19 unit tests in `server/tls.rs` plus 9 end-to-end tests in
+`tests/test_tls.rs`. No test was flaky across consecutive runs, despite several
+modules touching process-global state — each such test uses a local instance
+where one exists.
+
+Inbound TLS is the only feature in this repository whose tests open real
+listening sockets. They bind `127.0.0.1:0` so they never collide, and each
+mint its own throwaway certificate authority in a temp directory, so they are
+independent of the machine and of each other.
 
 **One assertion was faulty and was corrected during this run.**
 `pipeline::rule_dist::tests::tampered_file_is_rejected` rewrote a rule file
@@ -302,7 +310,7 @@ assertions, so the bound now fails the build rather than a test.
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
-| `metrics.rs` | 4 | Counter recording, Prometheus render, empty registry, latency buckets |
+| `metrics.rs` | 5 | Counter recording, Prometheus render, empty registry, latency buckets, TLS handshake-failure counter and its exposition line |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
 | `lifecycle.rs` | 11 | Normal state transitions, ready cannot override a requested drain, drain idempotence, drain after stop is a no-op, stopped is terminal, in-flight guard counting, stable state identifiers, unknown stored state decodes safely, `wait_for_drain` resolves once draining, resolves immediately when already draining, and **stays pending while merely serving** (the regression guard for the shutdown grace clock) |
 | `siem.rs` | 12 | CEF/LEEF/syslog rendering, format selection, field-injection escaping on both CEF and syslog, severity mapping, disabled switch, severity floor, empty rule ids, missing sender no-op, metadata-only event shape |
@@ -312,6 +320,7 @@ assertions, so the bound now fails the build rather than a test.
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
 | `http.rs` | 53 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header, readiness decision across all four lifecycle states, require_rules gating, corpus reason precedence, /ready body/status consistency, /health stays 200 while not ready, /ready exempt from RBAC and require_tenant |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
+| `server/tls.rs` | 19 | Off by default, disabled section ignores its own fields, enabled-without-cert and enabled-without-key rejected, cert and key must differ, empty `client_ca_path` rejected rather than read as "mTLS off", zero handshake timeout means unbounded, mode summary names the CA without leaking material, missing certificate names the path, empty/non-PEM certificate rejected distinctly, empty CA bundle named explicitly; and against real `rcgen` certificates: a valid pair loads and reports its chain length, a client CA turns on mTLS, a mismatched key is refused, a certificate file used as the key is reported as a missing key, disabled TLS never touches the files, `require_tls13` still loads, a full chain reports every certificate |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |
 
 ### Integration Tests
@@ -323,6 +332,7 @@ assertions, so the bound now fails the build rather than a test.
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 | `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
 | `test_example_config.rs` | 7 | Every key declared in every shipped `conf/*.toml.example` actually takes effect (each value replaced by a non-default sentinel and the resolved path compared against the default); the main example loads on its own; it declares no missing includes; every split example file loads individually; the ACL example really enables access control when followed; the include mechanism still works when used; no config file yields defaults and reports nothing missing |
+| `test_tls.rs` | 9 | Inbound TLS end to end over a real socket against the real router: a TLS client gets a real HTTP response; under mTLS a client with a certificate from the configured CA is accepted; a client that does not trust the CA is refused; **an mTLS listener refuses a client presenting no certificate**; **an mTLS listener refuses a valid certificate signed by an untrusted CA**; a plaintext client gets no plaintext 200 from the TLS port; the plaintext listener still works with TLS off (the shipped default); a silent client is dropped when the handshake bound expires and increments `zephyrscan_tls_handshake_failures_total`; mTLS with TLS 1.3 required still serves a conforming client |
 | `test_corpus_regression.rs` | 11 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary; **the shipped defaults add no false positives on a battery of realistic benign content**; an encoded threat is caught by default; turning decode off loses that detection |
 
 ## Test Sample Descriptions
@@ -371,6 +381,31 @@ cargo test --test test_rules
 # With output
 cargo test -- --nocapture
 ```
+
+## Verify a new test can actually fail
+
+A test that has never been seen to fail is not evidence. For every guard added
+to this project, the behaviour it protects has been deliberately broken and the
+test confirmed to catch it. Recent examples, and what each injection proved:
+
+| Guard | Fault injected | Result |
+|---|---|---|
+| `test_example_config::every_example_config_key_takes_effect` | `acl.enabled = false` nested inside `[acl]` — the original shipped bug | Failed: `keys silently ignored: acl.acl.enabled` |
+| Same test, `tls.toml.example` | `tls.enabled = false` nested inside `[tls]` | Failed: `keys silently ignored: tls.tls.enabled` |
+| `test_tls::an_mtls_listener_refuses_a_client_with_no_certificate` | Added `.allow_unauthenticated()` to the client-cert verifier — "mTLS" that verifies a certificate only if offered | Failed immediately |
+| `test_tls::a_silent_client_is_dropped_when_the_handshake_times_out` | Removed the handshake bound | Failed after 5s instead of ~0.3s |
+| TLS startup must not degrade to plaintext | Deleted the `return Err(...)` in `main.rs` | **Did not compile** — the fallback cannot be written without breaking the types |
+| `test_corpus_regression::enabling_ioc_and_decode_adds_no_false_positives` | Lowered `decode_min_run` to 1 | **Passed** — the injection was wrong, every run in the battery already exceeded the threshold |
+| Same test | base64-encoded a script tag | **Passed** — already flagged by the entropy heuristic, so not a *new* false positive |
+| Same test | URL-encoded a script tag | Failed: benign sample reported `Malicious` via `decoder.active.script_tag` |
+
+The last three are the reason this practice matters. Two of my own attempts to
+break that test passed, and had I taken the green run at face value I would have
+shipped a guard I believed in and had never exercised.
+
+When an injection does not produce a failure, the conclusion is **not** "the test
+is robust" — it is either that the test is weak, or that the fault you injected
+was not the fault you thought. Establish which before moving on.
 
 ## Test Authoring Guidelines
 

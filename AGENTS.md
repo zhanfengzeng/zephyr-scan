@@ -44,6 +44,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Cache | `src/cache/` | Redis (L1) → Persistence (L2) → Engine (L3) |
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication, constant-time key compare |
+| Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; refuses to start rather than serve plaintext |
 | RBAC | `src/rbac.rs` | Role-based permissions per API key |
 | Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
@@ -58,6 +59,7 @@ Rule distribution is a **detection-disablement channel**: whoever can write to t
 2. **No payload bytes in logs** — Only identifiers, sizes, verdicts, rule IDs are logged.
 3. **Parser is non-validating** — Never resolves external entities, never fetches remote schemas.
 4. **Resource limits** — `max_body_bytes`, `MAX_NODES = 200_000`, `MAX_DEPTH = 128`.
+5. **Transport security fails closed** — with `tls.enabled = true`, an unloadable certificate stops the process from starting. Never add a plaintext fallback.
 
 ## Development Commands
 
@@ -106,7 +108,8 @@ conf/
 ├── slo.toml.example          ← SLO alerting
 ├── rbac.toml.example         ← Role-based access control
 ├── tenancy.toml.example      ← Multi-tenant policy isolation
-└── rules_dist.toml.example   ← Cluster rule distribution
+├── rules_dist.toml.example   ← Cluster rule distribution
+└── tls.toml.example          ← Inbound TLS / mTLS
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

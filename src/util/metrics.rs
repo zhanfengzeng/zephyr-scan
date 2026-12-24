@@ -46,6 +46,13 @@ pub struct Metrics {
     action_block: AtomicU64,
     shadowed: AtomicU64,
     cache_hits: AtomicU64,
+    /// TLS handshakes that failed, on any listener.
+    ///
+    /// Counted separately from scans because a failed handshake never becomes a
+    /// scan: it is the only signal an operator has that a client certificate was
+    /// rejected, and without a counter that event exists only as a log line
+    /// nobody greps.
+    tls_handshake_failures: AtomicU64,
     /// Per-bucket cumulative latency counts (non-cumulative; render sums).
     latency_buckets: [AtomicU64; LATENCY_BUCKETS_MS.len()],
     latency_sum_ms: AtomicU64,
@@ -66,6 +73,7 @@ impl Default for Metrics {
             action_block: AtomicU64::new(0),
             shadowed: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            tls_handshake_failures: AtomicU64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ms: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
@@ -120,6 +128,20 @@ impl Metrics {
     /// Cache hits recorded (for tests).
     pub fn cache_hits(&self) -> u64 {
         self.cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Record a failed TLS handshake.
+    ///
+    /// On an mTLS listener this is what a rejected client certificate looks
+    /// like, so it is worth a counter rather than only a log line: a spike here
+    /// is either a rotation gone wrong or someone probing the listener.
+    pub fn record_tls_handshake_failure(&self) {
+        self.tls_handshake_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// TLS handshakes that have failed (for tests).
+    pub fn tls_handshake_failures(&self) -> u64 {
+        self.tls_handshake_failures.load(Ordering::Relaxed)
     }
 
     /// Verdict count for a given verdict (for tests).
@@ -194,6 +216,18 @@ impl Metrics {
             "zephyrscan_cache_hits_total",
             &[],
             self.cache_hits.load(Ordering::Relaxed),
+        );
+
+        out.push_str(
+            "# HELP zephyrscan_tls_handshake_failures_total TLS handshakes that failed \
+             (includes client certificates rejected under mTLS).\n",
+        );
+        out.push_str("# TYPE zephyrscan_tls_handshake_failures_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_tls_handshake_failures_total",
+            &[],
+            self.tls_handshake_failures.load(Ordering::Relaxed),
         );
 
         // Latency histogram (cumulative buckets + sum + count).

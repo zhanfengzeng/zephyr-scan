@@ -286,6 +286,18 @@ async fn main() -> Result<()> {
     // ICAP runs as a background task; if it dies the process keeps serving
     // HTTP but the failure is logged loudly. It is given a shutdown channel so
     // in-flight ICAP scans finish rather than being cut off mid-response.
+    //
+    // The ICAP listener is always plaintext — see `server::tls`. When the
+    // operator has asked for TLS on the HTTP API, that asymmetry is worth one
+    // loud line rather than being left for them to discover in a packet capture.
+    if settings.tls.enabled {
+        tracing::warn!(
+            addr = %settings.server.icap_addr,
+            "ICAP listener is plaintext even though tls.enabled is true; ICAP clients \
+             (Squid and similar) do not generally speak icaps, so terminate TLS for ICAP \
+             in a sidecar or on a trusted network segment"
+        );
+    }
     let (icap_shutdown_tx, icap_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let icap_addr = settings.server.icap_addr.clone();
     let icap_state = state.clone();
@@ -301,10 +313,48 @@ async fn main() -> Result<()> {
 
     // HTTP API.
     let listener = tokio::net::TcpListener::bind(&settings.server.http_addr).await?;
-    tracing::info!(addr = %settings.server.http_addr, "HTTP listener bound");
-
-    let app = http::router(state);
     let lifecycle = util::lifecycle::global();
+
+    // Inbound TLS. Loaded BEFORE the listener is declared ready, and fatally:
+    // if `tls.enabled` is true and the certificate cannot be read, the process
+    // must not come up serving plaintext. An operator who set that switch asked
+    // for an encrypted listener, and quietly handing them an unencrypted one is
+    // the exact failure the switch exists to prevent — invisible, too, because
+    // every existing client would keep working.
+    let tls_acceptor = if settings.tls.enabled {
+        let (acceptor, loaded) = match zephyr_scan::server::tls::TlsAcceptor::from_config(
+            &settings.tls,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    cert = %settings.tls.cert_path.display(),
+                    key = %settings.tls.key_path.display(),
+                    "TLS is enabled but its certificate material could not be loaded; refusing to \
+                     start rather than serving plaintext"
+                );
+                return Err(zephyr_scan::Error::Other(anyhow::anyhow!(
+                    "tls.enabled is true but the TLS configuration could not be loaded: {err}"
+                )));
+            }
+        };
+        tracing::info!(
+            addr = %settings.server.http_addr,
+            chain_len = loaded.chain_len,
+            client_cas = loaded.client_cas,
+            mutual = loaded.mutual,
+            require_tls13 = settings.tls.require_tls13,
+            handshake_timeout_ms = settings.tls.handshake_timeout_ms,
+            "HTTPS listener bound"
+        );
+        Some(acceptor)
+    } else {
+        tracing::info!(addr = %settings.server.http_addr, "HTTP listener bound (plaintext)");
+        None
+    };
+
+    let app = http::router(state.clone());
 
     // Everything is bound and configured — this instance can take traffic.
     lifecycle.mark_ready();
@@ -345,11 +395,32 @@ async fn main() -> Result<()> {
         });
     }
 
-    let mut serve = std::pin::pin!(axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
-        .into_future());
+    // The plaintext and TLS listeners need different servers — `axum::serve`
+    // versus the hand-written TLS accept loop — but they must share the drain
+    // sequence exactly, so both are turned into one future here and everything
+    // below is common. `Box::pin` is what lets the two arms have different
+    // concrete types.
+    let serve_future: std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+    > = match tls_acceptor {
+        Some(acceptor) => Box::pin(zephyr_scan::server::tls::serve_tls(
+            listener,
+            acceptor,
+            app,
+            state,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )),
+        None => Box::pin(
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .into_future(),
+        ),
+    };
+    let mut serve = serve_future;
 
     // 4. Bound the drain so one stuck scan cannot hang the process until the
     //    orchestrator sends SIGKILL.

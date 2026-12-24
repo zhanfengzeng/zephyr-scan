@@ -44,6 +44,8 @@ pub struct Settings {
     pub tenancy: crate::tenant::TenantConfig,
     #[serde(default)]
     pub rules_dist: crate::pipeline::rule_dist::RuleDistConfig,
+    #[serde(default)]
+    pub tls: crate::server::tls::TlsConfig,
 }
 
 /// Network listener settings.
@@ -768,6 +770,11 @@ impl Settings {
                 "server.max_concurrency must be greater than 0"
             )));
         }
+        // Inbound TLS. Only the checks that need no filesystem access live here;
+        // whether the certificate files actually exist is enforced at listener
+        // startup, where failing is fatal. See `server::tls::TlsConfig::validate`
+        // for why the existence check is deliberately not at load time.
+        self.tls.validate()?;
         if self.siem.enabled && self.siem.addr.trim().is_empty() {
             return Err(crate::Error::Other(anyhow::anyhow!(
                 "siem.addr must be set when siem.enabled is true"
@@ -907,6 +914,9 @@ impl Settings {
         }
         if raw.get_table("rules_dist").is_err() {
             self.rules_dist = crate::pipeline::rule_dist::RuleDistConfig::default();
+        }
+        if raw.get_table("tls").is_err() {
+            self.tls = crate::server::tls::TlsConfig::default();
         }
     }
 }

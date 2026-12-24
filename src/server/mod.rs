@@ -3,6 +3,7 @@
 pub mod http;
 pub mod icap;
 pub mod tasks;
+pub mod tls;
 
 use std::sync::Arc;
 

@@ -575,6 +575,90 @@ Scan and CDR responses carry the resolved tenant:
 Requests are refused with `403` when `tenancy.require_tenant = true` and no
 tenant resolves, or when the resolved tenant is configured `enabled = false`.
 
+## Transport Security (TLS / mTLS)
+
+The three layers above authenticate the **requester**. They do not protect the
+**channel**: over plaintext HTTP the API key travels in the clear, and anything
+on the path can rewrite a `Block` verdict into an `Allow`. The `[tls]` section
+protects the channel, and is **off by default** so a fresh clone starts with no
+certificate material.
+
+```toml
+# conf/tls.toml
+[tls]
+enabled = true
+cert_path = "conf/tls/server.crt"   # PEM, leaf first, then intermediates
+key_path  = "conf/tls/server.key"   # PEM; PKCS#8, PKCS#1 or SEC1
+# client_ca_path = "conf/tls/clients.crt"   # setting this turns on mTLS
+```
+
+With `enabled = true` the HTTP listener serves HTTPS on `server.http_addr`. There
+is no separate port and no fallback: the listener is either TLS or it is not,
+decided once at startup.
+
+### Fail-closed startup
+
+**If `tls.enabled = true` and the certificate cannot be loaded, the process
+exits with a non-zero status. It does not start in plaintext.**
+
+```
+ERROR TLS is enabled but its certificate material could not be loaded; refusing
+      to start rather than serving plaintext
+      error="cannot read TLS certificate chain conf/tls/server.crt: ... (os error 2)"
+Error: Other(tls.enabled is true but the TLS configuration could not be loaded: ...)
+```
+
+This is the fail-closed invariant applied to transport. Degrading to plaintext
+would be exactly the failure the switch was set to prevent, and it would be
+invisible: every client that was working would keep working, just unencrypted.
+The error names the file so the fix is obvious.
+
+Failure is at *startup*, not at config load. `Settings::load` still succeeds for
+a config that describes certificates not yet provisioned, which is what lets a
+deployment render config and secrets separately.
+
+### Mutual TLS
+
+Setting `client_ca_path` makes a client certificate **mandatory**:
+
+```bash
+curl --cacert server.crt --cert client.crt --key client.key \
+     https://localhost:8080/api/v1/status
+```
+
+This is transport-layer authentication, strictly stronger than a bearer token —
+the client's private key never leaves the client, so there is nothing on the
+wire to replay. API keys and RBAC still apply on top, for authorization.
+
+Three things are worth being explicit about:
+
+| Client | Result |
+|---|---|
+| No certificate | **Handshake fails.** A configured CA means *required*, not *verified if offered* |
+| Certificate from a CA not in the bundle | **Handshake fails.** A valid certificate that is simply not yours is not accepted |
+| Certificate from the configured CA | Accepted, then ACL/RBAC run as usual |
+
+A rejected handshake is logged **and** counted in
+`zephyrscan_tls_handshake_failures_total`, so a bad certificate rotation shows
+up on a dashboard rather than only in a log file.
+
+### Scope and limitations
+
+* **HTTP only.** The ICAP listener stays plaintext. When `tls.enabled = true`
+  the process logs a warning naming `server.icap_addr`, because ICAP clients
+  (Squid and similar) generally do not speak `icaps`. Terminate TLS for ICAP in
+  a sidecar, or keep it on a trusted segment.
+* **No certificate hot reload.** Rotation requires a restart — serving a stale
+  certificate after the file changed would be worse, and a partial reload
+  invites believing a rotation completed when some connections still use the old
+  key.
+* **No revocation checking.** Validity periods and chain verification are
+  enforced; OCSP/CRL are not. Use short-lived client certificates for prompt
+  revocation.
+* **Handshakes are bounded** by `handshake_timeout_ms` (default 10s), so a
+  client that opens a socket and never sends a `ClientHello` is dropped rather
+  than holding a connection slot.
+
 ## ICAP
 
 ZephyrScan implements RFC 3507 on `server.icap_addr` (default `1344`).
