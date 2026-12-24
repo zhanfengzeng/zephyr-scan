@@ -22,6 +22,7 @@ pub mod llm;
 pub mod parser;
 pub mod pdf;
 pub mod precheck;
+pub mod rule_dist;
 pub mod rules;
 pub mod sandbox;
 pub mod unpack;

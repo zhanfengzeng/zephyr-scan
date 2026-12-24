@@ -42,6 +42,8 @@ pub struct Settings {
     pub rbac: crate::rbac::RbacConfig,
     #[serde(default)]
     pub tenancy: crate::tenant::TenantConfig,
+    #[serde(default)]
+    pub rules_dist: crate::pipeline::rule_dist::RuleDistConfig,
 }
 
 /// Network listener settings.
@@ -810,6 +812,53 @@ impl Settings {
                 }
             }
         }
+        if self.rules_dist.enabled {
+            let rd = &self.rules_dist;
+            if rd.interval_secs == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rules_dist.interval_secs must be greater than 0 when rules_dist.enabled is true"
+                )));
+            }
+            if rd.max_files == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rules_dist.max_files must be greater than 0 when rules_dist.enabled is true"
+                )));
+            }
+            if rd.max_total_bytes == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rules_dist.max_total_bytes must be greater than 0 when rules_dist.enabled is true"
+                )));
+            }
+            match rd.source {
+                crate::pipeline::rule_dist::RuleDistSource::Dir => {
+                    if rd.dir.as_os_str().is_empty() {
+                        return Err(crate::Error::Other(anyhow::anyhow!(
+                            "rules_dist.dir must be set when rules_dist.source = \"dir\""
+                        )));
+                    }
+                }
+                crate::pipeline::rule_dist::RuleDistSource::Http => {
+                    if !rd.url.starts_with("http://") && !rd.url.starts_with("https://") {
+                        return Err(crate::Error::Other(anyhow::anyhow!(
+                            "rules_dist.url must be an http(s) URL when rules_dist.source = \"http\""
+                        )));
+                    }
+                    // Rule distribution is a detection-disablement channel:
+                    // over plaintext HTTP anyone on the path can replace the
+                    // fleet's rules, so a signature is mandatory there.
+                    if rd.url.starts_with("http://") && !rd.require_signature {
+                        return Err(crate::Error::Other(anyhow::anyhow!(
+                            "rules_dist over plain http:// requires require_signature = true"
+                        )));
+                    }
+                }
+            }
+            if rd.require_signature && rd.signing_key.is_empty() {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rules_dist.require_signature is true but rules_dist.signing_key is empty"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -851,6 +900,9 @@ impl Settings {
         }
         if raw.get_table("tenancy").is_err() {
             self.tenancy = crate::tenant::TenantConfig::default();
+        }
+        if raw.get_table("rules_dist").is_err() {
+            self.rules_dist = crate::pipeline::rule_dist::RuleDistConfig::default();
         }
     }
 }
@@ -1194,5 +1246,93 @@ mod tests {
         let main = Path::new("/etc/zephyr/main.toml");
         let resolved = resolve_include_path(main, "/etc/other/cache.toml");
         assert_eq!(resolved, PathBuf::from("/etc/other/cache.toml"));
+    }
+
+    // ─── Rule distribution ──────────────────────────────────────────────
+
+    /// Switch: rule distribution is off by default — it replaces the active
+    /// rule set fleet-wide, so it must be opted into deliberately.
+    #[test]
+    fn rules_dist_is_disabled_by_default() {
+        let s = Settings::default();
+        assert!(!s.rules_dist.enabled);
+        assert!(
+            !s.rules_dist.allow_downgrade,
+            "replay protection must be on by default"
+        );
+        assert!(s.rules_dist.max_files > 0);
+        assert!(s.rules_dist.max_total_bytes > 0);
+        assert!(s.validate().is_ok());
+    }
+
+    /// Negative: distribution enabled with a zero poll interval is rejected
+    /// rather than spinning in a tight loop.
+    #[test]
+    fn rules_dist_zero_interval_is_rejected() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = true;
+        s.rules_dist.interval_secs = 0;
+        assert!(s.validate().is_err());
+    }
+
+    /// Negative: plain http:// distribution without a signature is rejected.
+    /// Rule distribution is a detection-disablement channel, so over
+    /// plaintext HTTP the fleet's rules could otherwise be replaced in transit.
+    #[test]
+    fn rules_dist_plain_http_without_signature_is_rejected() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = true;
+        s.rules_dist.source = crate::pipeline::rule_dist::RuleDistSource::Http;
+        s.rules_dist.url = "http://rules.internal/bundle.tar.gz".into();
+        s.rules_dist.require_signature = false;
+        assert!(
+            s.validate().is_err(),
+            "plain http:// must require a signature"
+        );
+    }
+
+    /// Positive: the same plain http:// URL is accepted once a signature is
+    /// required and a key is configured.
+    #[test]
+    fn rules_dist_plain_http_with_signature_is_accepted() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = true;
+        s.rules_dist.source = crate::pipeline::rule_dist::RuleDistSource::Http;
+        s.rules_dist.url = "http://rules.internal/bundle.tar.gz".into();
+        s.rules_dist.require_signature = true;
+        s.rules_dist.signing_key = "k".into();
+        assert!(s.validate().is_ok());
+    }
+
+    /// Negative: require_signature without a signing key could never succeed,
+    /// so it is a configuration error rather than a runtime rejection loop.
+    #[test]
+    fn rules_dist_require_signature_without_key_is_rejected() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = true;
+        s.rules_dist.require_signature = true;
+        s.rules_dist.signing_key = String::new();
+        assert!(s.validate().is_err());
+    }
+
+    /// Negative: an http source with a non-http URL is rejected up front.
+    #[test]
+    fn rules_dist_http_source_needs_http_url() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = true;
+        s.rules_dist.source = crate::pipeline::rule_dist::RuleDistSource::Http;
+        s.rules_dist.url = "ftp://rules.internal/bundle.tar.gz".into();
+        assert!(s.validate().is_err());
+    }
+
+    /// Boundary: a disabled distribution section is never validated, so an
+    /// unusable directory or URL does not block startup when it is off.
+    #[test]
+    fn rules_dist_disabled_is_not_validated() {
+        let mut s = Settings::default();
+        s.rules_dist.enabled = false;
+        s.rules_dist.interval_secs = 0;
+        s.rules_dist.require_signature = true; // with no key
+        assert!(s.validate().is_ok());
     }
 }

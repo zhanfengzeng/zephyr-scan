@@ -17,7 +17,8 @@
 # ║   ├── siem.toml.example          ← SIEM export (CEF / LEEF / Syslog)     ║
 # ║   ├── slo.toml.example           ← SLO alerting                         ║
 # ║   ├── rbac.toml.example          ← Role-based access control            ║
-# ║   └── tenancy.toml.example       ← Multi-tenant policy isolation        ║
+# ║   ├── tenancy.toml.example       ← Multi-tenant policy isolation        ║
+# ║   └── rules_dist.toml.example    ← Cluster rule distribution             ║
 # ║                                                                          ║
 # ║ Usage:                                                                   ║
 # ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                    ║
@@ -31,6 +32,7 @@
 # ║   cp conf/slo.toml.example        conf/slo.toml                           ║
 # ║   cp conf/rbac.toml.example       conf/rbac.toml                          ║
 # ║   cp conf/tenancy.toml.example    conf/tenancy.toml                       ║
+# ║   cp conf/rules_dist.toml.example conf/rules_dist.toml                    ║
 # ║                                                                          ║
 # ║ Precedence (lowest to highest):                                          ║
 # ║   1. Included config files                                               ║
@@ -44,7 +46,7 @@
 #   Format:  Relative path (relative to this file) or absolute path
 #   Note:    Included files have lower precedence — keys in this file
 #            override included files
-include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml"]
+include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -112,7 +114,8 @@ shutdown_drain_delay_ms = 5000
 #   Meaning: Without a cap, one stuck scan holds the process open until the
 #            orchestrator sends SIGKILL, which then drops every other in-flight
 #            request too. On expiry the process exits and logs how many
-#            requests were abandoned. 0 waits indefinitely.
+#            requests were abandoned (field `abandoned`). The clock starts when
+#            the drain begins, not at process start. 0 waits indefinitely.
 shutdown_grace_ms = 30000
 
 # Readiness requires the yara-x rule corpus to be loaded

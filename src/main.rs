@@ -186,6 +186,19 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Rule distribution. Pulls a signed/verified rule bundle onto this node
+    // and installs it through the same atomic swap a hot reload uses. No-op
+    // unless rules_dist.enabled = true.
+    if settings.rules_dist.enabled {
+        tracing::info!(
+            source = settings.rules_dist.source.as_str(),
+            require_signature = settings.rules_dist.require_signature,
+            allow_downgrade = settings.rules_dist.allow_downgrade,
+            "rule distribution enabled"
+        );
+        zephyr_scan::pipeline::rule_dist::start(settings.rules_dist.clone());
+    }
+
     let state = AppState::new(settings.clone(), cache);
 
     // Report store. Reuses the persistence connection; absent when reporting

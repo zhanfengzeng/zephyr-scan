@@ -502,6 +502,29 @@ pub fn global_rule_count() -> Option<usize> {
     guard.as_ref().map(|e| e.rule_count())
 }
 
+/// Install a pre-compiled engine as the process-wide engine, retaining the
+/// outgoing one for rollback.
+///
+/// This is the entry point for rule *distribution*: a verified bundle is
+/// compiled first and then swapped in here, so a bundle that fails to compile
+/// never reaches this function and the active rule set is untouched. Shares
+/// the same undo history as [`reload_global`], so a distributed update can be
+/// rolled back exactly like a local reload.
+///
+/// The new engine inherits the currently configured scan timeout.
+pub fn install_global_engine(engine: RuleEngine) -> Result<usize> {
+    let timeout = current_scan_timeout();
+    let engine = engine.with_scan_timeout(timeout);
+    let slot = engine_slot();
+    let mut guard = slot
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule engine lock poisoned")))?;
+    let mut history = history_state()
+        .lock()
+        .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
+    Ok(history.install(&mut guard, engine))
+}
+
 /// Match all rules against `body`.
 ///
 /// Uses the yara-x engine if installed, otherwise falls back to the built-in set.

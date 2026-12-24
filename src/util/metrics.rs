@@ -305,6 +305,35 @@ pub fn render_export_and_slo() -> String {
         );
     }
 
+    // Rule distribution. A rising `rejected` counter means the fleet is no
+    // longer taking rule updates — which in practice means nodes are drifting
+    // apart in what they can detect, so it is worth alerting on.
+    let rd = crate::pipeline::rule_dist::stats();
+    out.push_str("# HELP zephyrscan_rule_dist_total Rule distribution attempts by outcome.\n");
+    out.push_str("# TYPE zephyrscan_rule_dist_total counter\n");
+    for (label, value) in [
+        ("installed", rd.installed.load(Ordering::Relaxed)),
+        ("up_to_date", rd.up_to_date.load(Ordering::Relaxed)),
+        ("rejected", rd.rejected.load(Ordering::Relaxed)),
+        ("fetch_failed", rd.fetch_failed.load(Ordering::Relaxed)),
+    ] {
+        counter(
+            &mut out,
+            "zephyrscan_rule_dist_total",
+            &[("outcome", label)],
+            value,
+        );
+    }
+
+    out.push_str(
+        "# HELP zephyrscan_rule_dist_sequence Sequence of the installed distributed rule set.\n",
+    );
+    out.push_str("# TYPE zephyrscan_rule_dist_sequence gauge\n");
+    out.push_str(&format!(
+        "zephyrscan_rule_dist_sequence {}\n",
+        crate::pipeline::rule_dist::installed_sequence()
+    ));
+
     out
 }
 

@@ -1,0 +1,167 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                  ZephyrScan Rule Distribution Configuration                ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Copy to conf/rules_dist.toml and adjust.                                  ║
+# ║                                                                          ║
+# ║ Distributes the YARA rule set to every node in a cluster as a verified   ║
+# ║ bundle, so nodes cannot drift apart in what they are able to detect.     ║
+# ║                                                                          ║
+# ║ ┌───────────────────────────────────────────────────────────────────────┐ ║
+# ║ │  READ THIS BEFORE ENABLING                                            │ ║
+# ║ └───────────────────────────────────────────────────────────────────────┘ ║
+# ║                                                                          ║
+# ║ Rule distribution is a DETECTION-DISABLEMENT CHANNEL. Anyone who can     ║
+# ║ write to the distribution source can replace the fleet's rules with a    ║
+# ║ set that matches nothing — and every node will then report `clean` for   ║
+# ║ everything, while every dashboard still looks green.                     ║
+# ║                                                                          ║
+# ║ Three separate properties protect against that, and they are not the     ║
+# ║ same property:                                                           ║
+# ║                                                                          ║
+# ║   Integrity    SHA-256 per file, listed in the manifest.                 ║
+# ║                Stops a truncated or corrupted download becoming active.  ║
+# ║                It does NOT stop an attacker: whoever can rewrite the     ║
+# ║                rules can rewrite the manifest sitting beside them.       ║
+# ║                                                                          ║
+# ║   Authenticity HMAC-SHA256 over the manifest, keyed by `signing_key`.    ║
+# ║                This is the one that stops an attacker who can write to   ║
+# ║                the distribution source. SET IT IN PRODUCTION.            ║
+# ║                                                                          ║
+# ║   Freshness    Monotonic `sequence`, downgrade refused by default.       ║
+# ║                Stops a replay of an older rule set whose gaps are        ║
+# ║                already known.                                            ║
+# ║                                                                          ║
+# ║ If you only remember one thing: set `signing_key` AND                    ║
+# ║ `require_signature = true`.                                              ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+[rules_dist]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+#   Meaning: Distribution REPLACES the active rule set across the fleet, so it
+#            must be an explicit decision. While false, the rules loaded from
+#            scan.rules_dir at startup are used and nothing else.
+enabled = false
+
+# Where bundles come from
+#   Type:    String — "dir" or "http"
+#   Default: "dir"
+#   Examples:
+#     "dir"  — a mounted directory: Kubernetes ConfigMap, NFS share, or a
+#              volume written by a sidecar. Simplest and usually the right
+#              choice inside a cluster.
+#     "http" — an endpoint serving the bundle as a .tar.gz. Downloaded into
+#              staging_dir and then verified exactly as strictly as a mounted
+#              bundle.
+source = "dir"
+
+# Bundle directory, for source = "dir"
+#   Type:    Path
+#   Default: "rules-dist"
+#   Layout:
+#     rules-dist/
+#     ├── manifest.json    schema, sequence, version, per-file SHA-256, HMAC
+#     ├── base.yar
+#     └── webshells.yar
+dir = "rules-dist"
+
+# Bundle URL, for source = "http"
+#   Type:    String
+#   Default: ""
+#   Note:    Plain http:// is REJECTED at load time unless require_signature is
+#            true — over plaintext HTTP anyone on the path can replace the
+#            fleet's rules. Prefer https:// regardless.
+url = ""
+
+# Directory an HTTP bundle is downloaded into before verification
+#   Type:    Path
+#   Default: "rules/.staged"
+#   Note:    Emptied before each download, so a rule file removed from the
+#            bundle cannot linger from a previous one and be compiled in.
+staging_dir = "rules/.staged"
+
+# Poll interval
+#   Type:    Integer (seconds)
+#   Default: 300
+#   Note:    A bundle already installed is detected from the manifest alone, so
+#            a steady state costs a manifest read, not a full rule compile.
+interval_secs = 300
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Authenticity                                                            │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Shared HMAC-SHA256 key used to authenticate the manifest
+#   Type:    String
+#   Default: "" (bundles are unsigned)
+#   Meaning: MUST match the key used by whoever publishes the bundle. Store it
+#            the way you store any other secret — environment variable
+#            ZEPHYR_RULES_DIST__SIGNING_KEY, or a mounted secret.
+signing_key = ""
+
+# Refuse a bundle that carries no valid signature
+#   Type:    Boolean
+#   Default: false
+#   Recommend: true in production, always.
+#   Meaning: Without authenticity, anyone who can write to the distribution
+#            source can replace the fleet's rules with ones that match nothing.
+#            Per-file SHA-256 digests do NOT prevent this — an attacker who can
+#            rewrite the rules can rewrite the manifest too. This flag is what
+#            turns signing from optional into enforced.
+require_signature = false
+
+# Accept a bundle older than the one currently installed
+#   Type:    Boolean
+#   Default: false (downgrades refused)
+#   Meaning: An ordered sequence number is what makes replay detectable. Without
+#            refusing downgrades, an attacker who can serve bundles can
+#            re-install an older rule set whose gaps are already known. Enable
+#            only to deliberately roll the fleet back.
+allow_downgrade = false
+
+# ┌─────────────────────────────────────────────────────────────────────────┐
+# │  Limits                                                                  │
+# └─────────────────────────────────────────────────────────────────────────┘
+
+# Maximum rule files accepted in one bundle
+#   Type:    Integer
+#   Default: 1000
+max_files = 1000
+
+# Maximum total bytes across the bundle's rule files
+#   Type:    Integer (bytes)
+#   Default: 67108864 (64 MiB)
+max_total_bytes = 67108864
+
+# Download timeout for source = "http"
+#   Type:    Integer (milliseconds)
+#   Default: 10000
+timeout_ms = 10000
+
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║  FAILURE BEHAVIOUR                                                        ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+#
+# A bundle that fails ANY check is rejected and the CURRENTLY LOADED rule set
+# is kept unchanged. There is no partial install and no "install what verified".
+#
+#   Distribution failing is an availability problem for rule updates.
+#   It is never a reason to weaken detection that is already running.
+#
+# Rejections are counted in `zephyrscan_rule_dist_total{outcome="rejected"}`.
+# Alert on that counter: it means nodes have stopped taking rule updates, and in
+# practice that means the fleet is drifting apart in what it can detect.
+#
+# Verify by hand:
+#   curl -s localhost:8080/metrics | grep rule_dist
+#     zephyrscan_rule_dist_total{outcome="installed"} 1
+#     zephyrscan_rule_dist_total{outcome="rejected"} 0
+#     zephyrscan_rule_dist_sequence 42
+#
+# Rollback a distributed update exactly like a local hot reload:
+#   curl -X POST localhost:8080/api/v1/rules/rollback
+#
+# Publishing a bundle — build and sign the manifest from a directory of .yar
+# files; see docs/deployment.md, "Distributing rules to a cluster".
