@@ -229,6 +229,26 @@ async fn main() -> Result<()> {
 
     let state = AppState::new(settings.clone(), cache);
 
+    // Config hot-reload. The task owns the current configuration and swaps it
+    // into `AppState` atomically, so a request never sees a half-updated
+    // policy. No-op unless reload.enabled = true.
+    //
+    // SIGHUP is handled separately from SIGINT/SIGTERM on purpose: reloading
+    // config and starting a drain are different requests, and an operator who
+    // wants to tighten a threshold must not thereby take the node out of the
+    // load balancer.
+    if settings.reload.enabled {
+        let initial = std::sync::Arc::new(settings.clone());
+        let apply_state = state.clone();
+        zephyr_scan::config::reload::start(
+            config_path.clone(),
+            initial,
+            util::lifecycle::global(),
+            move |next| apply_state.replace_settings(next),
+        );
+        zephyr_scan::config::reload::install_sighup_handler(util::lifecycle::global());
+    }
+
     // Report store. Reuses the persistence connection; absent when reporting
     // is disabled or no persistence store is configured.
     let state = {

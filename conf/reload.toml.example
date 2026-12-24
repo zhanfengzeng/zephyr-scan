@@ -1,0 +1,174 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                  ZephyrScan Config Reload Configuration                   ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["reload.toml"]                                              ║
+# ║                                                                          ║
+# ║ Lets policy changes take effect without restarting the process.          ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  READ THIS BEFORE ENABLING
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#   A config file is how you change policy. Applying an edited file to a running
+#   gateway without restarting is genuinely useful — and it is also a way to
+#   disable detection fleet-wide with one typo, at runtime, with no deploy to
+#   roll back.
+#
+#   So three things hold, and each is a deliberate narrowing rather than a
+#   missing feature:
+#
+#   1. OFF BY DEFAULT. An edit to a config file on disk changes nothing until
+#      you turn this on. Enabling it is a decision about who may change this
+#      gateway's policy — think of it as granting write access to detection.
+#
+#   2. A CONFIG THAT FAILS TO LOAD OR VALIDATE IS REFUSED, and the running one
+#      is kept. Never a partial apply, never a revert to defaults. The refusal
+#      is logged at ERROR and counted, so "your edit was rejected" is
+#      distinguishable from "nothing changed".
+#
+#   3. ONLY POLICY IS RELOADED. Listener addresses, TLS material, log
+#      destinations and cache connections need a restart, and are reported as
+#      ignored if you edit them. Silently half-applying an address change is
+#      how you end up with a config file and a running system that disagree.
+#
+# ═══════════════════════════════════════════════════════════════════════════
+#  What reloads, and what needs a restart
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# RELOADED — the next request uses the new value:
+#
+#   scan.*        thresholds, size limits, engine switches (rules/AI/IOC/decode)
+#   acl.*         IP allow/deny lists, API key
+#   rbac.*        API keys, roles
+#   tenancy.*     tenant definitions and their policy overrides
+#   cdr.*         content disarm and reconstruction
+#   siem.*        export destination, severity floor
+#   slo.*         objectives and windows
+#   report.*      reporting switches and retention
+#   llm.*         LLM analysis
+#   sandbox.*     sandbox backend
+#   cache.key_prefix, cache.ttl_secs
+#
+# RESTART REQUIRED — the running value is kept and the log says so:
+#
+#   server.http_addr / server.icap_addr    the sockets are already bound
+#   server.max_concurrency                 captured by the router at startup
+#   server.shutdown_*                      the drain sequence is armed at startup
+#   server.readiness_require_rules         resolved at startup
+#   tls.*                                  certificate material is loaded once
+#   logging.*                              the log subscriber is installed once
+#   cache.enabled, cache.redis.*,          connections are established at startup
+#   cache.persistence.*
+#   reload.*                               the schedule is set when the task starts
+#
+# Every reload names the sections it changed, and warns by name about any
+# setting you edited that needs a restart. Nothing is dropped silently.
+
+
+[reload]
+
+# Master switch
+#   Type:    Boolean
+#   Values:
+#     true   — Reload policy from the config file while running, on SIGHUP
+#              and/or when the file changes on disk.
+#     false  — Read the configuration once at startup (default). SIGHUP is
+#              ignored. YARA rules still hot-reload on their own schedule
+#              (scan.rules_hot_reload), which is separate and unaffected.
+#   Default: false
+#   Note:    In a Kubernetes deployment, where a ConfigMap update changes a
+#            mounted file, this is the switch that makes an edit take effect
+#            without a rolling restart. In exchange, anyone who can write that
+#            ConfigMap can change this gateway's detection policy live.
+enabled = false
+
+# Watch the config files for changes on disk
+#   Type:    Boolean
+#   Default: true
+#   Meaning: Re-read the config when its modification time changes, so an edit
+#            is picked up without anyone sending a signal. This is what makes a
+#            mounted ConfigMap work.
+#   Note:    Stat polling, not inotify. Config directories hold a handful of
+#            files that change rarely, and polling behaves identically on every
+#            platform — including the network and container-overlay
+#            filesystems where inotify events famously do not fire.
+#   Note:    Watched files are the main config file AND every file it includes,
+#            because editing an included file is at least as common as editing
+#            the main one. A newly added include joins the list after the next
+#            successful reload.
+#   Set false for signal-only reloading.
+watch = true
+
+# How often to check the config files
+#   Type:    Integer (seconds)
+#   Default: 5
+#   Range:   1 ~ unlimited
+#   Note:    5 seconds is far below how often anyone edits a config file, and
+#            costs a few stat() calls. Raise it on a very large config tree or
+#            a slow network mount. Must be greater than 0 when enabled and
+#            watch are both true — 0 is refused at startup rather than spinning
+#            the CPU.
+#   Ignored when watch = false.
+interval_secs = 5
+
+# Log the fully resolved configuration after each successful reload
+#   Type:    Boolean
+#   Default: false
+#   WARNING: The resolved configuration contains API keys and the
+#            rule-distribution signing key. Turning this on writes them to the
+#            log, which violates this project's "no secrets in logs" invariant.
+#            The normal reload line already names which sections changed, which
+#            is what you actually need. Leave this off unless you are debugging
+#            a configuration in an environment where the log itself is safe.
+log_resolved = false
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Triggering a reload
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# By signal (Linux / macOS):
+#
+#   kill -HUP $(pidof zephyr-scan)
+#
+# SIGHUP reloads configuration. It does NOT start a drain — reloading policy
+# and taking a node out of the load balancer are different requests, and
+# conflating them would mean that tightening a threshold removes the node from
+# service. SIGINT and SIGTERM still do exactly what they did before.
+#
+# By editing the file, with watch = true: nothing to do. The change is picked
+# up within interval_secs.
+#
+# Confirming what happened:
+#
+#   {"level":"INFO","message":"config reload applied","changed":["scan","rbac"],
+#    "ignored":[]}
+#
+#   {"level":"WARN","message":"these settings were edited but require a restart
+#    to take effect; the running values were kept",
+#    "settings":["server.http_addr (the HTTP socket is already bound)"]}
+#
+#   {"level":"ERROR","message":"config reload REFUSED; the running configuration
+#    was kept unchanged","reason":"scan.suspect_threshold (0.9) must not exceed
+#    scan.block_threshold (0.1)"}
+#
+# Refused and applied reloads are counted separately in /api/v1/status, so a
+# rejected edit is visible without reading logs.
+#
+#
+# ═══════════════════════════════════════════════════════════════════════════
+#  A caution about ACL and RBAC reloads
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# `acl.*` and `rbac.*` ARE reloaded, which means removing a key from rbac.keys
+# or an IP from acl.allow_ips takes effect on the next request — the correct
+# behaviour for revoking access.
+#
+# It also means the reverse is possible: a config edit can WIDEN who may call
+# this API, at runtime, without a deploy. That is inherent to live policy
+# reload and is the reason this feature is off by default rather than something
+# you have to remember to disable. If the config file is writable by anyone you
+# would not give the admin API key to, do not enable this.

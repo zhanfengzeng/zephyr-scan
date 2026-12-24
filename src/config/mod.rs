@@ -7,6 +7,8 @@
 //! 3. Environment variables prefixed with `ZEPHYR_`, using `__` as the
 //!    nesting separator — e.g. `ZEPHYR_SCAN__MAX_BODY_BYTES=1048576`.
 
+pub mod reload;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,8 @@ pub struct Settings {
     pub rules_dist: crate::pipeline::rule_dist::RuleDistConfig,
     #[serde(default)]
     pub tls: crate::server::tls::TlsConfig,
+    #[serde(default)]
+    pub reload: ReloadConfig,
 }
 
 /// Network listener settings.
@@ -94,6 +98,87 @@ impl Default for ServerConfig {
             shutdown_grace_ms: 30_000,
             readiness_require_rules: false,
         }
+    }
+}
+
+/// Live configuration reload, read from the `[reload]` table.
+///
+/// # Why this is conservative by default
+///
+/// A config file is how an operator changes policy. Applying an edited file to
+/// a running gateway without restarting is genuinely useful — and it is also a
+/// way to disable detection fleet-wide with one typo, at runtime, with no
+/// deploy to roll back.
+///
+/// So three rules hold, and each is a deliberate narrowing rather than a
+/// missing feature:
+///
+/// 1. **Off by default.** An edit to a config file on disk changes nothing
+///    until an operator turns this on. Enabling it is a decision about who is
+///    allowed to change this gateway's policy, not a convenience toggle.
+///
+/// 2. **A configuration that fails to load or validate is refused, and the
+///    running one is kept.** Never a partial apply, never a revert to defaults.
+///    The failure is logged at `ERROR` and counted, so "your edit was rejected"
+///    is distinguishable from "nothing changed".
+///
+/// 3. **Only policy is reloaded.** Listener addresses, TLS material and log
+///    destinations need a restart and are reported as ignored if they differ.
+///    Silently half-applying an address change is how you end up with a process
+///    whose config file and actual behaviour disagree.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReloadConfig {
+    /// Master switch. When false, config is read once at startup and SIGHUP is
+    /// ignored (rules still hot-reload on their own schedule).
+    pub enabled: bool,
+
+    /// Re-read the config file when it changes on disk.
+    ///
+    /// Covers the case where the config comes from a mounted ConfigMap or a
+    /// config-management tool, where nobody is going to send a signal.
+    pub watch: bool,
+
+    /// How often to stat the config files when `watch` is on.
+    ///
+    /// Stat polling rather than an inotify-style watch: config directories are
+    /// small and change rarely, and polling behaves identically on every
+    /// platform and on every kind of mount — including the network and
+    /// container-overlay filesystems where inotify events famously do not fire.
+    pub interval_secs: u64,
+
+    /// Log the resolved settings after each successful reload, at INFO.
+    ///
+    /// Off by default. The resolved configuration contains API keys and the
+    /// rule-distribution signing key, so dumping it wholesale would put
+    /// secrets in the log (invariant 2). The reload log line already says
+    /// *which* sections changed, which is what an operator actually needs.
+    pub log_resolved: bool,
+}
+
+impl Default for ReloadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            watch: true,
+            interval_secs: 5,
+            log_resolved: false,
+        }
+    }
+}
+
+impl ReloadConfig {
+    /// Check the settings that can be judged without touching the filesystem.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.watch && self.interval_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "reload.interval_secs must be greater than 0 when reload.enabled and reload.watch are true"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -775,6 +860,7 @@ impl Settings {
         // startup, where failing is fatal. See `server::tls::TlsConfig::validate`
         // for why the existence check is deliberately not at load time.
         self.tls.validate()?;
+        self.reload.validate()?;
         if self.siem.enabled && self.siem.addr.trim().is_empty() {
             return Err(crate::Error::Other(anyhow::anyhow!(
                 "siem.addr must be set when siem.enabled is true"
@@ -918,6 +1004,9 @@ impl Settings {
         if raw.get_table("tls").is_err() {
             self.tls = crate::server::tls::TlsConfig::default();
         }
+        if raw.get_table("reload").is_err() {
+            self.reload = ReloadConfig::default();
+        }
     }
 }
 
@@ -942,6 +1031,25 @@ impl Settings {
     ///
     /// Returns an empty list when there is no config file, it cannot be read,
     /// or it declares no includes — none of which are worth warning about here.
+    /// The absolute paths of every file a reload of `path` depends on.
+    ///
+    /// The main file plus each declared include, resolved relative to it.
+    /// Returned so the config watcher can stat all of them — editing an
+    /// included file is at least as common as editing the main one, and a
+    /// watcher that only looked at the main file would miss it entirely.
+    ///
+    /// Includes that do not exist are still returned, so that a file appearing
+    /// later is noticed.
+    pub fn watched_includes(path: &Path) -> Vec<PathBuf> {
+        let Ok(includes) = extract_includes(path) else {
+            return Vec::new();
+        };
+        includes
+            .into_iter()
+            .map(|inc| resolve_include_path(path, &inc))
+            .collect()
+    }
+
     pub fn missing_includes(path: Option<&Path>) -> Vec<MissingInclude> {
         let Some(path) = path else {
             return Vec::new();

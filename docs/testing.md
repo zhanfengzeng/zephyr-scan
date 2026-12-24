@@ -71,14 +71,14 @@ zephyr-scan/
 
 **Measured totals (executed 2026-12-24, `cargo test -j1 -- --test-threads=2`,
 with `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
-unit (lib) tests = 577; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 = 91;
-**668 passing, 0 failed**.
+unit (lib) tests = 605; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 + 12 = 103;
+**708 passing, 0 failed**.
 
 Nothing is pending execution. Every test in this repository has been run.
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 577 | pass |
+| Unit (lib) | 605 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
@@ -86,6 +86,7 @@ Nothing is pending execution. Every test in this repository has been run.
 | `tests/test_corpus_regression.rs` | 11 | pass |
 | `tests/test_example_config.rs` | 7 | pass |
 | `tests/test_tls.rs` | 9 | pass |
+| `tests/test_config_reload.rs` | 12 | pass |
 
 The 2026-12-24 run covered everything written since the previous run, in
 batches: rule distribution (24 in `rule_dist.rs`), lifecycle and the shutdown
@@ -312,7 +313,8 @@ assertions, so the bound now fails the build rather than a test.
 | `logger.rs` | 6 | Init idempotency, invalid level fallback, rotation filename, directory creation, gzip compression |
 | `metrics.rs` | 5 | Counter recording, Prometheus render, empty registry, latency buckets, TLS handshake-failure counter and its exposition line |
 | `audit.rs` | 3 | Field mappers, event emission, empty-findings event |
-| `lifecycle.rs` | 11 | Normal state transitions, ready cannot override a requested drain, drain idempotence, drain after stop is a no-op, stopped is terminal, in-flight guard counting, stable state identifiers, unknown stored state decodes safely, `wait_for_drain` resolves once draining, resolves immediately when already draining, and **stays pending while merely serving** (the regression guard for the shutdown grace clock) |
+| `config/reload.rs` | 21 | Policy change reported by section, several sections at once, identical config reported as unchanged, listener address change reported as needing a restart, `merge` keeps the running listener/TLS/logging/reload settings and still takes the policy change, an ignored change stops being reported once merged, missing/malformed/incoherent config refused with the running config returned, refusal does not leak a configured value, redaction strips quoted values and leaves plain messages readable, disabled section not validated, enabled-and-watching needs a nonzero interval, signal-only ignores the interval, off by default, file watcher reports an edit once, watches a missing file without error, no config file is a no-op, restart-required list and reasons table agree, `plan` reports exactly the declared settings, reloadable settings have no restart reason |
+| `lifecycle.rs` | 14 | Normal state transitions, ready cannot override a requested drain, drain idempotence, drain after stop is a no-op, stopped is terminal, in-flight guard counting, stable state identifiers, unknown stored state decodes safely, `wait_for_drain` resolves once draining, resolves immediately when already draining, and **stays pending while merely serving** (the regression guard for the shutdown grace clock). Plus config-reload signalling: a reload request increments the generation, `wait_for_reload` resolves once it advances, and stays pending when nothing has been requested |
 | `siem.rs` | 12 | CEF/LEEF/syslog rendering, format selection, field-injection escaping on both CEF and syslog, severity mapping, disabled switch, severity floor, empty rule ids, missing sender no-op, metadata-only event shape |
 | `slo.rs` | 12 | Nearest-rank percentile, latency/error-rate/block-rate breaches, healthy scan raises nothing, disabled switch, zero target disables an objective, min-samples boundary, window bounded, zero-capacity window clamped, cooldown suppression, stable alert ids |
 | `cache/mod.rs` | 12 | Multi-level (L1/L2) lookup, hash verification, backfill, tenant-scoped key isolation and default-tenant compatibility |
@@ -332,6 +334,7 @@ assertions, so the bound now fails the build rather than a test.
 | `test_robustness.rs` | 7 | Fuzz-style no-panic baseline: random bytes, malformed docs/binaries, encoded payloads, large/empty input, stages off |
 | `test_cdr.rs` | 8 | CDR end to end through the public API: scripted XML disarmed and re-verified clean, XXE DTD removed, VBA project stripped from OOXML, benign document delivered unchanged, surviving threat declined by the re-scan gate, disabled switch delivers nothing, unsupported format declined, empty/oversized boundaries |
 | `test_example_config.rs` | 7 | Every key declared in every shipped `conf/*.toml.example` actually takes effect (each value replaced by a non-default sentinel and the resolved path compared against the default); the main example loads on its own; it declares no missing includes; every split example file loads individually; the ACL example really enables access control when followed; the include mechanism still works when used; no config file yields defaults and reports nothing missing |
+| `test_config_reload.rs` | 11 | Live config reload end to end: a reloaded detection policy changes the next request's verdict through the real router with no restart; the settings accessor sees the replacement; a malformed file leaves the running policy untouched; an incoherent threshold pair is refused at runtime; a snapshot is always one whole configuration across interleaved swaps; reload is off by default and `/api/v1/status` says so; applied and rejected reloads are reported as separate counters; a restart-required change is named and not applied; reloading an unchanged file reports no change; an empty file reloads to defaults; the watcher sees edits to *included* files |
 | `test_tls.rs` | 9 | Inbound TLS end to end over a real socket against the real router: a TLS client gets a real HTTP response; under mTLS a client with a certificate from the configured CA is accepted; a client that does not trust the CA is refused; **an mTLS listener refuses a client presenting no certificate**; **an mTLS listener refuses a valid certificate signed by an untrusted CA**; a plaintext client gets no plaintext 200 from the TLS port; the plaintext listener still works with TLS off (the shipped default); a silent client is dropped when the handshake bound expires and increments `zephyrscan_tls_handshake_failures_total`; mTLS with TLS 1.3 required still serves a conforming client |
 | `test_corpus_regression.rs` | 11 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary; **the shipped defaults add no false positives on a battery of realistic benign content**; an encoded threat is caught by default; turning decode off loses that detection |
 
@@ -395,6 +398,9 @@ test confirmed to catch it. Recent examples, and what each injection proved:
 | `test_tls::an_mtls_listener_refuses_a_client_with_no_certificate` | Added `.allow_unauthenticated()` to the client-cert verifier — "mTLS" that verifies a certificate only if offered | Failed immediately |
 | `test_tls::a_silent_client_is_dropped_when_the_handshake_times_out` | Removed the handshake bound | Failed after 5s instead of ~0.3s |
 | TLS startup must not degrade to plaintext | Deleted the `return Err(...)` in `main.rs` | **Did not compile** — the fallback cannot be written without breaking the types |
+| `test_config_reload::a_reloaded_policy_applies_to_the_next_request` | Made `AppState::replace_settings` discard its argument — "reload applied" with nothing changed | Failed on two tests |
+| `test_config_reload::a_deleted_config_file_does_not_reset_policy_to_defaults` | Removed the missing-config guard in `reload::attempt` | Failed: `got Applied { changed: ["scan", "acl"] }` — the silent policy reset it exists to prevent |
+| `config::reload::redaction_strips_quoted_values` | Restored the original redaction loop | **Hung rather than failed** — the loop never terminated. Exit 124 under a 25s timeout |
 | `test_corpus_regression::enabling_ioc_and_decode_adds_no_false_positives` | Lowered `decode_min_run` to 1 | **Passed** — the injection was wrong, every run in the battery already exceeded the threshold |
 | Same test | base64-encoded a script tag | **Passed** — already flagged by the entropy heuristic, so not a *new* false positive |
 | Same test | URL-encoded a script tag | Failed: benign sample reported `Malicious` via `decoder.active.script_tag` |

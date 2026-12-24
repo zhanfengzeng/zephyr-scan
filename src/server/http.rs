@@ -28,8 +28,8 @@ use futures::StreamExt;
 
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
-    let limit = state.settings.scan.max_body_bytes;
-    let settings = state.settings.clone();
+    let limit = state.settings().scan.max_body_bytes;
+    let settings = state.settings().clone();
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -51,7 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/rules/redo", post(rules_redo));
 
     // Report API — only registered when report.api_enabled = true.
-    if state.settings.report.api_enabled {
+    if state.settings().report.api_enabled {
         router = router
             .route("/api/v1/report/summary", get(report_summary))
             .route("/api/v1/report/recent", get(report_recent))
@@ -61,8 +61,8 @@ pub fn router(state: AppState) -> Router {
     // Concurrency limit + per-request deadline. `server.max_concurrency`
     // caps in-flight scans (excess requests wait for a permit); a request
     // exceeding `scan.request_deadline_ms` is aborted with 408.
-    let max_concurrency = state.settings.server.max_concurrency.max(1);
-    let deadline = std::time::Duration::from_millis(state.settings.scan.request_deadline_ms);
+    let max_concurrency = state.settings().server.max_concurrency.max(1);
+    let deadline = std::time::Duration::from_millis(state.settings().scan.request_deadline_ms);
     router
         .layer(axum::middleware::from_fn(track_in_flight))
         .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency))
@@ -317,7 +317,7 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let (is_ready, reason) = readiness_decision(
         lc_state,
         rules_loaded,
-        state.settings.server.readiness_require_rules,
+        state.settings().server.readiness_require_rules,
     );
 
     let status = if is_ready {
@@ -397,7 +397,9 @@ async fn metrics() -> impl IntoResponse {
 }
 
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
-    let scan = &state.settings.scan;
+    let settings = state.settings();
+    let scan = &settings.scan;
+    let (reloads_applied, reloads_rejected) = crate::util::lifecycle::global().reload_counts();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "rules_enabled": scan.rules_enabled,
@@ -412,8 +414,16 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "ioc_enabled": scan.ioc_enabled,
         "ioc_loaded": pipeline::ioc::loaded_count(),
         "max_body_bytes": scan.max_body_bytes,
-        "cache_enabled": state.settings.cache.enabled,
-        "cdr_enabled": state.settings.cdr.enabled,
+        "cache_enabled": settings.cache.enabled,
+        "cdr_enabled": settings.cdr.enabled,
+        // Config hot-reload. The two counters are separate so that "nothing has
+        // changed" and "your edit was refused" are distinguishable without
+        // reading logs — a rejected policy edit is otherwise invisible from
+        // outside, and an operator has no way to tell whether the threshold
+        // they just set is in force.
+        "config_reload_enabled": settings.reload.enabled,
+        "config_reloads_applied": reloads_applied,
+        "config_reloads_rejected": reloads_rejected,
     }))
 }
 
@@ -442,7 +452,13 @@ async fn scan(
 
     // Tenant-scoped policy: a copy of the global config with this tenant's
     // overrides applied. Never mutates the global settings.
-    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    //
+    // One snapshot for the whole request: config reload can swap the settings
+    // underneath us, and a request that read `scan` from the old configuration
+    // and `cdr` from the new one would be evaluated against a policy that
+    // never existed.
+    let settings = state.settings();
+    let (cfg, tenant) = effective_scan_cfg(&settings, &extensions);
     let cfg = &cfg;
 
     // Streaming read: scan as data arrives. A limit breach or stream error
@@ -506,7 +522,7 @@ async fn scan(
     // Cache lookup. Any cache error is non-fatal — fall back to scanning.
     // The key is scoped to the tenant, because a verdict depends on the
     // policy it was computed under — two tenants must never share one.
-    let key = cache::key_for_tenant(&state.settings.cache.key_prefix, &tenant, &req.body);
+    let key = cache::key_for_tenant(&state.settings().cache.key_prefix, &tenant, &req.body);
     let payload_hash = cache::hash_payload(&req.body);
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
@@ -530,12 +546,12 @@ async fn scan(
     }
 
     // L3 analysis (LLM + sandbox) is optional and slow; only the deep path does network I/O.
-    let report = if state.settings.llm.enabled || state.settings.sandbox.enabled {
+    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
         pipeline::run_deep(
             &req,
-            &state.settings.scan,
-            &state.settings.llm,
-            &state.settings.sandbox,
+            &state.settings().scan,
+            &state.settings().llm,
+            &state.settings().sandbox,
             &key,
         )
         .await
@@ -597,7 +613,8 @@ async fn scan_async(
 
     // Capture the tenant-scoped policy at submit time, so the background task
     // scans under the submitting tenant's policy rather than the global one.
-    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let settings = state.settings();
+    let (cfg, tenant) = effective_scan_cfg(&settings, &extensions);
     let cfg = std::sync::Arc::new(cfg);
     let id = crate::server::tasks::submit(&state.task_store, &state, &cfg, req).await;
     tracing::debug!(task_id = %id, tenant = %tenant, "async scan submitted");
@@ -652,7 +669,8 @@ async fn scan_batch(
     }
 
     // Each item is scanned under the submitting tenant's policy.
-    let (cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let settings = state.settings();
+    let (cfg, tenant) = effective_scan_cfg(&settings, &extensions);
     let results = crate::server::tasks::scan_batch(&state, &cfg, &req.items).await;
     (
         StatusCode::OK,
@@ -671,7 +689,7 @@ async fn feedback_submit(
     State(state): State<AppState>,
     Json(req): Json<pipeline::feedback::FeedbackRequest>,
 ) -> impl IntoResponse {
-    if !state.settings.scan.feedback_enabled {
+    if !state.settings().scan.feedback_enabled {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "feedback is disabled by configuration" })),
@@ -724,13 +742,14 @@ async fn scan_cdr(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let cdr_cfg = &state.settings.cdr;
-    let (scan_cfg, tenant) = effective_scan_cfg(&state.settings, &extensions);
+    let settings = state.settings();
+    let cdr_cfg = &settings.cdr;
+    let (scan_cfg, tenant) = effective_scan_cfg(&settings, &extensions);
     let scan_cfg = &scan_cfg;
 
     // CDR must be enabled globally AND permitted for this tenant — a tenant
     // can narrow CDR, never widen it.
-    if !cdr_allowed(&state.settings, &extensions) {
+    if !cdr_allowed(&settings, &extensions) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -1096,7 +1115,7 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
 /// On compilation failure the old engine is preserved unchanged —
 /// an update must never weaken existing protection.
 async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
-    let dir = state.settings.scan.rules_dir.clone();
+    let dir = state.settings().scan.rules_dir.clone();
 
     match pipeline::rules::reload_global(&dir) {
         Ok(count) => {
@@ -1190,8 +1209,8 @@ fn default_time_range(from: &Option<String>, to: &Option<String>) -> (String, St
 
 /// Open the report database.
 async fn open_report_store(state: &AppState) -> Result<report::store::ReportStore, StatusCode> {
-    let persistence = state
-        .settings
+    let settings = state.settings();
+    let persistence = settings
         .cache
         .persistence
         .as_ref()

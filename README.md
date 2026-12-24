@@ -42,6 +42,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🔄 Clean rolling upgrades** — separate readiness probe, drain delay and a grace cap, so a deploy does not drop in-flight scans
 - **🚢 Fleet-wide rule distribution** — signed, digest-verified rule bundles with replay protection, installed atomically; a bundle that fails any check is refused and the running rules stay untouched
 - **🔐 TLS and mutual TLS** — HTTPS on the API with optional client certificates, so the key that can rewrite your rules does not travel in the clear
+- **♻️ Live policy reload** — change thresholds, ACLs, RBAC keys and tenant policy without a restart, on SIGHUP or file change; a config that fails to parse or validate is refused and the running one is kept
 
 ## 🧬 Detection Layers
 
@@ -243,7 +244,8 @@ conf/
 ├── rbac.toml          # Role-based access control
 ├── tenancy.toml       # Multi-tenant policy isolation
 ├── rules_dist.toml    # Cluster rule distribution
-└── tls.toml           # Inbound TLS / mTLS
+├── tls.toml           # Inbound TLS / mTLS
+└── reload.toml        # Live config reload
 ```
 
 Precedence: included < main file < environment variables.

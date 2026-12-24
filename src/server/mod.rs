@@ -14,7 +14,10 @@ use crate::report::store::ReportStore;
 /// State shared by all request handlers.
 #[derive(Clone)]
 pub struct AppState {
-    pub settings: Arc<Settings>,
+    /// Live configuration. Held behind an `RwLock` so a config reload can swap
+    /// it atomically — every reader gets one complete `Arc<Settings>`, never a
+    /// half-updated mixture.
+    settings: Arc<std::sync::RwLock<Arc<Settings>>>,
     pub cache: Arc<CacheManager>,
     /// Report database. `None` when reporting is disabled or no persistence
     /// store is configured — recording is then a no-op.
@@ -49,10 +52,42 @@ pub struct ScanContext<'a> {
 impl AppState {
     pub fn new(settings: Settings, cache: CacheManager) -> Self {
         Self {
-            settings: Arc::new(settings),
+            settings: Arc::new(std::sync::RwLock::new(Arc::new(settings))),
             cache: Arc::new(cache),
             report_store: None,
             task_store: tasks::TaskStore::new(std::time::Duration::from_secs(300)),
+        }
+    }
+
+    /// The current configuration.
+    ///
+    /// Returns a cloned `Arc` rather than a guard, so callers can hold it
+    /// across an `.await` without keeping the read lock. That matters: a config
+    /// reload takes the write lock, and a request parked on an awaited scan
+    /// while holding a read guard would block the reload for the duration of
+    /// that scan.
+    ///
+    /// A poisoned lock is recovered rather than propagated. The `Arc<Settings>`
+    /// inside cannot be left inconsistent by a panic elsewhere, so refusing to
+    /// read configuration at all — which is what unwrapping would do — would
+    /// turn an unrelated panic into a dead gateway.
+    pub fn settings(&self) -> Arc<Settings> {
+        match self.settings.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Replace the configuration. Used by the config reload task.
+    ///
+    /// The swap is a whole-`Arc` store, so a concurrent request either sees the
+    /// complete old configuration or the complete new one. There is no window
+    /// in which half the sections are updated — which is what makes live policy
+    /// changes safe to serve mid-flight.
+    pub fn replace_settings(&self, settings: Arc<Settings>) {
+        match self.settings.write() {
+            Ok(mut guard) => *guard = settings,
+            Err(poisoned) => *poisoned.into_inner() = settings,
         }
     }
 
@@ -81,6 +116,12 @@ impl AppState {
         } = ctx;
         let format = crate::report::collector::format_from_content_type(content_type);
 
+        // One snapshot for the whole call. Reading the settings repeatedly would
+        // let a concurrent config reload change, say, `siem.enabled` between the
+        // check and the export — a single scan would then be half-recorded
+        // against two different configurations.
+        let settings = self.settings();
+
         // Observability (always on): metrics + structured audit event. These
         // are cheap and independent of whether the report store is configured.
         crate::util::metrics::global().record(report, cache_hit);
@@ -88,19 +129,19 @@ impl AppState {
 
         // SIEM export — queues and returns immediately, never blocks the scan
         // path and never affects the verdict.
-        if self.settings.siem.enabled {
+        if settings.siem.enabled {
             let event = crate::util::siem::SiemEvent::from_scan(
                 report, source, &format, body_size, cache_hit, tenant,
             );
-            crate::util::siem::export(&event, &self.settings.siem);
+            crate::util::siem::export(&event, &settings.siem);
         }
 
         // SLO evaluation — records the observation and raises alerts on
         // breach. Observability only: a breach never changes the verdict or
         // the action.
-        crate::util::slo::observe(report, &self.settings.slo);
+        crate::util::slo::observe(report, &settings.slo);
 
-        if !self.settings.report.enabled {
+        if !settings.report.enabled {
             return;
         }
         let Some(store) = &self.report_store else {

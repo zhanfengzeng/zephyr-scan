@@ -581,9 +581,12 @@ where
 
         // ACL first, and on the peer address alone. Doing this before the
         // handshake means a denied peer cannot cost us a key exchange.
-        if state.settings.acl.enabled {
+        // Snapshot per connection, so the ACL decision for this peer comes
+        // from one configuration rather than two halves of two.
+        let acl = state.settings().acl.clone();
+        if acl.enabled {
             if let Some(ip) = crate::acl::extract_ip(&peer.to_string()) {
-                if crate::acl::check_ip(ip, &state.settings.acl) == crate::acl::AclDecision::Deny {
+                if crate::acl::check_ip(ip, &acl) == crate::acl::AclDecision::Deny {
                     tracing::warn!(peer = %peer, "TLS connection rejected by ACL before handshake");
                     drop(stream);
                     continue;
@@ -634,7 +637,7 @@ where
     // The listening socket is dropped here. Give in-flight connections the same
     // grace period the plaintext path uses, so a rolling upgrade over TLS is no
     // worse than one over HTTP.
-    let grace = std::time::Duration::from_millis(state.settings.server.shutdown_grace_ms);
+    let grace = std::time::Duration::from_millis(state.settings().server.shutdown_grace_ms);
     let deadline = if grace.is_zero() {
         None
     } else {
@@ -650,7 +653,7 @@ where
             if std::time::Instant::now() >= deadline {
                 tracing::warn!(
                     abandoned = remaining,
-                    grace_ms = state.settings.server.shutdown_grace_ms,
+                    grace_ms = state.settings().server.shutdown_grace_ms,
                     "TLS grace period expired; abandoning in-flight connections"
                 );
                 break;

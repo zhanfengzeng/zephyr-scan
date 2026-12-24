@@ -19,7 +19,9 @@
 # ║   ├── rbac.toml.example          ← Role-based access control            ║
 # ║   ├── tenancy.toml.example       ← Multi-tenant policy isolation        ║
 # ║   ├── rules_dist.toml.example    ← Cluster rule distribution             ║
-# ║   └── tls.toml.example           ← Inbound TLS / mTLS                      ║
+# ║   ├── tls.toml.example           ← Inbound TLS / mTLS                      ║
+# ║   └── reload.toml.example        ← Live config reload                       ║
+# ║   └── reload.toml.example        ← Live config reload                       ║
 # ║                                                                          ║
 # ║ Usage:                                                                   ║
 # ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                    ║
@@ -35,6 +37,8 @@
 # ║   cp conf/tenancy.toml.example    conf/tenancy.toml                       ║
 # ║   cp conf/rules_dist.toml.example conf/rules_dist.toml                    ║
 # ║   cp conf/tls.toml.example       conf/tls.toml                            ║
+# ║   cp conf/reload.toml.example    conf/reload.toml                         ║
+# ║   cp conf/reload.toml.example    conf/reload.toml                         ║
 # ║                                                                          ║
 # ║ Precedence (lowest to highest):                                          ║
 # ║   1. Included config files                                               ║
@@ -71,7 +75,7 @@
 # then uncomment the line below. An include naming a file that does not exist is
 # reported at WARN level on startup rather than being silently ignored, so a typo
 # or a failed ConfigMap mount cannot quietly revert a section to defaults.
-#include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml", "tls.toml"]
+#include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml", "tls.toml", "reload.toml"]
 include = []
 
 

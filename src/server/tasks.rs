@@ -289,7 +289,7 @@ pub async fn scan_one(
     content_type: Option<String>,
 ) -> Result<ScanReport, String> {
     let payload_hash = crate::cache::hash_payload(&body);
-    let key = crate::cache::key_for(&state.settings.cache.key_prefix, &body);
+    let key = crate::cache::key_for(&state.settings().cache.key_prefix, &body);
 
     // Dedup: reuse a cached report for the same payload.
     if state.cache.is_enabled() {

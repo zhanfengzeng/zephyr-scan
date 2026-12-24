@@ -659,6 +659,83 @@ up on a dashboard rather than only in a log file.
   client that opens a socket and never sends a `ClientHello` is dropped rather
   than holding a connection slot.
 
+## Live Configuration Reload
+
+Policy can be changed without restarting, when `reload.enabled = true`. It is
+**off by default** — see `conf/reload.toml.example` for why that is a security
+decision and not a convenience default.
+
+Two triggers, one code path:
+
+```bash
+kill -HUP $(pidof zephyr-scan)     # by signal (Linux/macOS)
+$EDITOR conf/zephyrscan.toml       # or just edit it, with reload.watch = true
+```
+
+SIGHUP reloads configuration. It does **not** start a drain — SIGINT and
+SIGTERM are unchanged, and an operator who wants to tighten a threshold does
+not thereby take the node out of the load balancer.
+
+### What changes live
+
+| Reloaded — the next request uses the new value |
+|---|
+| `scan.*` thresholds, size limits, engine switches (rules/AI/IOC/decode/heuristic) |
+| `acl.*` IP lists, API key |
+| `rbac.*` keys and roles |
+| `tenancy.*` tenants and their policy overrides |
+| `cdr.*`, `siem.*`, `slo.*`, `report.*`, `llm.*`, `sandbox.*` |
+| `cache.key_prefix`, `cache.ttl_secs` |
+
+| Restart required — the running value is kept |
+|---|
+| `server.http_addr`, `server.icap_addr` (sockets already bound) |
+| `server.max_concurrency`, `server.shutdown_*`, `server.readiness_require_rules` |
+| `tls.*`, `logging.*` |
+| `cache.enabled`, `cache.redis.*`, `cache.persistence.*` |
+| `reload.*` |
+
+The two are not a guess: the list lives in `config::reload::RESTART_REQUIRED`
+and the reload planner is driven from it, so a setting cannot be declared as
+needing a restart without also being compared. An edit to one is **named in a
+WARN line**, with the reason:
+
+```json
+{"level":"WARN","message":"these settings were edited but require a restart to take effect; the running values were kept",
+ "settings":["server.http_addr (the HTTP socket is already bound)"]}
+```
+
+### Fail-closed behaviour
+
+* A file that does not parse is **refused**; the running configuration is kept.
+* A file that fails validation is **refused**; the running configuration is
+  kept. So an edit that would put the verdict ladder in an incoherent state
+  cannot be applied at runtime any more than it can at startup.
+* There is **no partial apply**. The new configuration is built completely or
+  not at all, and swapped in as one `Arc`, so no request can observe a mixture
+  of old and new policy.
+* A refused reload is logged at **ERROR**, not WARN — an operator asked for a
+  change and did not get it.
+
+The two outcomes are counted separately and visible in `GET /api/v1/status`:
+
+```json
+{ "config_reload_enabled": true, "config_reloads_applied": 3, "config_reloads_rejected": 1 }
+```
+
+Without that, "nothing has changed" and "your edit was rejected" are
+indistinguishable from outside the process — and an operator has no way to tell
+whether the threshold they just set is actually in force.
+
+### A caution about ACL and RBAC
+
+`acl.*` and `rbac.*` **are** reloaded, so removing a key or an IP takes effect
+on the next request. That is correct for revoking access. It also means a config
+edit can *widen* who may call this API, at runtime, with no deploy to roll back
+— which is inherent to live policy reload and the reason it is off by default.
+If the config file is writable by anyone you would not hand the admin API key
+to, do not enable it.
+
 ## ICAP
 
 ZephyrScan implements RFC 3507 on `server.icap_addr` (default `1344`).

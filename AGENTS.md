@@ -45,6 +45,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Reporting | `src/report/` | Scan metadata recording and querying |
 | ACL | `src/acl.rs` | IP filtering + API key authentication, constant-time key compare |
 | Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; refuses to start rather than serve plaintext |
+| Config Reload | `src/config/reload.rs` | Live policy reload on SIGHUP or file change; refuses a bad config and keeps the running one |
 | RBAC | `src/rbac.rs` | Role-based permissions per API key |
 | Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
@@ -60,6 +61,7 @@ Rule distribution is a **detection-disablement channel**: whoever can write to t
 3. **Parser is non-validating** — Never resolves external entities, never fetches remote schemas.
 4. **Resource limits** — `max_body_bytes`, `MAX_NODES = 200_000`, `MAX_DEPTH = 128`.
 5. **Transport security fails closed** — with `tls.enabled = true`, an unloadable certificate stops the process from starting. Never add a plaintext fallback.
+6. **Config reload never half-applies** — a file that fails to load or validate is refused and the running configuration is kept. Listener, TLS, logging and cache-connection settings are never swapped at runtime.
 
 ## Development Commands
 
@@ -109,7 +111,8 @@ conf/
 ├── rbac.toml.example         ← Role-based access control
 ├── tenancy.toml.example      ← Multi-tenant policy isolation
 ├── rules_dist.toml.example   ← Cluster rule distribution
-└── tls.toml.example          ← Inbound TLS / mTLS
+├── tls.toml.example          ← Inbound TLS / mTLS
+└── reload.toml.example       ← Live config reload (SIGHUP + file watch)
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.

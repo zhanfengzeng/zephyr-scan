@@ -98,9 +98,10 @@ where
         };
 
         // ACL check — reject connections from denied IPs.
-        if state.settings.acl.enabled {
+        if state.settings().acl.enabled {
             if let Some(ip) = crate::acl::extract_ip(&peer.to_string()) {
-                if crate::acl::check_ip(ip, &state.settings.acl) == crate::acl::AclDecision::Deny {
+                if crate::acl::check_ip(ip, &state.settings().acl) == crate::acl::AclDecision::Deny
+                {
                     tracing::warn!(peer = %peer, "ICAP connection rejected by ACL");
                     drop(stream);
                     continue;
@@ -121,7 +122,7 @@ where
 
     // Listener is dropped here, so nothing new arrives. Wait for the
     // connections already being served.
-    let grace = std::time::Duration::from_millis(state.settings.server.shutdown_grace_ms);
+    let grace = std::time::Duration::from_millis(state.settings().server.shutdown_grace_ms);
     let deadline = if grace.is_zero() {
         None
     } else {
@@ -138,7 +139,7 @@ where
             if Instant::now() >= deadline {
                 tracing::warn!(
                     abandoned = remaining,
-                    grace_ms = state.settings.server.shutdown_grace_ms,
+                    grace_ms = state.settings().server.shutdown_grace_ms,
                     "ICAP grace period expired; abandoning in-flight connections"
                 );
                 break;
@@ -162,7 +163,7 @@ struct IcapRequest {
 
 async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<()> {
     let mut reader = BufReader::new(stream);
-    let deadline = std::time::Duration::from_millis(state.settings.scan.request_deadline_ms);
+    let deadline = std::time::Duration::from_millis(state.settings().scan.request_deadline_ms);
 
     // Loop to handle multiple requests on the same connection (keep-alive).
     loop {
@@ -315,7 +316,7 @@ async fn handle_options(reader: &mut BufReader<TcpStream>, state: &AppState) -> 
          ISTag: \"{}\"\r\n\
          Max-Connections: 256\r\n\
          Options-TTL: 3600\r\n",
-        state.settings.scan.icap_preview_bytes,
+        state.settings().scan.icap_preview_bytes,
         escape_header_value(&istag(state)),
     );
     write_simple_response(reader.get_mut(), 200, "OK", &headers).await
@@ -340,7 +341,7 @@ async fn handle_scan(
     }
 
     // No Preview — read the complete encapsulated body, then scan.
-    let body = read_chunked(reader, state.settings.scan.max_body_bytes).await?;
+    let body = read_chunked(reader, state.settings().scan.max_body_bytes).await?;
     let report = scan_body(&body, content_type.as_deref(), state).await;
 
     tracing::info!(
@@ -384,7 +385,7 @@ async fn handle_preview(
     preview_size: usize,
     started: Instant,
 ) -> crate::Result<()> {
-    let preview_size = preview_size.min(state.settings.scan.icap_preview_bytes);
+    let preview_size = preview_size.min(state.settings().scan.icap_preview_bytes);
 
     // Read preview-sized chunks of data.
     let mut preview_body = Vec::with_capacity(preview_size);
@@ -440,7 +441,11 @@ async fn handle_preview(
 
     // Continue reading the complete encapsulated body.
     let mut full_body = preview_body;
-    let rest = read_chunked(reader, state.settings.scan.max_body_bytes - full_body.len()).await?;
+    let rest = read_chunked(
+        reader,
+        state.settings().scan.max_body_bytes - full_body.len(),
+    )
+    .await?;
     full_body.extend_from_slice(&rest);
 
     // Full scan.
@@ -489,7 +494,7 @@ async fn scan_body(
         Bytes::copy_from_slice(body),
     );
 
-    let key = crate::cache::key_for(&state.settings.cache.key_prefix, &scan_req.body);
+    let key = crate::cache::key_for(&state.settings().cache.key_prefix, &scan_req.body);
     let payload_hash = crate::cache::hash_payload(&scan_req.body);
 
     if state.cache.is_enabled() {
@@ -500,17 +505,17 @@ async fn scan_body(
         }
     }
 
-    let report = if state.settings.llm.enabled || state.settings.sandbox.enabled {
+    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
         pipeline::run_deep(
             &scan_req,
-            &state.settings.scan,
-            &state.settings.llm,
-            &state.settings.sandbox,
+            &state.settings().scan,
+            &state.settings().llm,
+            &state.settings().sandbox,
             &key,
         )
         .await
     } else {
-        pipeline::run(&scan_req, &state.settings.scan)
+        pipeline::run(&scan_req, &state.settings().scan)
     };
 
     if state.cache.is_enabled() {
@@ -662,7 +667,7 @@ async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) ->
 /// count, and the body limit — all of which alter scan behaviour.
 fn istag(state: &AppState) -> String {
     let rules = pipeline::rules::rule_count();
-    let max_body = state.settings.scan.max_body_bytes;
+    let max_body = state.settings().scan.max_body_bytes;
     format!(
         "zephyrscan-{}-{}-{}",
         env!("CARGO_PKG_VERSION"),

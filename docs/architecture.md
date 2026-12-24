@@ -46,6 +46,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | ICAP Service | `src/server/icap.rs` | RFC 3507 listener, RESPMOD/REQMOD/OPTIONS |
 | HTTP API | `src/server/http.rs` | Scan endpoint, health check, status query |
 | Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; fails closed at startup |
+| Config Reload | `src/config/reload.rs` | Live policy reload on SIGHUP or file change; refuses a bad config, never half-applies |
 | Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
 | Precheck | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards |
 | Format Detection | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
@@ -807,6 +808,82 @@ A certificate that is valid but signed by a CA outside the bundle is also refuse
 - **No certificate hot reload.** Rotation needs a restart. A partial reload — new connections get the new cert, existing ones keep the old — invites believing a rotation completed when it did not.
 - **No revocation checking.** Chain verification and validity periods are enforced; OCSP/CRL are not.
 - **Handshakes are bounded** by `handshake_timeout_ms`, so a peer that opens a socket and never sends a `ClientHello` cannot hold a connection slot.
+
+## Live Configuration Reload
+
+The configuration used to be read once, at startup. `[reload]` makes policy
+swappable at runtime — off by default, because a config file is how policy is
+expressed and applying an edited one to a running gateway is a way to change
+detection fleet-wide with one typo, with no deploy to roll back.
+
+```
+SIGHUP ──┐
+         ├──> attempt()  ──> Settings::load ──> validate ──> plan() ──> merge() ──> replace_settings()
+file ────┘                        │                  │            │           │             │
+changed                           ▼                  ▼            ▼           ▼             ▼
+                              parse error      incoherent    what changed  restore      atomic Arc
+                              → REJECTED       → REJECTED    what needs    restart-      swap; no
+                              running kept     running kept  a restart     required      request sees
+                                                                          fields        a mixture
+```
+
+### The four properties that make it safe to enable
+
+1. **Refused, never partially applied.** A file that fails to parse or to
+   validate is rejected and the running configuration is kept. Validation
+   matters as much as parsing: it means an edit putting `suspect_threshold`
+   above `block_threshold` cannot be installed at runtime, exactly as it cannot
+   be installed at startup.
+
+2. **No request sees a mixture.** `AppState` holds `Arc<RwLock<Arc<Settings>>>`
+   and the swap is a single `Arc` store, so a reader gets one complete
+   configuration. Handlers take **one snapshot per request** — reading `scan`
+   from the old config and `cdr` from the new would evaluate a payload against
+   a policy that never existed in any file.
+
+   `settings()` returns a cloned `Arc`, not a guard. That is deliberate: a
+   request awaiting a scan must not hold a read lock, or a reload would block
+   for the duration of the slowest in-flight scan.
+
+3. **Only policy is reloaded, and that is enforced rather than documented.**
+   `merge()` copies every restart-required field back from the running
+   configuration, so an edit to `http_addr` cannot be stored — otherwise the
+   socket would stay put while `/api/v1/status` began reporting an address the
+   process is not bound to. The list of those settings
+   (`reload::RESTART_REQUIRED`) is what `plan()` iterates to decide what to
+   report, so a setting cannot be declared as needing a restart without also
+   being compared. A test changes each one in isolation and asserts it is named.
+
+4. **Failure is visible.** Applied and refused reloads are counted separately and
+   exposed in `/api/v1/status`. Without that, "nothing changed" and "your edit
+   was refused" look identical from outside.
+
+### Two triggers, one code path
+
+SIGHUP bumps a generation counter in `Lifecycle`; the file watcher stats the main
+config file **and every file it includes**. Either way the same `attempt()` runs,
+so there is no second implementation to drift.
+
+SIGHUP is handled separately from SIGINT/SIGTERM. Reloading policy and draining a
+node are different requests, and conflating them would mean that tightening a
+threshold takes the node out of the load balancer.
+
+The file watcher polls modification times rather than using inotify. Config
+directories hold a handful of rarely-changing files, and polling behaves
+identically on every platform and on the network and container-overlay
+filesystems where inotify events famously do not fire.
+
+### What this deliberately does not do
+
+- **No reload of listener, TLS, logging or cache-connection settings.** Each is
+  named in a WARN line with its reason rather than being silently dropped.
+- **No reload of the YARA rule set here.** Rules already have their own hot
+  reload (`scan.rules_hot_reload`), with version history and rollback; this
+  module does not duplicate it.
+- **No per-key diff in the log.** The reload line names *sections* that changed,
+  never values. Config values include API keys and the rule-distribution
+  signing key, so a key-level diff would put secrets in the log (invariant 2).
+  Error messages from the config loader are redacted for the same reason.
 
 ## Cache
 

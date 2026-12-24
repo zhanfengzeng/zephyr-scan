@@ -90,6 +90,15 @@ pub struct Lifecycle {
     in_flight: AtomicU64,
     /// Set once a drain has been requested, so a repeated signal is idempotent.
     drain_requested: AtomicU8,
+    /// Config-reload generation. Bumped by a SIGHUP (or any other trigger) and
+    /// watched by the reload task, so "please reload" is a counter rather than
+    /// a channel that can be full, absent or dropped.
+    reload_generation: AtomicU64,
+    /// Reloads that succeeded, and reloads that were refused. Surfaced so an
+    /// operator can tell "nothing has changed" from "your edit was rejected" —
+    /// without this, a rejected config and no config change look identical.
+    reloads_applied: AtomicU64,
+    reloads_rejected: AtomicU64,
 }
 
 impl Default for Lifecycle {
@@ -105,6 +114,9 @@ impl Lifecycle {
             state: AtomicU8::new(LifecycleState::Starting as u8),
             in_flight: AtomicU64::new(0),
             drain_requested: AtomicU8::new(0),
+            reload_generation: AtomicU64::new(0),
+            reloads_applied: AtomicU64::new(0),
+            reloads_rejected: AtomicU64::new(0),
         }
     }
 
@@ -205,6 +217,57 @@ impl Lifecycle {
     /// Requests currently being served.
     pub fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::SeqCst)
+    }
+
+    // ─── config reload signalling ────────────────────────────────────────
+
+    /// Ask for a configuration reload.
+    ///
+    /// Bumps a generation counter rather than sending on a channel. A channel
+    /// can be full, can be absent, and a `try_send` that fails silently loses
+    /// the request; a counter cannot lose one, because the watcher compares
+    /// against the generation it last handled rather than consuming a message.
+    /// Ten SIGHUPs in a row therefore cause one reload attempt, not ten.
+    pub fn request_reload(&self) -> u64 {
+        self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Current reload generation.
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_generation.load(Ordering::SeqCst)
+    }
+
+    /// Resolve once the reload generation moves past `seen`.
+    ///
+    /// Polled at the same 10 ms granularity as [`Self::wait_for_drain`]: this
+    /// runs in a background task where a wakeup measured in milliseconds is
+    /// irrelevant next to how often anyone edits a config file.
+    pub async fn wait_for_reload(&self, seen: u64) -> u64 {
+        loop {
+            let now = self.reload_generation();
+            if now > seen {
+                return now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Record that a reloaded configuration was accepted and applied.
+    pub fn record_reload_applied(&self) {
+        self.reloads_applied.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Record that a reload was refused, and the running configuration kept.
+    pub fn record_reload_rejected(&self) {
+        self.reloads_rejected.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many reloads have been applied / refused.
+    pub fn reload_counts(&self) -> (u64, u64) {
+        (
+            self.reloads_applied.load(Ordering::SeqCst),
+            self.reloads_rejected.load(Ordering::SeqCst),
+        )
     }
 }
 

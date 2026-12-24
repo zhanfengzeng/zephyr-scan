@@ -103,6 +103,7 @@ failed to mount cannot quietly revert a section to built-in defaults — which f
 | `rules_dist.allow_downgrade` | `false` | Refusing an older bundle is what makes a replay of a known-weak rule set detectable |
 | `tls.enabled` | `true` whenever the API is reachable beyond loopback | API keys and verdicts cross the wire in the clear otherwise, and anyone on the path can rewrite a `Block` into an `Allow` |
 | `tls.client_ca_path` | set it if you can issue client certificates | mTLS authenticates at the transport layer — stronger than a bearer token, nothing on the wire to replay |
+| `reload.enabled` | `false` unless you specifically need live policy edits | Enabling it lets whoever writes the config file change detection policy at runtime, ACLs and RBAC included |
 
 ### Enabling TLS and mutual TLS
 
@@ -154,6 +155,42 @@ Two things to plan for:
 * **ICAP stays plaintext.** Terminate TLS for ICAP in a sidecar, or keep that
   listener on a trusted segment. The process warns about this at startup when
   `tls.enabled = true`.
+
+### Live configuration reload
+
+Off by default. Turn it on when a config edit should take effect without a
+rolling restart — typically a Kubernetes ConfigMap, where nobody is going to
+send a signal.
+
+```toml
+# conf/reload.toml
+[reload]
+enabled = true     # apply policy changes without a restart
+watch = true       # re-read when the file changes on disk
+interval_secs = 5
+```
+
+```bash
+kill -HUP $(pidof zephyr-scan)      # or just edit the file and wait
+curl -s localhost:8080/api/v1/status | jq '{config_reloads_applied, config_reloads_rejected}'
+```
+
+**What this costs you.** Enabling it means whoever can write the config file
+can change this gateway's detection policy *at runtime*. `acl.*` and `rbac.*`
+are reloaded, so an edit can revoke access — correct — or widen it. That is
+inherent, and it is why the default is off. If the config is writable by anyone
+you would not give the admin API key to, leave it disabled.
+
+**What it will not do.** Listener addresses, TLS material, log destinations and
+cache connections are never swapped at runtime; editing one is reported in a
+WARN line with the reason, and the running value is kept. A config file that
+fails to parse or validate is refused outright — the running configuration
+stays exactly as it was, and the refusal is logged at ERROR and counted in
+`config_reloads_rejected`.
+
+For a certificate rotation, or anything in the restart-required list, you still
+need a rolling restart — which the drain delay and grace period are there to
+make safe. See [Live Configuration Reload](api.md#live-configuration-reload).
 
 ### Enabling CDR (content disarm and reconstruction)
 
