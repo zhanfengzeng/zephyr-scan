@@ -12,10 +12,10 @@ zephyr-scan/
 │   │   ├── rule_dist.rs          # 24 rule distribution tests
 │   │   ├── decode.rs             # 11 decode / multi-view + base64 codec tests
 │   │   ├── verdict.rs            # 14 verdict fusion tests
-│   │   ├── analyzer.rs           # 41 AI analyzer tests
-│   │   ├── feedback.rs           # 4 FP/FN feedback loop tests
+│   │   ├── analyzer.rs           # 43 AI analyzer tests
+│   │   ├── feedback.rs           # 6 FP/FN feedback loop + label parse tests
 │   │   ├── cdr.rs                # 21 CDR reconstruction tests
-│   │   ├── heuristic.rs          # 13 heuristic analysis tests
+│   │   ├── heuristic.rs          # 17 heuristic analysis tests
 │   │   ├── ioc.rs                # 7 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
 │   │   ├── unpack.rs             # 7 archive extraction tests
@@ -25,11 +25,11 @@ zephyr-scan/
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── llm.rs                # 6 LLM analyzer tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
-│   │   └── mod.rs                # 18 pipeline orchestration tests
+│   │   └── mod.rs                # 20 pipeline orchestration + engine parse tests
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
 │   ├── rbac.rs                  # 17 role and permission tests
 │   ├── tenant.rs                # 17 tenant isolation tests
-│   ├── config/mod.rs             # 40 config loading tests
+│   ├── config/mod.rs             # 41 config loading tests
 │   ├── cache/mod.rs              # 12 multi-level cache tests
 │   ├── util/
 │   │   ├── logger.rs            # 6 logging tests
@@ -74,7 +74,17 @@ with `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):*
 unit (lib) tests = 605; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 + 12 = 103;
 **708 passing, 0 failed**.
 
-Nothing is pending execution. Every test in this repository has been run.
+> 16 unit tests added since that run (feedback persistence switch ×4 in
+> `http.rs`, label/engine parse round-trips ×4, config switch ×1, plus an
+> `#[ignore]` database round-trip in `report/store.rs` gated on
+> `ZEPHYRSCAN_TEST_DB_URL`, declared-encoding exemption ×4 in
+> `heuristic.rs`, drift-decoupling ×2 in `analyzer.rs`) are
+> **written but not yet executed**; the
+> measured totals above predate them.
+
+Nothing is pending execution except the 9 tests noted above (feedback
+persistence and parse round-trips, written alongside the P0 AI-enablement
+work).
 
 | Suite | Count | Result |
 |---|---|---|
@@ -292,10 +302,10 @@ assertions, so the bound now fails the build rather than a test.
 | `rule_dist.rs` | 24 | Bundle verification, same-length tamper rejected by the digest check, truncated file rejected by the size check, signature refusal under a wrong key, unsigned bundle refused when a key is configured, require-signature without key, missing manifest and missing listed file, empty bundle, unsupported schema, file-count and byte limits, path-traversal rejection on manifest names and archive members, downgrade refusal, HMAC-SHA256 against the RFC 4231 vector incl. long keys, order-independent signing payload, publish/verify round trip, off-by-default switch, empty-directory boundary, digest stability |
 | `decode.rs` | 11 | base64/hex/url decode, plain-text no-op, min-run false-positive guard, switch off, empty input, layer cap, volume cap, base64 encode/decode round-trip and padding |
 | `verdict.rs` | 14 | Threshold scoring, critical force-block, probabilistic OR, shadow mode, exceptions, tiered action |
-| `analyzer.rs` | 41 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, score drift monitoring, observed-score drift correctness, unscored-scan boundary, **placeholder-model refusal**, refusal degrades instead of blocking benign traffic, exact size boundary, large invalid file not misreported as a placeholder, missing file not misreported as a placeholder, minimum-size bound derived from the model contract |
-| `feedback.rs` | 4 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary |
+| `analyzer.rs` | 43 | ONNX loading, inference, multi-window tokenization, model-missing finding, threshold verdict, inference timeout degradation, drift decoupled from verdicts (drifted distribution never pollutes scan findings; drift metric rendered), observed-score drift correctness, unscored-scan boundary, **placeholder-model refusal**, refusal degrades instead of blocking benign traffic, exact size boundary, large invalid file not misreported as a placeholder, missing file not misreported as a placeholder, minimum-size bound derived from the model contract |
+| `feedback.rs` | 6 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary, label string round-trip, unknown label rejected |
 | `cdr.rs` | 21 | Markup disarm (script, DOCTYPE/ENTITY, event handlers, js URLs, stylesheet PI), JSON round-trip, PDF offset-preserving neutralisation, ZIP/OOXML macro and malicious-entry dropping, benign input delivered unchanged, re-scan gate declining a surviving threat, switch off, oversized/empty/unsupported boundaries, byte-helper edges |
-| `heuristic.rs` | 13 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control |
+| `heuristic.rs` | 17 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control, declared-encoding exemption (HL7 ED `^Base64^`, JSON Attachment.data) incl. name-alone boundary and short-attachment boundary |
 | `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
@@ -305,8 +315,8 @@ assertions, so the bound now fails the build rather than a test.
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
-| `mod.rs` | 18 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting |
-| `config/mod.rs` | 40 | Defaults, threshold validation, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
+| `mod.rs` | 20 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting, engine-name round-trip and unknown-value rejection (feedback persistence storage form) |
+| `config/mod.rs` | 41 | Defaults, threshold validation, feedback-persistence switch representable, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
 | `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |
@@ -320,7 +330,7 @@ assertions, so the bound now fails the build rather than a test.
 | `cache/mod.rs` | 12 | Multi-level (L1/L2) lookup, hash verification, backfill, tenant-scoped key isolation and default-tenant compatibility |
 | `collector.rs` | 7 | Report metadata extraction, max severity, engines, payload hash |
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
-| `http.rs` | 53 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header, readiness decision across all four lifecycle states, require_rules gating, corpus reason precedence, /ready body/status consistency, /health stays 200 while not ready, /ready exempt from RBAC and require_tenant |
+| `http.rs` | 57 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, feedback persistence without database 503 (submit + summary), persistence precedence under disabled switch, memory-mode acceptance, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header, readiness decision across all four lifecycle states, require_rules gating, corpus reason precedence, /ready body/status consistency, /health stays 200 while not ready, /ready exempt from RBAC and require_tenant |
 | `icap.rs` | 15 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag |
 | `server/tls.rs` | 19 | Off by default, disabled section ignores its own fields, enabled-without-cert and enabled-without-key rejected, cert and key must differ, empty `client_ca_path` rejected rather than read as "mTLS off", zero handshake timeout means unbounded, mode summary names the CA without leaking material, missing certificate names the path, empty/non-PEM certificate rejected distinctly, empty CA bundle named explicitly; and against real `rcgen` certificates: a valid pair loads and reports its chain length, a client CA turns on mTLS, a mismatched key is refused, a certificate file used as the key is reported as a missing key, disabled TLS never touches the files, `require_tls13` still loads, a full chain reports every certificate |
 | `tasks.rs` | 4 | Task lifecycle: register/complete, failure, unknown task, running status |

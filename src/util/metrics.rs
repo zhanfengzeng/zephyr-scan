@@ -53,6 +53,10 @@ pub struct Metrics {
     /// rejected, and without a counter that event exists only as a log line
     /// nobody greps.
     tls_handshake_failures: AtomicU64,
+    /// Scans observed while the AI score distribution was drifted beyond the
+    /// configured delta. Drift is operational (the metric + a warning log);
+    /// it never becomes a finding on an individual scan.
+    ai_drift_events: AtomicU64,
     /// Per-bucket cumulative latency counts (non-cumulative; render sums).
     latency_buckets: [AtomicU64; LATENCY_BUCKETS_MS.len()],
     latency_sum_ms: AtomicU64,
@@ -74,6 +78,7 @@ impl Default for Metrics {
             shadowed: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             tls_handshake_failures: AtomicU64::new(0),
+            ai_drift_events: AtomicU64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ms: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),
@@ -142,6 +147,16 @@ impl Metrics {
     /// TLS handshakes that have failed (for tests).
     pub fn tls_handshake_failures(&self) -> u64 {
         self.tls_handshake_failures.load(Ordering::Relaxed)
+    }
+
+    /// Count one scan observed under AI score drift.
+    pub fn record_ai_drift_event(&self) {
+        self.ai_drift_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Scans observed under drift (for tests and the status endpoint).
+    pub fn ai_drift_events(&self) -> u64 {
+        self.ai_drift_events.load(Ordering::Relaxed)
     }
 
     /// Verdict count for a given verdict (for tests).
@@ -228,6 +243,19 @@ impl Metrics {
             "zephyrscan_tls_handshake_failures_total",
             &[],
             self.tls_handshake_failures.load(Ordering::Relaxed),
+        );
+
+        out.push_str(
+            "# HELP zephyrscan_ai_drift_events_total Scans observed while the AI score \
+distribution was drifted beyond scan.ai_drift_threshold_delta. Operational \
+signal only; it never changes a verdict.\n",
+        );
+        out.push_str("# TYPE zephyrscan_ai_drift_events_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_ai_drift_events_total",
+            &[],
+            self.ai_drift_events.load(Ordering::Relaxed),
         );
 
         // Latency histogram (cumulative buckets + sum + count).

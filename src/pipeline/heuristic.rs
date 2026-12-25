@@ -83,14 +83,61 @@ fn check_node_count(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Findin
     }
 }
 
+/// Field names that conventionally carry attachment payloads in JSON
+/// documents (FHIR `Attachment.data`, profile photos, content blobs).
+const ATTACHMENT_FIELD_HINTS: [&str; 4] = ["data", "photo", "attachment", "content"];
+
+/// True when the field carries encoded data that its own carrier structure
+/// *declares*, so a high-entropy / long encoded value is the expected form
+/// rather than an anomaly:
+///
+/// - **HL7 ED** (encapsulated data): the field's components declare the
+///   encoding before the blob — `…^Base64^…` or the table-0191 code `…^BA^…`.
+///   A clinical report attached to an ORU/MDM message is exactly this.
+/// - **JSON attachment convention**: an attachment-named field (`data`,
+///   `photo`, …) holding pure base64, as in FHIR `Attachment.data`.
+///
+/// Security is not weakened by the exemption: a payload hidden in a declared
+/// channel is still decoded and re-scanned by the decode layer (stage 4.2),
+/// which is the component whose job is judging *content* rather than
+/// *shape*. What the exemption removes is a Warn on every legitimate
+/// clinical attachment — the false positives a healthcare gateway cannot
+/// ship with.
+fn is_declared_encoding(field: &crate::pipeline::FieldValue) -> bool {
+    let lower = field.value.to_ascii_lowercase();
+    if lower.contains("^base64^") || lower.contains("^ba^") {
+        return true;
+    }
+    let name = field.name.to_ascii_lowercase();
+    ATTACHMENT_FIELD_HINTS.iter().any(|h| name.contains(h)) && is_pure_base64(&field.value)
+}
+
+/// True for a non-empty value made exclusively of base64 alphabet characters
+/// (min length 32 so ordinary short words never qualify).
+fn is_pure_base64(value: &str) -> bool {
+    let mut n = 0usize;
+    for c in value.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=') {
+            return false;
+        }
+        n += 1;
+    }
+    n >= 32
+}
+
 /// Detect field value entropy anomaly.
 ///
 /// High-entropy content typically indicates encoded, encrypted, or
-/// obfuscated payloads.
+/// obfuscated payloads. Fields whose carrier structure declares an encoding
+/// (HL7 ED attachments, JSON `Attachment.data`) are exempt — see
+/// [`is_declared_encoding`].
 fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
         if field.value.len() < 32 {
             continue; // Skip short fields
+        }
+        if is_declared_encoding(field) {
+            continue; // Declared attachment channel, not an anomaly
         }
         let entropy = shannon_entropy(field.value.as_bytes());
         if entropy > cfg.heuristic_entropy_threshold {
@@ -111,6 +158,9 @@ fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Fin
 /// Detect oversized field values.
 fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
+        if is_declared_encoding(field) {
+            continue; // A declared attachment may legitimately be large
+        }
         if field.value.len() > cfg.heuristic_max_field_len {
             findings.push(Finding::new(
                 Engine::Rule,
@@ -155,12 +205,19 @@ fn check_control_chars(parsed: &Parsed, findings: &mut Vec<Finding>) {
 /// Encoded content is commonly used to hide malicious payloads. Detection:
 /// - Consecutive base64 characters (A-Z, a-z, 0-9, +, /, =) over 200 chars
 /// - Consecutive hex characters (0-9, a-f, A-F) over 200 chars
+///
+/// Fields whose carrier declares the encoding (HL7 ED attachments, JSON
+/// `Attachment.data`) are exempt — see [`is_declared_encoding`]. Undeclared
+/// encoded runs keep the signal.
 fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
     const ENCODED_THRESHOLD: usize = 200;
 
     for field in &parsed.values {
         if field.value.len() < ENCODED_THRESHOLD {
             continue;
+        }
+        if is_declared_encoding(field) {
+            continue; // Declared attachment channel, not hidden content
         }
 
         // Detect consecutive base64 runs
@@ -346,8 +403,10 @@ mod tests {
             heuristic_max_field_len: 100,
             ..Default::default()
         };
-        let long_value = "x".repeat(200);
-        let parsed = make_parsed(vec![("data", &long_value)]);
+        // "note" (not attachment-named) with prose that is not pure base64 —
+        // attachment-named pure-base64 fields are exempt from length too.
+        let long_value = "an ordinary prose value with spaces, deliberately long ".repeat(4);
+        let parsed = make_parsed(vec![("note", &long_value)]);
         let findings = analyze(&parsed, &cfg);
         assert!(findings
             .iter()
@@ -369,7 +428,10 @@ mod tests {
     fn base64_encoded_is_detected() {
         let cfg = ScanConfig::default();
         let b64 = "SGVsbG8gV29ybGQ=".repeat(50); // ~850 chars of base64
-        let parsed = make_parsed(vec![("data", &b64)]);
+                                                 // "note": an undeclared field. A base64 run in a field that declares
+                                                 // nothing is the anomaly; attachment-named fields are exempt (see
+                                                 // declared_attachment_is_exempt).
+        let parsed = make_parsed(vec![("note", &b64)]);
         let findings = analyze(&parsed, &cfg);
         assert!(findings
             .iter()
@@ -380,11 +442,80 @@ mod tests {
     fn hex_encoded_is_detected() {
         let cfg = ScanConfig::default();
         let hex = "4142434445464748".repeat(30); // ~480 chars of hex
-        let parsed = make_parsed(vec![("data", &hex)]);
+        let parsed = make_parsed(vec![("note", &hex)]);
         let findings = analyze(&parsed, &cfg);
         assert!(findings
             .iter()
             .any(|f| f.rule_id == "heuristic.encoded_content"));
+    }
+
+    // ─── Declared-encoding exemption ────────────────────────────────────
+
+    /// Negative: an HL7 OBX ED field that declares `^Base64^` encapsulated
+    /// data (a clinical attachment) raises no encoded-content or entropy
+    /// finding — flagging every legitimate attachment is the false positive
+    /// a healthcare gateway cannot ship with.
+    #[test]
+    fn hl7_declared_attachment_is_exempt() {
+        let cfg = ScanConfig::default();
+        let blob = "c3RhbmRhcmQgYmFzZTY0IGF0dGFjaG1lbnQgYmxvYiBvZiBhIHJlcG9ydA==".repeat(8);
+        let field = format!("application/pdf^Base64^{blob}");
+        let parsed = make_parsed(vec![("OBX.5", &field)]);
+        let findings = analyze(&parsed, &cfg);
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.encoded_content"));
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.high_entropy"));
+    }
+
+    /// Negative: a JSON `Attachment.data`-style field (FHIR convention)
+    /// holding pure base64 is exempt; the decode layer (stage 4.2) is what
+    /// judges the decoded content, so coverage does not rest on this Warn.
+    #[test]
+    fn declared_attachment_is_exempt() {
+        let cfg = ScanConfig::default();
+        let b64 = "c3RhbmRhcmQgYmFzZTY0IGF0dGFjaG1lbnQgYmxvYiBvZiBhIHJlcG9ydA==".repeat(8);
+        let parsed = make_parsed(vec![("attachments.data", &b64)]);
+        let findings = analyze(&parsed, &cfg);
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.encoded_content"));
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.high_entropy"));
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.field_too_long"));
+    }
+
+    /// Boundary: an attachment-named field whose value is NOT pure base64
+    /// (mixed content, e.g. prose) keeps the normal checks — the exemption
+    /// is for declared encodings, not for the field name alone.
+    #[test]
+    fn attachment_name_alone_is_not_exempt() {
+        let cfg = ScanConfig {
+            heuristic_max_field_len: 64,
+            ..Default::default()
+        };
+        let mixed = "not base64 !@#$ because it has spaces and punctuation ".repeat(4);
+        let parsed = make_parsed(vec![("data", &mixed)]);
+        let findings = analyze(&parsed, &cfg);
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "heuristic.field_too_long"));
+    }
+
+    /// Boundary: a base64 run shorter than the 32-char purity minimum in an
+    /// attachment-named field is too short for any content check anyway —
+    /// well-formed either way, no panic, no finding.
+    #[test]
+    fn short_attachment_is_ignored() {
+        let cfg = ScanConfig::default();
+        let parsed = make_parsed(vec![("data", "c2hvcnQ=")]);
+        let findings = analyze(&parsed, &cfg);
+        assert!(findings.is_empty());
     }
 
     // ─── Utility functions ──────────────────────────────────────────────

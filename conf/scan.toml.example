@@ -261,9 +261,10 @@ heuristic_max_nodes = 100000
 #            random data is 7.5-8.0
 #   Recommend:
 #     Strict (more alerts):    4.0
-#     Balanced:                4.5
+#     Balanced:                4.8 (default — measured: benign log/SQL text
+#                                  peaks ~4.6, random base64 starts ~5.5)
 #     Lenient (fewer FPs):     5.0
-heuristic_entropy_threshold = 4.5
+heuristic_entropy_threshold = 4.8
 
 # Maximum allowed field value length
 #   Type:    Integer
@@ -388,10 +389,15 @@ ai_inference_timeout_ms = 2000
 #   Range:   0.0 ~ 1.0, 0.0 disables drift monitoring
 #   Meaning: Maximum tolerated absolute difference between the configured
 #            ai_threshold and the observed mean AI probability. Once at least
-#            DRIFT_MIN_SAMPLES inferences have been observed, a sustained
-#            deviation beyond this delta emits an `ai.drift_detected` warning so
-#            operators learn the model no longer matches its calibration.
-#   Note:    Monitoring only — a drift finding never changes the verdict.
+#            DRIFT_MIN_SAMPLES inferences have been observed, a deviation
+#            beyond this delta surfaces as the zephyrscan_ai_drift_events_total
+#            metric and an edge-triggered warning log, so operators learn the
+#            model no longer matches its calibration.
+#   Note:    Monitoring only — drift never changes a verdict. It describes the
+#            fleet baseline, not the payload: attaching it to individual scans
+#            previously flagged every benign file after a run of malicious
+#            traffic dragged the mean up (measured 27–62% benign FPs from this
+#            alone on the corpus gate).
 ai_drift_threshold_delta = 0.25
 
 # Feedback loop switch
@@ -405,6 +411,23 @@ ai_drift_threshold_delta = 0.25
 #            holds payload bytes, so leaving this on is safe. Turn it off only
 #            if the deployment must not retain operator notes at all.
 feedback_enabled = true
+
+# Feedback persistence (durable storage write-through)
+#   Type:    Boolean
+#   Default: false
+#   Meaning: When true, every accepted feedback record is also written to the
+#            `feedback_records` table in the report database (reuses
+#            cache.persistence — PostgreSQL/MySQL, created automatically),
+#            so labels survive a restart and can be exported for rule and
+#            model tuning. GET /api/v1/feedback then reads from the database.
+#            When false (default), the bounded in-memory ring is used and
+#            records are lost on restart.
+#   Errors:  With persistence on, a failed database write returns HTTP 503 to
+#            the caller instead of silently dropping the label — an operator
+#            told "accepted" must be able to trust that it is durably
+#            recorded. The in-memory ring is still updated first either way.
+#   Requires: cache.persistence to be configured (see cache.toml.example).
+feedback_persistence = false
 
 # ┌─────────────────────────────────────────────────────────────────────────┐
 # │  Verdict Thresholds                                                     │

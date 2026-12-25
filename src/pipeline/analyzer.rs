@@ -121,34 +121,39 @@ pub fn observed_flagged() -> u64 {
     drift().flagged()
 }
 
-/// Record one AI inference score and return a drift finding when the observed
-/// mean has moved more than `delta` from the reference (the configured
-/// threshold). Returns an empty vector when drift monitoring is disabled
-/// (`delta == 0`) or there is insufficient data (fewer than [`DRIFT_MIN_SAMPLES`]).
-pub fn observe_score(score: f32, reference: f32, delta: f32, flagged: bool) -> Vec<Finding> {
+/// Record one AI inference score and report whether the observed mean has
+/// moved more than `delta` from the reference (the configured threshold).
+///
+/// Drift is an **operational signal, not per-scan evidence**: it questions the
+/// fleet baseline ("is the model still deployed against the traffic it was
+/// tuned for?"), not this payload. It therefore never becomes a finding on an
+/// individual scan — attaching it did exactly the wrong thing: a deployment
+/// whose traffic mix skewed malicious dragged the running mean up, and every
+/// *subsequent benign* payload was flagged `suspicious` by a warning that had
+/// nothing to do with it (measured: 27–62% benign false positives on the
+/// corpus gate from this alone). The caller surfaces drift through the
+/// `zephyrscan_ai_drift_events_total` metric and an edge-triggered warning
+/// log instead; the verdict stays a function of the payload's own evidence.
+///
+/// Returns `false` when drift monitoring is disabled (`delta == 0`) or there
+/// is insufficient data (fewer than [`DRIFT_MIN_SAMPLES`]).
+pub fn observe_score(score: f32, reference: f32, delta: f32, flagged: bool) -> bool {
     drift().observe(score, flagged);
 
     if delta <= 0.0 || drift().count() < DRIFT_MIN_SAMPLES {
-        return Vec::new();
+        return false;
     }
 
     let mean = drift().mean();
-    let shift = (mean - reference).abs();
-    if shift > delta {
-        return vec![Finding::new(
-            Engine::Ai,
-            "ai.drift_detected",
-            Severity::Warn,
-            format!(
-                "AI score distribution drift: observed mean {mean:.3} vs reference {reference:.3} (delta {shift:.3} > {delta:.3})"
-            ),
-        )];
-    }
-    Vec::new()
+    (mean - reference).abs() > delta
 }
 
 /// Minimum observations before drift is judged (avoids noise on a cold start).
 pub const DRIFT_MIN_SAMPLES: u64 = 20;
+
+/// Edge-triggered drift state, so the warning log fires on the *transition*
+/// into (and out of) drift rather than on every scan while drifted.
+static DRIFT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Fast-mode analysis result.
 #[derive(Debug, Clone)]
@@ -663,16 +668,17 @@ pub fn analyze_or_degraded(parsed: &Parsed) -> Vec<Finding> {
 /// - `budget` caps wall-clock inference; on expiry an `ai.inference_timeout`
 ///   Warn finding is returned (degradation, never a hang).
 /// - `drift_delta` enables drift monitoring: after observing this inference's
-///   score, if the running mean has shifted more than `drift_delta` from
-///   `reference` (the configured threshold), an `ai.drift_detected` Warn
-///   finding is appended.
+///   score, a running-mean shift beyond `drift_delta` from `reference` (the
+///   configured threshold) is surfaced as a **metric and a warning log** —
+///   never as a finding on this scan. Drift describes the fleet baseline,
+///   not the payload (see [`observe_score`]).
 pub fn analyze_or_degraded_budgeted(
     parsed: &Parsed,
     budget: Option<std::time::Duration>,
     reference: f32,
     drift_delta: f32,
 ) -> Vec<Finding> {
-    let (mut findings, observed) = match ANALYZER.get() {
+    let (findings, observed) = match ANALYZER.get() {
         Some(analyzer) => analyzer.analyze_budgeted_scored(parsed, budget),
         None => (vec![model_missing_finding()], None),
     };
@@ -685,7 +691,30 @@ pub fn analyze_or_degraded_budgeted(
     // spurious drift alarms.
     if let Some(score) = observed {
         let flagged = findings.iter().any(|f| f.rule_id == "ai.classifier");
-        findings.append(&mut observe_score(score, reference, drift_delta, flagged));
+        if observe_score(score, reference, drift_delta, flagged) {
+            crate::util::metrics::global().record_ai_drift_event();
+            use std::sync::atomic::Ordering;
+            if !DRIFT_ACTIVE.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: "audit",
+                    event = "ai.drift_detected",
+                    observed_mean = drift().mean(),
+                    reference,
+                    delta = drift_delta,
+                    samples = drift().count(),
+                    "AI score distribution drifted from the reference; the metric zephyrscan_ai_drift_events_total counts every affected scan. This is an operational signal and does not change any verdict."
+                );
+            }
+        } else {
+            use std::sync::atomic::Ordering;
+            if DRIFT_ACTIVE.swap(false, Ordering::Relaxed) {
+                tracing::info!(
+                    target: "audit",
+                    event = "ai.drift_recovered",
+                    "AI score distribution returned within the configured delta"
+                );
+            }
+        }
     }
 
     findings
@@ -1091,12 +1120,33 @@ mod tests {
         assert!(shift > 0.25, "mean {mean} should be far from reference");
     }
 
-    /// Switch: with delta 0, drift monitoring never emits a finding.
+    /// Switch: with delta 0, drift monitoring never reports drift.
     #[test]
     fn drift_disabled_is_silent() {
-        // observe_score with delta 0 must return empty regardless of history.
-        let findings = observe_score(0.99, 0.0, 0.0, false);
-        assert!(findings.is_empty());
+        // observe_score with delta 0 must return false regardless of history.
+        assert!(!observe_score(0.99, 0.0, 0.0, false));
+    }
+
+    /// Positive: a genuinely drifted global distribution is *reported*
+    /// (metric + edge-triggered log) but never becomes a finding on an
+    /// individual scan — the exact failure this prevents: a traffic mix that
+    /// skews malicious dragged the running mean up and every subsequent
+    /// benign payload was flagged suspicious by a warning that had nothing
+    /// to do with it.
+    #[test]
+    fn drifted_distribution_never_pollutes_scan_findings() {
+        // Drive the process-global mean far from the reference, then run a
+        // scan: whatever the payload, the drift signal must stay out of its
+        // findings.
+        for _ in 0..(DRIFT_MIN_SAMPLES + 5) {
+            observe_score(0.99, 0.0, 0.25, true);
+        }
+        let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.0, 0.25);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "ai.drift_detected"),
+            "drift is an operational signal and must not be a per-scan finding"
+        );
     }
 
     /// Boundary: an empty drift registry reports a zero mean.
@@ -1195,7 +1245,7 @@ mod tests {
 
     /// Positive: drift is never reported for scans where no window was scored.
     /// Runs against the process-global drift counter, so the assertion is on
-    /// the absence of a drift *finding* rather than on counter values, which
+    /// the absence of drift signaling rather than on counter values, which
     /// sibling tests mutate concurrently.
     #[test]
     fn unscored_scans_emit_no_drift_finding() {
@@ -1207,5 +1257,18 @@ mod tests {
                 "an unscored scan must never produce a drift finding"
             );
         }
+    }
+
+    /// Positive: the drift metric is the operational channel that replaced
+    /// per-scan findings — recorded events are counted and rendered.
+    #[test]
+    fn drift_metric_counts_events() {
+        let m = crate::util::metrics::global();
+        let before = m.ai_drift_events();
+        m.record_ai_drift_event();
+        assert!(m.ai_drift_events() > before);
+        assert!(m
+            .render_prometheus()
+            .contains("zephyrscan_ai_drift_events_total"));
     }
 }

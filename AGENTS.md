@@ -66,7 +66,9 @@ Rule distribution is a **detection-disablement channel**: whoever can write to t
 ## Development Commands
 
 ```bash
-export PATH="/c/Users/admin/.cargo/bin:$PATH"  # Required in every shell
+# Rust is not on the default PATH on either dev machine — add it first:
+export PATH="$HOME/.cargo/bin:$PATH"              # macOS / Linux (rustup)
+export PATH="/c/Users/admin/.cargo/bin:$PATH"     # Windows Git Bash
 
 cargo build                    # debug build
 cargo build --release          # release build
@@ -92,6 +94,11 @@ curl -X POST http://localhost:8080/api/v1/rules/reload
 # Detection and performance gates (used by CI)
 cargo test --test test_corpus_regression
 python scripts/benchmark.py --url http://127.0.0.1:8080 --gate
+
+# AI model pipeline (L2) — deterministic, nothing committed to git
+python3 scripts/build_dataset.py                      # corpus -> data/ (~6.5k samples, held-out test bank)
+python3 scripts/train_model.py                        # -> models/zephyrscan-v1.onnx + metrics.json
+python3 scripts/evaluate_corpus.py --gate             # engine-level corpus eval (Wilson CI), server must run
 ```
 
 ## Configuration Structure
@@ -155,14 +162,25 @@ nothing about running tests, do not run them.
 | `docs/deployment.md` | Deployment guide |
 | `docs/testing.md` | Testing documentation |
 | `docs/supply-chain.md` | SBOM, robustness regression, corpus and performance gates |
+| `scripts/build_dataset.py` | Deterministic labeled corpus generator (held-out test bank, hard negatives) |
+| `scripts/train_model.py` | L2 model training + ONNX export (parser-view aligned, threshold selection) |
+| `scripts/evaluate_corpus.py` | Engine-level corpus gate with Wilson confidence intervals |
 | `.skills/` | AI agent skill definitions |
 
 ## Environment Constraints
 
-- No administrator privileges
-- Git credential helper is broken (`git push` errors but succeeds)
-- Docker is not installed
-- Rust not on default PATH — must be added manually
+Two dev machines are in use; both constraints apply unless noted:
+
+- Rust is installed via rustup but **not on the default PATH** on either
+  machine — add `$HOME/.cargo/bin` (or `/c/Users/admin/.cargo/bin` on
+  Windows Git Bash) in every shell before invoking cargo.
+- **Windows box**: no administrator privileges; the git credential helper is
+  broken (`git push` prints an error but the push succeeds — treat the error
+  as noise, do not "fix" it); Docker is not installed.
+- **macOS box**: Docker availability unknown — do not assume it; if crates.io
+  / static.rust-lang.org downloads crawl, set
+  `RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static` (the USTC
+  mirror measured ~1 MB/s where the official CDN gave ~8 KB/s).
 
 ## Commit Convention
 
