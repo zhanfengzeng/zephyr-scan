@@ -69,6 +69,16 @@ max_input_chars = 8000
 # ═══════════════════════════════════════════════════════════════════════════
 #  Prompt Configuration — Customizable Analysis Prompts
 # ═══════════════════════════════════════════════════════════════════════════
+#
+#  NOTE on prompt injection: the scanned document is adversarial input. In
+#  every prompt mode the engine (a) wraps the document in untrusted-content
+#  delimiters and instructs the model to treat it as data, never instructions,
+#  (b) neutralises delimiter occurrences inside the payload so it cannot break
+#  out of the data block, (c) accepts only the three known verdict values —
+#  anything else is a visible llm.verdict_parse_error warning, and (d) raises
+#  llm.prompt_injection_suspected when the extracted text itself contains
+#  injection phrasings, regardless of what the model answers. A custom prompt
+#  cannot disable these; the untrusted-content contract is always appended.
 
 # Prompt mode
 #   Type:    String
