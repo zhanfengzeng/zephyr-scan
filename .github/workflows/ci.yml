@@ -99,6 +99,19 @@ jobs:
             --json benchmark-ci.json \
             --gate
 
+      - name: Corpus detection gate (held-out, Wilson-interval reported)
+        run: |
+          # Regenerate the deterministic corpus (~150 docs at ci scale) and
+          # gate detection / false-positive rates against it. The corpus is
+          # generated, not committed: same seed -> same bytes.
+          python3 scripts/build_dataset.py --preset ci --out data-ci
+          python3 scripts/evaluate_corpus.py \
+            --url http://127.0.0.1:8080 \
+            --corpus data-ci/test \
+            --out corpus-eval-ci.md \
+            --json-out corpus-eval-ci.json \
+            --gate
+
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@v4
@@ -107,6 +120,16 @@ jobs:
           path: |
             benchmark-ci.md
             benchmark-ci.json
+          if-no-files-found: warn
+
+      - name: Upload corpus evaluation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-eval
+          path: |
+            corpus-eval-ci.md
+            corpus-eval-ci.json
           if-no-files-found: warn
 
       - name: Upload server log on failure

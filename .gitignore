@@ -11,6 +11,9 @@ venv/
 # Models (large binaries, tracked separately)
 *.onnx
 
+# Training corpus — regenerated deterministically (scripts/build_dataset.py)
+/data/
+
 # Config with secrets
 conf/zephyrscan.toml
 .env

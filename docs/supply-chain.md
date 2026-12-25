@@ -101,6 +101,50 @@ cargo test --test test_corpus_regression
 
 CI runs this as a dedicated step on both Linux and Windows.
 
+## Scaled Corpus Evaluation (held-out, Wilson-interval reported)
+
+The 7+4 fixture corpus pins exact behaviour on hand-written samples, but it
+cannot say anything statistical: "100% (3/3)" is not evidence of a detection
+rate. `scripts/build_dataset.py` generates a deterministic labeled corpus
+(~6.5k XML/HL7/JSON documents, 16 malicious families including
+base64/hex/percent/nested obfuscation variants, benign documents with
+deliberate hard negatives: benign SQL in slow-query logs, legitimate Base64
+blobs, prose mentioning "script"/"select"), with **disjoint banks between
+train/val and test** so evaluation measures generalization, not memorization.
+
+The corpus is not committed — the script is the corpus: the same seed always
+reproduces the same bytes, and CI regenerates it on demand (`--preset ci`
+for a ~150-doc gate-sized subset).
+
+`scripts/evaluate_corpus.py` scans a corpus split through the running engine
+and reports detection per family/format and false positives with **Wilson 95%
+confidence intervals** — a rate measured on N samples is an estimate, and the
+interval is the honest statement of what N supports.
+
+```bash
+python scripts/build_dataset.py                 # full corpus -> data/
+python scripts/evaluate_corpus.py --gate        # against a running engine
+```
+
+| Gate | Value |
+|---|---|
+| Overall detection (malicious test docs) | ≥ 60% |
+| Core family detection (structural attacks: XXE, entity expansion, XSLT, script, prototype pollution, deserialization) | ≥ 90% each |
+| Variant family detection (payload classes: SQLi, XSS, command/SOAP injection, traversal, SSRF) | ≥ 40% each without the AI model — catching unseen variants is L2's job, not L1's |
+| False positives (benign test docs) | ≤ 3% |
+| Corpus size floor | ≥ 30 malicious, ≥ 100 benign |
+
+**Measured baseline (default config, no AI model, held-out test bank):
+87.7% detection, 0.00% false positives (0/900).** All core families at 100%;
+variant families between 47% and 82% — the gap the L2 model closes. **With
+the trained model installed (`scan.ai_enabled = true`): 99.7% detection,
+0.33% false positives (3/900)** — the AI layer's contribution lands almost
+entirely on the held-out variants (see [models/README.md](../models/README.md)).
+
+The same corpus trains the L2 model (`scripts/train_model.py`); model-only
+metrics land in `models/zephyrscan-v1-metrics.json`, engine-level metrics in
+the CI artifact `corpus-eval-ci.md`.
+
 ## Performance and Detection Thresholds
 
 Targets were documented and printed in `docs/benchmark.md`, but **nothing enforced

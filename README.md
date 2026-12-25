@@ -54,7 +54,11 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 | L3 | 💬 LLM analysis | s | Zero-days, social engineering |
 | L3 | 🧪 Sandbox *(optional)* | min | Runtime behavior |
 
-L1 + L1.5 on by default. L2 requires a model. L3 layers are optional.
+L1 + L1.5 on by default. L2 ships a reproducible training recipe
+(`scripts/build_dataset.py` → `scripts/train_model.py`; measured 99.7% detection /
+0.22% FP on a held-out synthetic corpus — see [models/README.md](models/README.md))
+and is enabled by pointing `scan.model_path` at the trained artifact. L3 layers
+are optional.
 
 ## 🎯 Threat Coverage
 

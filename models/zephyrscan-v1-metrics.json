@@ -1,0 +1,31 @@
+{
+  "model": "zephyrscan-v1.onnx",
+  "contract": {
+    "input": "input_ids int64 [batch,512]",
+    "output": "malicious_prob f32 [batch,1]"
+  },
+  "threshold": 0.05,
+  "seed": 42,
+  "epochs": 8,
+  "lr": 0.001,
+  "fp_target": 0.01,
+  "val": {
+    "malicious_docs": 180,
+    "clean_docs": 600,
+    "detected": 176,
+    "detection_rate": 0.9777777777777777,
+    "false_positives": 0,
+    "fp_rate": 0.0,
+    "auc": 0.9781851851851852
+  },
+  "test": {
+    "malicious_docs": 300,
+    "clean_docs": 900,
+    "detected": 293,
+    "detection_rate": 0.9766666666666667,
+    "false_positives": 6,
+    "fp_rate": 0.006666666666666667,
+    "auc": 0.9788444444444444
+  },
+  "trained_at": "2026-12-25T15:26:59Z"
+}
