@@ -1,3 +1,12 @@
+> **执行状态(2026-12-27 晨)**:S0 已由 P1 推送关闭;R1–R8 全部完成并验证
+> (提交 720f492,756 测试通过,语料门禁 88.0%/0.00% PASS);O1–O6 全部完成
+> (提交 e66d34e,705 测试通过);U1–U6 按有界切片完成并记录取舍
+> (提交 74290a2,U5/U6 的决策见 docs/architecture.md「Accepted
+> Limitations」)。后续夜间批次修复了流式早判的 O(n²) 重扫(提交
+> 4649f41,10MiB p50 1905→187ms)。唯一遗留:feed 由环形缓冲/DB 落库,
+> 再训练管道与例外规则生成未接(见 U4);cargo-fuzz 仅 CI(ubuntu)可跑,
+> macOS 本地 sancov 链接失败。
+
 # ZephyrScan 下一阶段升级 / 优化 / 修复计划
 
 > 分析基线：`main` @ `5f8d290`。分析方式为只读代码与文档审查，**未运行 `cargo test`、`cargo clippy` 或 `cargo fmt`**，也未修改任何代码。
