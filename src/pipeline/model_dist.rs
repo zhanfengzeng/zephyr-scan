@@ -406,11 +406,17 @@ pub fn sync_from_dir(dir: &Path, cfg: &ModelDistConfig, threshold: f32) -> Model
 
     // Load the candidate first — fail here and the running model is
     // untouched.
-    let model_src = bundle
+    let Some(model_src) = bundle
         .files
         .iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(cfg.model_name.as_str()))
-        .expect("verify_bundle guarantees the model file is present");
+    else {
+        // verify_bundle enforces this; reachable only if its guarantee and
+        // this lookup ever disagree — refuse rather than panic either way.
+        return ModelSyncOutcome::Rejected {
+            reason: ModelRejectReason::NoModel,
+        };
+    };
     let candidate = match crate::pipeline::analyzer::Analyzer::load(model_src, threshold) {
         Ok(a) => a,
         Err(err) => {

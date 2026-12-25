@@ -271,22 +271,27 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
 
 /// The longest contiguous run of bytes satisfying `pred`.
 fn longest_run<F: Fn(u8) -> bool>(input: &[u8], pred: F) -> &[u8] {
-    let mut best_start = 0;
-    let mut best_len = 0;
-    let mut start = None;
+    // Track the run START as a plain index (usize::MAX = none) instead of an
+    // Option + unwrap: this function runs over arbitrary untrusted bytes in
+    // the scan path, and the no-panic contract (see fuzz targets) prefers
+    // arithmetic that cannot surprise — the unwraps were provably safe but
+    // proved-by-human, not proved-by-type.
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut start = usize::MAX;
 
     for (i, &b) in input.iter().enumerate() {
         if pred(b) {
-            if start.is_none() {
-                start = Some(i);
+            if start == usize::MAX {
+                start = i;
             }
-            let len = i - start.unwrap() + 1;
+            let len = i - start + 1;
             if len > best_len {
                 best_len = len;
-                best_start = start.unwrap();
+                best_start = start;
             }
         } else {
-            start = None;
+            start = usize::MAX;
         }
     }
 
