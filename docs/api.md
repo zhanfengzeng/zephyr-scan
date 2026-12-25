@@ -176,12 +176,31 @@ or slow L3 (sandbox/LLM) analysis.
 { "task_id": "abc123", "status": "pending" }
 ```
 
+Notes:
+
+- Async tasks run the **deep path** (L3 sandbox/LLM when either is enabled) —
+  that is their documented purpose. The batch endpoint stays on the fast path.
+- Task ids come from the CSPRNG: they are capability handles (anyone holding
+  one can poll the report), not sequence numbers.
+- A submission carrying `callback_url` while `async_tasks.callback_enabled`
+  is false is refused with `403` up front. When enabled, the target host must
+  match `async_tasks.callback_allow_hosts` (suffix match; loopback/private/
+  link-local IP literals and non-http(s) schemes are always refused), and
+  deliveries may carry `X-ZephyrScan-Signature: hmac-sha256=<hex>` when a
+  key is configured. The callback fires **after** the task is already
+  complete — delivery can never delay polling.
+
 Identical payloads are **not re-scanned**: the task runner consults the cache
-first (keyed by payload SHA-256) and reuses a cached report when present.
+first (keyed by payload SHA-256, **tenant-scoped**, and rotated whenever the
+policy generation changes — a config reload or rule hot-update invalidates
+cached verdicts immediately rather than at TTL) and reuses a cached report
+when present.
 
-### `GET /api/v1/scan/async/{id}`
+### `GET /api/v1/scan/async/{id}``
 
-Query an asynchronous task.
+Query an asynchronous task. **A task answers only to the tenant that
+submitted it**: polling under a different tenant yields the same `404` as an
+unknown id, so the endpoint cannot be used to probe which task ids exist.
 
 | Status | Meaning |
 |---|---|

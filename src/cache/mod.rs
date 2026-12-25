@@ -178,7 +178,31 @@ pub fn hash_payload(body: &[u8]) -> String {
 ///
 /// The key is the SHA-256 hex digest with a namespace prefix.
 pub fn key_for(prefix: &str, body: &[u8]) -> String {
-    format!("{prefix}:scan:{}", hash_payload(body))
+    format!(
+        "{prefix}:scan:g{}:{}",
+        policy_generation(),
+        hash_payload(body)
+    )
+}
+
+/// Process-global policy generation.
+///
+/// Bumped whenever anything that changes verdicts swaps at runtime — a
+/// config reload or a rule-set hot update. Cache keys embed it, so a verdict
+/// computed under the old policy stops being served the moment the new one
+/// is live; previously a cached verdict could outlive its policy by the full
+/// TTL (an hour by default) after a threshold change or rule update.
+static POLICY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The current policy generation (embedded in every cache key).
+pub fn policy_generation() -> u64 {
+    POLICY_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Invalidate every cached verdict: bumps the generation embedded in cache
+/// keys. Called by the config reloader and the rule hot-reload path.
+pub fn bump_policy_generation() {
+    POLICY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Build a cache key scoped to a tenant.
@@ -197,11 +221,33 @@ pub fn key_for_tenant(prefix: &str, tenant: &str, body: &[u8]) -> String {
     if tenant.is_empty() || tenant == "default" {
         return key_for(prefix, body);
     }
-    format!("{prefix}:scan:{tenant}:{}", hash_payload(body))
+    format!(
+        "{prefix}:scan:{tenant}:g{}:{}",
+        policy_generation(),
+        hash_payload(body)
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    // ── R6: policy generation in keys ──────────────────────────────────
+
+    /// Positive: bumping the policy generation changes every cache key, so a
+    /// verdict cached under the old policy cannot be served under the new
+    /// one — the fix for "stale up to TTL after reload / rule hot-update".
+    #[test]
+    fn generation_bump_changes_keys() {
+        let a = key_for_tenant("zc", "t1", b"payload");
+        bump_policy_generation();
+        let b = key_for_tenant("zc", "t1", b"payload");
+        assert_ne!(a, b, "keys must rotate with the policy generation");
+        // And the payload hash is still in there — same generation, same key.
+        bump_policy_generation();
+        let c1 = key_for_tenant("zc", "t1", b"payload");
+        let c2 = key_for_tenant("zc", "t1", b"payload");
+        assert_eq!(c1, c2);
+    }
+
     use super::*;
     use crate::pipeline::{ScanReport, Verdict};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -225,9 +271,24 @@ mod tests {
     /// enabling tenancy does not invalidate an existing single-policy cache.
     #[test]
     fn default_tenant_keeps_unscoped_key() {
+        // Compare the post-generation suffix: the policy generation is a
+        // process global that sibling tests bump concurrently, so including
+        // it verbatim would make this test racy rather than wrong.
         let body = b"<root>x</root>";
-        assert_eq!(key_for_tenant("z", "default", body), key_for("z", body));
-        assert_eq!(key_for_tenant("z", "", body), key_for("z", body));
+        let strip = |k: String| {
+            // "z:scan:g<digits>:<hash>" -> "<hash>"
+            k.split_once(":g")
+                .and_then(|(_, rest)| rest.split_once(':').map(|(_, hash)| hash.to_string()))
+                .unwrap_or(k)
+        };
+        assert_eq!(
+            strip(key_for_tenant("z", "default", body)),
+            strip(key_for("z", body))
+        );
+        assert_eq!(
+            strip(key_for_tenant("z", "", body)),
+            strip(key_for("z", body))
+        );
     }
 
     /// Boundary: the same tenant and payload always produce the same key.

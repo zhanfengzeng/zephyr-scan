@@ -119,6 +119,9 @@ pub struct RuleDistConfig {
     /// without refusing downgrades, an attacker who can serve bundles can
     /// re-install a rule set whose gaps are already known.
     pub allow_downgrade: bool,
+    /// Path of the persisted sequence watermark (replay protection across
+    /// restarts; without it the counter lives only in process memory).
+    pub watermark_file: PathBuf,
     /// Maximum rule files accepted in one bundle.
     pub max_files: usize,
     /// Maximum total bytes across the bundle's rule files.
@@ -139,6 +142,7 @@ impl Default for RuleDistConfig {
             signing_key: String::new(),
             require_signature: false,
             allow_downgrade: false,
+            watermark_file: PathBuf::from(".rules-dist-watermark"),
             max_files: 1000,
             max_total_bytes: 64 * 1024 * 1024,
             timeout_ms: 10_000,
@@ -315,6 +319,30 @@ pub fn installed_sequence() -> u64 {
     INSTALLED_SEQUENCE.load(Ordering::SeqCst)
 }
 
+/// Read the persisted sequence watermark (0 when absent or unreadable — the
+/// in-process counter still applies within a run).
+fn watermark_sequence(cfg: &RuleDistConfig) -> u64 {
+    std::fs::read_to_string(&cfg.watermark_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Persist the high-water mark so replay protection survives restarts.
+/// Failure is logged loudly: a stale watermark weakens downgrade refusal,
+/// which must be visible rather than silent.
+fn persist_watermark(cfg: &RuleDistConfig, sequence: u64) {
+    if let Some(parent) = cfg.watermark_file.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::error!(error = %e, "rules-dist watermark dir cannot be created");
+            return;
+        }
+    }
+    if let Err(e) = std::fs::write(&cfg.watermark_file, sequence.to_string()) {
+        tracing::error!(error = %e, "rules-dist sequence watermark could not be persisted");
+    }
+}
+
 /// Record an installed sequence. Exposed for tests and for startup paths that
 /// install a bundle directly.
 pub fn set_installed_sequence(sequence: u64) {
@@ -386,6 +414,17 @@ pub fn verify_bundle(dir: &Path, cfg: &RuleDistConfig) -> Result<VerifiedBundle,
         }
 
         files.push(path);
+    }
+
+    // Replay protection against the PERSISTED watermark (not just the
+    // in-process counter): a restart must not make an old bundle
+    // installable again.
+    let installed = watermark_sequence(cfg).max(installed_sequence());
+    if !cfg.allow_downgrade && manifest.sequence < installed {
+        return Err(RejectReason::Downgrade {
+            offered: manifest.sequence,
+            installed,
+        });
     }
 
     Ok(VerifiedBundle {
@@ -573,7 +612,10 @@ pub fn sync_from_dir(dir: &Path, cfg: &RuleDistConfig) -> SyncOutcome {
     };
 
     let offered = bundle.manifest.sequence;
-    let installed = installed_sequence();
+    // Replay protection reads the PERSISTED watermark, not just the
+    // in-process counter: a restart must not make an old bundle installable
+    // again.
+    let installed = watermark_sequence(cfg).max(installed_sequence());
 
     // Freshness. A sequence below the installed one is a replay unless the
     // operator has explicitly allowed downgrades.
@@ -603,9 +645,13 @@ pub fn sync_from_dir(dir: &Path, cfg: &RuleDistConfig) -> SyncOutcome {
         }
     }
 
-    // Compile into a new engine FIRST. If this fails, the running engine is
-    // untouched — a broken bundle must never weaken detection.
-    let engine = match rules::RuleEngine::from_dir(dir) {
+    // Compile into a new engine FIRST, from EXACTLY the verified manifest
+    // list. If this fails, the running engine is untouched — a broken bundle
+    // must never weaken detection. Compiling the bundle.files (not the
+    // directory) closes the unsigned-extra-file hole: a `.yar` dropped into
+    // the directory without being listed in the signed manifest could
+    // otherwise reach the compiler past the signature.
+    let engine = match rules::RuleEngine::from_file_list(bundle.files.clone()) {
         Ok(e) => e,
         Err(err) => {
             stats().rejected.fetch_add(1, Ordering::Relaxed);
@@ -622,6 +668,7 @@ pub fn sync_from_dir(dir: &Path, cfg: &RuleDistConfig) -> SyncOutcome {
     match rules::install_global_engine(engine) {
         Ok(count) => {
             set_installed_sequence(sequence);
+            persist_watermark(cfg, sequence);
             stats().installed.fetch_add(1, Ordering::Relaxed);
             tracing::info!(
                 rules = count,
@@ -813,6 +860,60 @@ mod tests {
         let manifest = build_manifest(dir, sequence, "v-test", key).unwrap();
         write_manifest(dir, &manifest).unwrap();
         manifest
+    }
+
+    // ── R3: signed scope, persisted watermark ───────────────────────────
+
+    /// Negative (R3): an unsigned `.yar` dropped into the bundle directory is
+    /// never compiled — the engine is built from the signed manifest's file
+    /// list, so a file that skipped the signature cannot reach the compiler.
+    #[test]
+    fn unsigned_extra_file_is_never_compiled() {
+        let dir = bundle_dir("extra", &[("a.yar", RULE)]);
+        publish(&dir, 5, "");
+        // Not in the manifest, not signed.
+        std::fs::write(
+            dir.join("evil.yar"),
+            "rule evil_disable_everything { condition: false }",
+        )
+        .unwrap();
+
+        let cfg = unsigned_cfg();
+        let bundle = verify_bundle(&dir, &cfg).expect("manifest itself is valid");
+        let listed: Vec<String> = bundle
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(listed, vec!["a.yar"], "only the signed manifest list");
+    }
+
+    /// Boundary (R3): the sequence watermark is PERSISTED, so a restart (a
+    /// fresh in-process counter of 0) still refuses an older bundle.
+    #[test]
+    fn persisted_watermark_refuses_replay_after_restart() {
+        let dir = bundle_dir("wm", &[("a.yar", RULE)]);
+        publish(&dir, 10, "");
+        let wm = std::env::temp_dir().join("zephyr_wm_test_marker");
+        let _ = std::fs::remove_file(&wm);
+        let cfg = RuleDistConfig {
+            watermark_file: wm.clone(),
+            ..unsigned_cfg()
+        };
+        assert!(verify_bundle(&dir, &cfg).is_ok());
+
+        // Simulate "sequence 10 was installed in a previous process".
+        std::fs::write(&wm, "10").unwrap();
+        // Offer sequence 9: refused even though the in-process counter is 0.
+        let dir9 = bundle_dir("wm9", &[("a.yar", RULE)]);
+        publish(&dir9, 9, "");
+        match verify_bundle(&dir9, &cfg) {
+            Err(RejectReason::Downgrade { offered, installed }) => {
+                assert_eq!((offered, installed), (9, 10));
+            }
+            other => panic!("expected downgrade rejection, got {other:?}"),
+        }
+        std::fs::remove_file(&wm).ok();
     }
 
     // ── Verification: happy path ────────────────────────────────────────

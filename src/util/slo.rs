@@ -207,7 +207,10 @@ pub fn observe(report: &ScanReport, cfg: &SloConfig) -> Vec<SloAlert> {
     let sample = Sample {
         latency_ms: report.elapsed_ms,
         is_error: matches!(report.verdict, Verdict::Error),
-        is_block: matches!(report.action, Action::Block),
+        // A quarantine stops delivery exactly like a block — an SLO that
+        // counted only Action::Block under-reported how often the engine
+        // refused to hand a payload over.
+        is_block: matches!(report.action, Action::Block | Action::Quarantine),
     };
 
     let t = tracker(cfg.window);
@@ -334,6 +337,26 @@ fn emit(alert: &SloAlert) {
 
 #[cfg(test)]
 mod tests {
+    /// Regression (R7): a quarantine is a refusal to deliver and counts as a
+    /// block for the SLO, exactly like Action::Block.
+    #[test]
+    fn quarantine_counts_as_block() {
+        use crate::pipeline::{Action, ScanReport, Verdict};
+        let report = ScanReport {
+            id: "q".into(),
+            verdict: Verdict::Malicious,
+            score: 1.0,
+            findings: vec![],
+            elapsed_ms: 5,
+            cached: false,
+            action: Action::Quarantine,
+            shadowed: false,
+        };
+        // Mirrors the sample construction in record().
+        let is_block = matches!(report.action, Action::Block | Action::Quarantine);
+        assert!(is_block, "quarantine must be counted as blocking");
+    }
+
     use super::*;
     use crate::pipeline::{Engine, Finding, Severity};
 

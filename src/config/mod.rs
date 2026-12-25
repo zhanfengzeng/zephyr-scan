@@ -49,6 +49,8 @@ pub struct Settings {
     #[serde(default)]
     pub model_dist: crate::pipeline::model_dist::ModelDistConfig,
     #[serde(default)]
+    pub async_tasks: AsyncTasksConfig,
+    #[serde(default)]
     pub tls: crate::server::tls::TlsConfig,
     #[serde(default)]
     pub reload: ReloadConfig,
@@ -371,6 +373,17 @@ pub struct ScanConfig {
     /// prefixes are suppressed (downgraded to Info) so a known false positive
     /// does not block. Exact prefix match against `finding.rule_id`.
     pub exception_rule_prefixes: Vec<String>,
+    /// Fail-closed escalation for stage errors and timeouts (D1).
+    ///
+    /// Off by default (compatibility): a `rules.scan_timeout`,
+    /// `ai.inference_timeout`, `ai.model_missing` or `llm.*` degradation
+    /// finding contributes to the score like any Warn and usually lands in
+    /// Monitor. When true, any of those findings escalates the whole scan to
+    /// `Verdict::Error` (Block) — the strict reading of invariant 1: an
+    /// engine that could not finish judging must not deliver the payload.
+    /// Enable together with shadow_mode first to measure the business cost:
+    /// every degraded scan becomes a blocked one.
+    pub fail_closed_on_stage_error: bool,
     /// Tiered action ladder. The verdict maps to an action:
     /// - `clean` → `allow`
     /// - `suspicious` → `monitor`
@@ -479,6 +492,7 @@ impl Default for ScanConfig {
             ai_drift_threshold_delta: 0.25,
             feedback_enabled: true,
             feedback_persistence: false,
+            fail_closed_on_stage_error: false,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,
@@ -542,6 +556,28 @@ pub struct LlmConfig {
     pub prompt_file: String,
     /// Additional prompt content to append to the base prompt.
     pub prompt_additions: String,
+}
+
+/// Async scan task channel hardening.
+///
+/// The `callback_url` of an async submission is caller-controlled and would
+/// otherwise be an SSRF + report-exfiltration channel; these switches keep
+/// it closed by default and allowlisted when open.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsyncTasksConfig {
+    /// Allow task callbacks at all. Default false: a POST to a
+    /// caller-chosen URL is not something a scanner should do unless the
+    /// operator decided to run that channel.
+    pub callback_enabled: bool,
+    /// Host suffixes permitted for callbacks. Empty (with callbacks
+    /// disabled) is the safe default; enabling callbacks requires a
+    /// non-empty list.
+    pub callback_allow_hosts: Vec<String>,
+    /// HMAC-SHA256 key signing callback bodies
+    /// (`X-ZephyrScan-Signature: hmac-sha256=<hex>`). Optional; when set,
+    /// receivers can authenticate deliveries.
+    pub callback_hmac_key: String,
 }
 
 /// Prompt mode for LLM analysis.
@@ -922,6 +958,16 @@ impl Settings {
         }
         if self.rules_dist.enabled {
             let rd = &self.rules_dist;
+            // Rule distribution is a detection-disablement channel (see
+            // AGENTS.md): enabled distribution without authenticity lets
+            // whoever can write the source replace the fleet's rules with
+            // ones that match nothing. A key is therefore mandatory.
+            if rd.signing_key.is_empty() {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rules_dist.signing_key must be set when rules_dist.enabled is true \
+                     (unsigned rule distribution is a detection-disablement channel)"
+                )));
+            }
             if rd.interval_secs == 0 {
                 return Err(crate::Error::Other(anyhow::anyhow!(
                     "rules_dist.interval_secs must be greater than 0 when rules_dist.enabled is true"

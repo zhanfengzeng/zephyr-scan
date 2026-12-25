@@ -26,6 +26,7 @@ pub fn scan_event(
     body_size: usize,
     cache_hit: bool,
     tenant: &str,
+    client_ip: Option<&str>,
 ) {
     let rule_ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
 
@@ -34,6 +35,7 @@ pub fn scan_event(
         event = "scan",
         id = %report.id,
         tenant = %tenant,
+        client_ip = client_ip.unwrap_or(""),  // relayed by the frontend; empty when not supplied
         source = source_str(source),
         format = %format,
         verdict = verdict_str(report.verdict),
@@ -113,6 +115,7 @@ mod tests {
             128,
             false,
             "acme",
+            None,
         );
     }
 
@@ -121,6 +124,14 @@ mod tests {
     fn scan_event_empty_findings() {
         let mut r = report(Verdict::Clean, Action::Allow);
         r.findings.clear();
-        scan_event(&r, Source::Icap, "json", 0, true, "default");
+        scan_event(
+            &r,
+            Source::Icap,
+            "json",
+            0,
+            true,
+            "default",
+            Some("10.1.2.3"),
+        );
     }
 }

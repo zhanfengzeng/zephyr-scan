@@ -1,0 +1,45 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║              ZephyrScan Async Task Channel Configuration                   ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["async_tasks.toml"]                                         ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Async Tasks — callback channel hardening
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# POST /api/v1/scan/async accepts an optional callback_url; the finished
+# report is POSTed there when the task completes. That channel is two risks
+# in one — SSRF (the scanner POSTs wherever the caller says) and report
+# exfiltration (one tenant's verdicts shipped to another party's listener)
+# — so it ships CLOSED and stays allowlisted when open.
+
+[async_tasks]
+
+# Allow callbacks at all
+#   Type:    Boolean
+#   Default: false
+#   Note:    A submission carrying callback_url while this is false is
+#            refused with 403 up front, not accepted with a silently
+#            dropped callback.
+callback_enabled = false
+
+# Permitted host suffixes
+#   Type:    Array of strings
+#   Default: []
+#   Match:   Exact host or subdomain-of ("collector.example.com" also matches
+#            "eu.collector.example.com"; a host that merely CONTAINS the
+#            suffix does not match).
+#   Note:    Loopback, link-local, private and unspecified IP literals are
+#            refused even when listed. Only http/https, no URL credentials.
+callback_allow_hosts = []
+
+# HMAC-SHA256 key signing callback bodies
+#   Type:    String
+#   Default: ""
+#   Note:    When set, deliveries carry
+#            `X-ZephyrScan-Signature: hmac-sha256=<hex>` over the raw body so
+#            the receiver can authenticate them. Keep out of committed
+#            configs; inject via environment or a secret manager.
+callback_hmac_key = ""

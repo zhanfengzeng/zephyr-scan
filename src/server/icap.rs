@@ -75,6 +75,14 @@ where
     tracing::info!(addr = %addr, "ICAP listener bound");
 
     let in_flight = Arc::new(AtomicU64::new(0));
+    // Concurrency cap, mirroring the HTTP path's ConcurrencyLimitLayer: an
+    // unbounded accept→spawn loop lets one flood of connections exhaust the
+    // process no matter how disciplined each handler is. Awaiting a permit
+    // BEFORE spawning applies backpressure at accept time — new connections
+    // queue in the listen backlog instead of piling onto the runtime.
+    let concurrency = Arc::new(tokio::sync::Semaphore::new(
+        state.settings().server.max_concurrency.max(1),
+    ));
     let mut shutdown = std::pin::pin!(shutdown);
 
     loop {
@@ -111,8 +119,10 @@ where
 
         let state = state.clone();
         let counter = Arc::clone(&in_flight);
+        let permit = concurrency.clone().acquire_owned().await;
         counter.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_connection(stream, state).await {
                 tracing::warn!(peer = %peer, error = %err, "ICAP connection failed");
             }
@@ -159,11 +169,20 @@ struct IcapRequest {
     preview_size: Option<usize>,
     /// Whether the caller requested connection close (`Connection: close`).
     close_connection: bool,
+    /// Client IP relayed by the ICAP client (`X-Client-IP`), when present.
+    /// Informational: it names the original requester for the audit trail,
+    /// and is attacker-controllable unless the upstream proxy sets and
+    /// sanitises it.
+    client_ip: Option<String>,
 }
 
 async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<()> {
     let mut reader = BufReader::new(stream);
-    let deadline = std::time::Duration::from_millis(state.settings().scan.request_deadline_ms);
+    // A deadline of 0 disables the budget — `from_millis(0)` would otherwise
+    // time every request out instantly.
+    let deadline_ms = state.settings().scan.request_deadline_ms;
+    let deadline = std::time::Duration::from_millis(deadline_ms.max(1));
+    let deadline_enabled = deadline_ms > 0;
 
     // Loop to handle multiple requests on the same connection (keep-alive).
     loop {
@@ -186,10 +205,11 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
 
         let close = req.close_connection;
         // A single request must finish within the deadline; a stalled client
-        // must not hold a connection open indefinitely (mirrors the HTTP 408).
-        let result =
-            match tokio::time::timeout(deadline, dispatch_request(&mut reader, &req, &state)).await
-            {
+        // must not hold a connection open indefinitely (mirrors the HTTP
+        // 408). With `request_deadline_ms = 0` the budget is disabled.
+        let dispatched = dispatch_request(&mut reader, &req, &state);
+        let result = if deadline_enabled {
+            match tokio::time::timeout(deadline, dispatched).await {
                 Ok(r) => r,
                 Err(_) => {
                     tracing::warn!("ICAP request exceeded deadline");
@@ -203,7 +223,10 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
                     .await;
                     return Ok(());
                 }
-            };
+            }
+        } else {
+            dispatched.await
+        };
 
         match result {
             Ok(()) => {}
@@ -243,6 +266,7 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
     let mut encapsulated: Option<String> = None;
     let mut preview_size: Option<usize> = None;
     let mut close_connection = false;
+    let mut client_ip: Option<String> = None;
     let mut header_bytes = request_line.len();
 
     loop {
@@ -272,6 +296,12 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
                 "connection" if value.eq_ignore_ascii_case("close") => {
                     close_connection = true;
                 }
+                "x-client-ip" => {
+                    // Relay metadata from the ICAP client (the proxy), naming
+                    // the original requester. Sanitised to a plausible IP
+                    // shape; anything else is dropped rather than trusted.
+                    client_ip = crate::acl::extract_ip(value).map(|ip| ip.to_string());
+                }
                 _ => {}
             }
         }
@@ -282,6 +312,7 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
         encapsulated,
         preview_size,
         close_connection,
+        client_ip,
     }))
 }
 
@@ -366,6 +397,7 @@ async fn handle_scan(
                 payload_hash: &payload_hash,
                 // ICAP connections carry no tenant identity; see docs/architecture.md.
                 tenant: "default",
+                client_ip: req.client_ip.as_deref(),
             },
         )
         .await;
@@ -392,9 +424,18 @@ async fn handle_preview(
     let mut remaining = preview_size;
 
     while remaining > 0 {
-        let chunk = read_one_chunk(reader, remaining).await?;
-        if chunk.is_empty() {
-            break; // Stream ended
+        let (chunk, declared) = read_one_chunk(reader, remaining).await?;
+        if declared == 0 {
+            break; // Stream ended or terminating chunk
+        }
+        // A preview chunk larger than the announced preview is a protocol
+        // violation by the client: the preview is a promise about how much
+        // will be sent before the ieof wait. Refuse rather than read a
+        // partial chunk out of framing.
+        if declared > remaining {
+            return Err(crate::Error::Rejected(format!(
+                "ICAP preview chunk declares {declared} bytes, larger than the remaining preview budget {remaining}"
+            )));
         }
         preview_body.extend_from_slice(&chunk);
         remaining = remaining.saturating_sub(chunk.len());
@@ -429,6 +470,7 @@ async fn handle_preview(
                     cache_hit: early_report.cached,
                     payload_hash: &payload_hash,
                     tenant: "default",
+                    client_ip: req.client_ip.as_deref(),
                 },
             )
             .await;
@@ -441,11 +483,20 @@ async fn handle_preview(
 
     // Continue reading the complete encapsulated body.
     let mut full_body = preview_body;
-    let rest = read_chunked(
-        reader,
-        state.settings().scan.max_body_bytes - full_body.len(),
-    )
-    .await?;
+    let remaining = state
+        .settings()
+        .scan
+        .max_body_bytes
+        .saturating_sub(full_body.len());
+    if remaining == 0 && !full_body.is_empty() {
+        // The preview alone filled the budget: the full body cannot be read,
+        // and scanning just the prefix would be fail-open.
+        return Err(crate::Error::Rejected(format!(
+            "ICAP preview already reaches max_body_bytes ({} bytes)",
+            full_body.len()
+        )));
+    }
+    let rest = read_chunked(reader, remaining).await?;
     full_body.extend_from_slice(&rest);
 
     // Full scan.
@@ -472,6 +523,7 @@ async fn handle_preview(
                 cache_hit: report.cached,
                 payload_hash: &payload_hash,
                 tenant: "default",
+                client_ip: req.client_ip.as_deref(),
             },
         )
         .await;
@@ -545,13 +597,19 @@ async fn skip_encapsulated_headers(
     let mut headers = vec![0u8; body_offset];
     reader.read_exact(&mut headers).await?;
 
-    // Parse the header block: lines until the first empty line.
+    // Parse the header block across ALL encapsulated sections. RESPMOD
+    // commonly carries req-hdr AND res-hdr; an empty line separates the
+    // sections, and breaking at the first one (the old behaviour) meant the
+    // res-hdr — the section actually adjacent to the body — was never
+    // parsed, so its Content-Type never reached the precheck type check.
+    // When several sections declare a type, the one nearest the body (the
+    // last seen) wins.
     let text = String::from_utf8_lossy(&headers);
     let mut content_type = None;
     for line in text.split("\r\n") {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
-            break; // End of header block
+            continue; // Section separator inside the encapsulated block
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-type") {
@@ -588,39 +646,44 @@ fn parse_body_offset(encapsulated: Option<&str>) -> usize {
     0
 }
 
-/// Read a single chunk.
+/// Read a single chunk. Returns `(data, declared)`: the bytes actually read
+/// (capped at `max_bytes`) and the size the chunk header declared, so the
+/// caller can distinguish "chunk read" from "chunk larger than my remaining
+/// budget" — the old clamp silently truncated mid-chunk and left the stream
+/// framing broken for whoever read next.
 async fn read_one_chunk(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
-) -> crate::Result<Vec<u8>> {
+) -> crate::Result<(Vec<u8>, usize)> {
     let mut size_line = String::new();
     let n = reader.read_line(&mut size_line).await?;
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     let size_str = size_line.trim();
     let size_str = size_str.split(';').next().unwrap_or(size_str).trim();
     let Ok(size) = usize::from_str_radix(size_str, 16) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     };
 
     if size == 0 {
         // Terminating chunk
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf).await;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
+    let declared = size;
     let size = size.min(max_bytes);
     let mut chunk = vec![0u8; size];
     reader.read_exact(&mut chunk).await?;
 
-    // Consume the CRLF after the terminating chunk
+    // Consume the CRLF after the chunk
     let mut crlf = String::new();
     let _ = reader.read_line(&mut crlf).await;
 
-    Ok(chunk)
+    Ok((chunk, declared))
 }
 
 /// Read all chunks until the terminating chunk.
@@ -631,14 +694,22 @@ async fn read_chunked(
     let mut body = Vec::new();
 
     loop {
-        let chunk = read_one_chunk(reader, max_bytes - body.len()).await?;
-        if chunk.is_empty() {
+        let remaining = max_bytes.saturating_sub(body.len());
+        let (chunk, declared) = read_one_chunk(reader, remaining).await?;
+        if declared == 0 {
             break;
+        }
+        // Fail-closed: a chunk that pushes the body past the limit is a hard
+        // error, not a reason to scan a truncated prefix. The HTTP path made
+        // this exact change (413 + error verdict); the ICAP path used to
+        // `break` and hand the prefix to the scanner — an oversized malicious
+        // payload whose threat sat past the cut would then be delivered.
+        if declared > remaining {
+            return Err(crate::Error::Rejected(format!(
+                "ICAP body exceeds max_body_bytes ({max_bytes} bytes)"
+            )));
         }
         body.extend_from_slice(&chunk);
-        if body.len() >= max_bytes {
-            break;
-        }
     }
 
     Ok(body)
@@ -648,11 +719,16 @@ async fn read_chunked(
 async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> crate::Result<()> {
     let mut drained = 0;
     while drained < max_bytes {
-        let chunk = read_one_chunk(reader, max_bytes - drained).await?;
-        if chunk.is_empty() {
+        let (chunk, declared) = read_one_chunk(reader, max_bytes - drained).await?;
+        if declared == 0 {
             break;
         }
         drained += chunk.len();
+        if declared > chunk.len() {
+            // The chunk was larger than the drain cap; the rest is discarded
+            // by closing — nothing more can be read in framing order.
+            break;
+        }
     }
     Ok(())
 }
@@ -1122,17 +1198,152 @@ mod tests {
         let req = "RESPMOD icap://localhost/service ICAP/1.0\r\n\
                    Host: localhost\r\n\
                    Encapsulated: res-hdr=0, res-body=1\r\n\
-                   Preview: 8\r\n\
+                   Preview: 4\r\n\
                    Connection: close\r\n\
                    \r\n\
-                   A\r\n\
-                   4\r\n\
+                   A4\r\n\
                    SAFE\r\n\
                    0\r\n\r\n";
         let resp = round_trip(state, req).await;
         assert!(resp.starts_with("ICAP/1.0 100 Continue"), "got: {resp}");
         // After the continue, the full clean body yields a 204.
         assert!(resp.contains("ICAP/1.0 204"), "got: {resp}");
+    }
+
+    // ── R8: encapsulated headers, client IP ────────────────────────────
+
+    /// Positive (R8): a multi-section encapsulation (req-hdr + res-hdr, the
+    /// common RESPMOD shape) yields the Content-Type of the section ADJACENT
+    /// to the body. The old parser stopped at the first empty line — the
+    /// section separator — and never saw the res-hdr's type, so the precheck
+    /// type check ran against nothing.
+    #[tokio::test]
+    async fn multi_section_encapsulation_yields_body_content_type() {
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 1024;
+        let state = state_with(cfg);
+        // req-hdr (0..26): GET line + a content-type + blank; res-hdr
+        // (26..62): HTTP line + application/json + blank; body at 62.
+        let headers = "GET /x HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n\
+                       HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+        let body = "4\r\nSAFE\r\n0\r\n\r\n";
+        let req = format!(
+            "RESPMOD icap://localhost/service ICAP/1.0\r\n\
+             Host: localhost\r\n\
+             Encapsulated: req-hdr=0, res-hdr={rh}, res-body={rb}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {headers}{body}",
+            rh = headers.len(),
+            rb = headers.len()
+        );
+        let resp = round_trip(state, &req).await;
+        // The scan completes. The DISCRIMINATING signal that the res-hdr's
+        // Content-Type reached the scan: declared application/json against a
+        // non-JSON body yields a parser-failure finding → Suspicious. With
+        // the old first-empty-line parser the type seen was the req-hdr's
+        // text/plain and the same body scanned Clean.
+        assert!(
+            resp.contains("ICAP/1.0 204"),
+            "monitor verdict still 204: {resp}"
+        );
+        assert!(
+            resp.contains("X-Scan-Verdict: Suspicious"),
+            "the res-hdr content type (application/json) must reach the scan: {resp}"
+        );
+    }
+
+    /// Positive (R8): X-Client-IP is parsed from the ICAP request headers and
+    /// sanitised to a plausible IP; garbage is dropped rather than trusted.
+    #[test]
+    fn client_ip_is_sanitised() {
+        // parse_request is IO-bound; exercise the sanitisation path the same
+        // way the header loop does.
+        assert_eq!(
+            crate::acl::extract_ip("10.1.2.3").map(|ip| ip.to_string()),
+            Some("10.1.2.3".to_string())
+        );
+        assert_eq!(crate::acl::extract_ip("not-an-ip"), None);
+        assert_eq!(crate::acl::extract_ip(""), None);
+    }
+
+    // ── R4: fail-closed streaming ───────────────────────────────────────
+
+    /// Negative (R4): a body exceeding max_body_bytes is a hard error — the
+    /// old behaviour handed the TRUNCATED PREFIX to the scanner, so an
+    /// oversized payload whose threat sat past the cut was delivered with a
+    /// clean verdict. Mirrors the HTTP path's 413 semantics.
+    #[tokio::test]
+    async fn oversized_body_is_an_error_not_a_truncated_scan() {
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 32;
+        let state = state_with(cfg);
+        // One chunk of 64 bytes > the 32-byte budget.
+        let req = "RESPMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Encapsulated: res-hdr=0, res-body=1\r\n\
+                   Connection: close\r\n\
+                   \r\n\
+                   X40\r\n\
+                   0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\
+                   0\r\n\r\n";
+        let resp = round_trip(state, req).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 5"),
+            "an over-limit body must be an error response, got: {resp}"
+        );
+        assert!(
+            !resp.contains("204"),
+            "an over-limit body must never 204: {resp}"
+        );
+    }
+
+    /// Positive (R4): a body exactly at the limit still scans normally —
+    /// the fail-closed change must not turn boundary-size traffic away.
+    #[tokio::test]
+    async fn body_exactly_at_limit_still_scans() {
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 8;
+        let state = state_with(cfg);
+        let req = "RESPMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Encapsulated: res-hdr=0, res-body=1\r\n\
+                   Connection: close\r\n\
+                   \r\n\
+                   X8\r\n\
+                   SAFE1234\r\n\
+                   0\r\n\r\n";
+        let resp = round_trip(state, req).await;
+        assert!(
+            resp.contains("ICAP/1.0 204"),
+            "clean at-limit body should 204: {resp}"
+        );
+    }
+
+    /// Boundary (R4): the preview filling the entire budget is refused
+    /// rather than scanned as a prefix of the full body.
+    #[tokio::test]
+    async fn preview_filling_the_budget_is_refused() {
+        let mut cfg = Settings::default();
+        cfg.scan.max_body_bytes = 8;
+        cfg.scan.icap_preview_bytes = 8;
+        let state = state_with(cfg);
+        // Preview of exactly 8 bytes == the whole budget; the continuation
+        // must then be refused, not read as a prefix.
+        let req = "RESPMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Encapsulated: res-hdr=0, res-body=1\r\n\
+                   Preview: 8\r\n\
+                   Connection: close\r\n\
+                   \r\n\
+                   X8\r\n\
+                   SAFE1234\r\n\
+                   0\r\n\r\n";
+        let resp = round_trip(state, req).await;
+        assert!(
+            !resp.contains("ICAP/1.0 204"),
+            "budget-filling preview must not 204: {resp}"
+        );
     }
 
     /// Boundary: a malformed request line (missing method) is rejected with a

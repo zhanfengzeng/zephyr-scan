@@ -91,6 +91,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
 flate2 = "1"
 
+# --- CSPRNG for unguessable task/correlation ids (async scan API) ---
+getrandom = "0.3"
+# URL parsing for the async-callback allowlist checks (already compiled in
+# via reqwest; naming it directly adds no new code).
+url = "2"
+
 # --- errors ---
 thiserror = "2"
 anyhow = "1"

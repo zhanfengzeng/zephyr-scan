@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::ScanConfig;
-use crate::pipeline::Finding;
+use crate::pipeline::{Engine, Finding};
 
 /// Severity of a single [`Finding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -96,9 +96,19 @@ pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
         return (Verdict::Malicious, 1.0);
     }
 
-    // Probabilistic OR: score = 1 - Π(1 - w_i).
+    // Probabilistic OR over DEDUPLICATED evidence: one weight per distinct
+    // (engine, rule_id). The decode layer legitimately produces the same
+    // finding once per decoded view (raw -> base64 -> hex -> ...), and the
+    // OR formula assumes independent evidence — without dedup, four views of
+    // one Warn(0.4) compound to 0.87 and cross block_threshold, and sixteen
+    // Info findings reach Malicious on their own. The rule count, not the
+    // evidence, is what the score should measure.
+    let mut seen: std::collections::HashSet<(Engine, String)> = std::collections::HashSet::new();
     let mut complement = 1.0f32;
     for f in findings {
+        if !seen.insert((f.engine, f.rule_id.clone())) {
+            continue;
+        }
         let w = match f.severity {
             Severity::Info => 0.1,
             Severity::Warn => 0.4,
@@ -161,7 +171,59 @@ pub fn decide(findings: &mut [Finding], cfg: &ScanConfig) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Engine;
+
+    fn warn(engine: Engine, rule: &str) -> Finding {
+        Finding::new(engine, rule, Severity::Warn, "dup")
+    }
+
+    /// Negative (R6): the same rule seen once per decoded view must count
+    /// ONCE. Four views of one Warn(0.4) used to compound to 0.87 and cross
+    /// block_threshold; a genuinely blocked verdict needs distinct rules.
+    #[test]
+    fn repeated_views_do_not_compound() {
+        let cfg = ScanConfig::default(); // block_threshold 0.8
+        let findings = vec![
+            warn(Engine::Decoder, "xml.xxe.doctype"),
+            warn(Engine::Decoder, "xml.xxe.doctype"),
+            warn(Engine::Decoder, "xml.xxe.doctype"),
+            warn(Engine::Decoder, "xml.xxe.doctype"),
+        ];
+        let (verdict, score) = fuse(&findings, &cfg);
+        assert_eq!(verdict, Verdict::Suspicious);
+        assert!((score - 0.4).abs() < 1e-6, "one rule, one weight: {score}");
+    }
+
+    /// Positive (R6): distinct rules still compound — dedup must not flatten
+    /// genuinely independent evidence.
+    #[test]
+    fn distinct_rules_still_compound() {
+        let cfg = ScanConfig::default();
+        let findings = vec![
+            warn(Engine::Decoder, "rule.a"),
+            warn(Engine::Decoder, "rule.b"),
+            warn(Engine::Rule, "rule.c"),
+        ];
+        let (verdict, _) = fuse(&findings, &cfg);
+        // 1 - 0.6^3 = 0.784 -> suspicious (under 0.8), but clearly above a
+        // single warn; the assertion pins the non-flattening.
+        assert_eq!(verdict, Verdict::Suspicious);
+        let (_, one) = fuse(&[warn(Engine::Rule, "only")], &cfg);
+        let (_, three) = fuse(&findings, &cfg);
+        assert!(three > one + 0.3, "compound must grow with distinct rules");
+    }
+
+    /// Boundary (R6): the same rule id from DIFFERENT engines is distinct
+    /// evidence (they are different detectors agreeing on the id).
+    #[test]
+    fn same_rule_different_engine_counts_twice() {
+        let cfg = ScanConfig::default();
+        let findings = vec![
+            warn(Engine::Rule, "shared.id"),
+            warn(Engine::Decoder, "shared.id"),
+        ];
+        let (_, score) = fuse(&findings, &cfg);
+        assert!((score - 0.64).abs() < 1e-6, "two engines: {score}");
+    }
 
     fn finding(severity: Severity) -> Finding {
         Finding::new(Engine::Rule, "test.rule", severity, "test")
@@ -190,8 +252,14 @@ mod tests {
 
     #[test]
     fn repeated_warns_escalate_to_malicious() {
+        // Updated for view dedup (R6): escalation to Malicious needs six
+        // DISTINCT rules. Six copies of one rule — what the decode layer
+        // produces per view of the same payload — is one piece of evidence
+        // and stays Suspicious (repeated_views_do_not_compound pins that).
         let cfg = ScanConfig::default();
-        let findings = vec![finding(Severity::Warn); 6];
+        let findings: Vec<Finding> = (0..6)
+            .map(|i| Finding::new(Engine::Rule, format!("rule.{i}"), Severity::Warn, "x"))
+            .collect();
         let (verdict, score) = fuse(&findings, &cfg);
         assert_eq!(verdict, Verdict::Malicious);
         assert!(score >= cfg.block_threshold);
@@ -307,8 +375,12 @@ mod tests {
     fn probabilistic_or_saturates() {
         let cfg = ScanConfig::default();
         // 3 info findings: 1 - 0.9^3 = 0.271 < 0.3 (suspect) → clean.
-        let infos =
-            |n: usize| -> Vec<Finding> { (0..n).map(|_| finding(Severity::Info)).collect() };
+        // Distinct rule ids: identical findings dedup to one weight (R6).
+        let infos = |n: usize| -> Vec<Finding> {
+            (0..n)
+                .map(|i| Finding::new(Engine::Rule, format!("rule.{i}"), Severity::Info, "x"))
+                .collect()
+        };
         let (v, s) = fuse(&infos(3), &cfg);
         assert_eq!(v, Verdict::Clean);
         assert!((s - 0.271).abs() < 0.01, "score was {s}");

@@ -260,7 +260,12 @@ async fn main() -> Result<()> {
             config_path.clone(),
             initial,
             util::lifecycle::global(),
-            move |next| apply_state.replace_settings(next),
+            move |next| {
+                apply_state.replace_settings(next);
+                // Cached verdicts were computed under the old policy; the
+                // generation bump stops them being served under the new one.
+                zephyr_scan::cache::bump_policy_generation();
+            },
         );
         zephyr_scan::config::reload::install_sighup_handler(util::lifecycle::global());
     }

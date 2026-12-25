@@ -114,13 +114,18 @@ impl Metrics {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Latency histogram.
+        // Latency histogram. Exactly ONE bucket per sample: the renderer
+        // accumulates buckets into the cumulative form Prometheus expects,
+        // and the old also-cumulative recording made le=10000 exceed +Inf
+        // (every sample landed in every bucket it fitted, then got summed
+        // again at render time).
         let ms = report.elapsed_ms;
         self.latency_sum_ms.fetch_add(ms, Ordering::Relaxed);
         self.latency_count.fetch_add(1, Ordering::Relaxed);
         for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
             if ms <= *bound {
                 self.latency_buckets[i].fetch_add(1, Ordering::Relaxed);
+                break;
             }
         }
     }
@@ -469,6 +474,53 @@ mod tests {
         let text = m.render_prometheus();
         assert!(text.contains("zephyrscan_scans_total 0"));
         assert!(text.contains("zephyrscan_scan_duration_ms_count 0"));
+    }
+
+    /// Regression (R7): one bucket per sample. Rendering accumulates, so
+    /// with N samples the +Inf bucket must equal N and le=10000 must never
+    /// exceed it — the old also-cumulative recording double-counted.
+    #[test]
+    fn histogram_plus_inf_equals_count() {
+        let m = Metrics::default();
+        let mk = |ms: u64| crate::pipeline::ScanReport {
+            id: "r".into(),
+            verdict: crate::pipeline::Verdict::Clean,
+            score: 0.0,
+            findings: vec![],
+            elapsed_ms: ms,
+            cached: false,
+            action: crate::pipeline::Action::Allow,
+            shadowed: false,
+        };
+        for ms in [1u64, 7, 30, 200, 3_000, 40_000] {
+            m.record(&mk(ms), false);
+        }
+        let rendered = m.render_prometheus();
+        let inf = rendered
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with("zephyrscan_scan_duration_ms_bucket")
+                    && l.contains("+Inf")
+            })
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("+Inf bucket present");
+        let le10k = rendered
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with("zephyrscan_scan_duration_ms_bucket")
+                    && l.contains("10000")
+            })
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("le=10000 bucket present");
+        assert_eq!(inf, 6, "+Inf must equal the sample count");
+        assert!(
+            le10k <= inf,
+            "le=10000 ({le10k}) must not exceed +Inf ({inf})"
+        );
     }
 
     /// Boundary: a huge latency lands only in the +Inf / highest buckets.

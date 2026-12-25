@@ -47,6 +47,10 @@ pub struct ScanContext<'a> {
     pub payload_hash: &'a str,
     /// Tenant the scan was attributed to, `default` when tenancy is off.
     pub tenant: &'a str,
+    /// Client IP as relayed by the frontend (ICAP `X-Client-IP`).
+    /// `None` on the HTTP path. Attacker-controllable unless the upstream
+    /// proxy sanitises it — informational, never an auth factor.
+    pub client_ip: Option<&'a str>,
 }
 
 impl AppState {
@@ -113,6 +117,7 @@ impl AppState {
             cache_hit,
             payload_hash,
             tenant,
+            client_ip,
         } = ctx;
         let format = crate::report::collector::format_from_content_type(content_type);
 
@@ -125,7 +130,9 @@ impl AppState {
         // Observability (always on): metrics + structured audit event. These
         // are cheap and independent of whether the report store is configured.
         crate::util::metrics::global().record(report, cache_hit);
-        crate::util::audit::scan_event(report, source, &format, body_size, cache_hit, tenant);
+        crate::util::audit::scan_event(
+            report, source, &format, body_size, cache_hit, tenant, client_ip,
+        );
 
         // SIEM export — queues and returns immediately, never blocks the scan
         // path and never affects the verdict.

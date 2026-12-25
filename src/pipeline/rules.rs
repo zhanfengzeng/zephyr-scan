@@ -94,6 +94,17 @@ impl RuleEngine {
             }
         }
 
+        Self::from_file_list(entries)
+    }
+
+    /// Compile exactly the given rule files — no directory walk, no
+    /// surprise neighbours.
+    ///
+    /// This is the entry point the distribution layer uses: it compiles the
+    /// verified manifest's file list and nothing else, so a `.yar` dropped
+    /// into the bundle directory without being listed (and therefore without
+    /// being signed) can never reach the compiler.
+    pub fn from_file_list(mut entries: Vec<PathBuf>) -> Result<Self> {
         // Deterministic sort so compilation errors are reproducible.
         entries.sort();
 
@@ -522,7 +533,11 @@ pub fn install_global_engine(engine: RuleEngine) -> Result<usize> {
     let mut history = history_state()
         .lock()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
-    Ok(history.install(&mut guard, engine))
+    let installed = history.install(&mut guard, engine);
+    // A new rule set changes what verdicts a payload gets; cached verdicts
+    // from the previous set must not survive the swap (up to TTL).
+    crate::cache::bump_policy_generation();
+    Ok(installed)
 }
 
 /// Match all rules against `body`.

@@ -60,17 +60,23 @@ pub fn router(state: AppState) -> Router {
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`
     // caps in-flight scans (excess requests wait for a permit); a request
-    // exceeding `scan.request_deadline_ms` is aborted with 408.
+    // exceeding `scan.request_deadline_ms` is aborted with 408. A deadline
+    // of 0 DISABLES the budget (documented semantics — wiring it straight
+    // into `from_millis` used to abort every request immediately).
     let max_concurrency = state.settings().server.max_concurrency.max(1);
-    let deadline = std::time::Duration::from_millis(state.settings().scan.request_deadline_ms);
-    router
+    let deadline_ms = state.settings().scan.request_deadline_ms;
+    let mut router = router
         .layer(axum::middleware::from_fn(track_in_flight))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency))
-        .layer(axum::middleware::from_fn(
+        .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency));
+    if deadline_ms > 0 {
+        let deadline = std::time::Duration::from_millis(deadline_ms);
+        router = router.layer(axum::middleware::from_fn(
             move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
                 request_deadline(req, next, deadline)
             },
-        ))
+        ));
+    }
+    router
         .layer(DefaultBodyLimit::max(limit))
         .layer(axum::middleware::from_fn_with_state(
             settings,
@@ -511,6 +517,7 @@ async fn scan(
                     cache_hit: false,
                     payload_hash: &cache::hash_payload(&body_bytes),
                     tenant: &tenant,
+                    client_ip: None,
                 },
             )
             .await;
@@ -538,6 +545,7 @@ async fn scan(
                         cache_hit: true,
                         payload_hash: &payload_hash,
                         tenant: &tenant,
+                        client_ip: None,
                     },
                 )
                 .await;
@@ -546,10 +554,14 @@ async fn scan(
     }
 
     // L3 analysis (LLM + sandbox) is optional and slow; only the deep path does network I/O.
+    // The deep path runs under the SAME tenant-scoped snapshot as the fast
+    // path: passing the global config here would silently drop this tenant's
+    // block_threshold / shadow_mode / exception_rule_prefixes / max_body_bytes
+    // overrides exactly when L3 is on.
     let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
         pipeline::run_deep(
             &req,
-            &state.settings().scan,
+            cfg,
             &state.settings().llm,
             &state.settings().sandbox,
             &key,
@@ -584,6 +596,7 @@ async fn scan(
                 cache_hit: false,
                 payload_hash: &payload_hash,
                 tenant: &tenant,
+                client_ip: None,
             },
         )
         .await;
@@ -616,7 +629,18 @@ async fn scan_async(
     let settings = state.settings();
     let (cfg, tenant) = effective_scan_cfg(&settings, &extensions);
     let cfg = std::sync::Arc::new(cfg);
-    let id = crate::server::tasks::submit(&state.task_store, &state, &cfg, req).await;
+    // Callbacks are a channel the operator must open: refuse the submission
+    // with a clear error rather than accepting and silently skipping.
+    if req.callback_url.is_some() && !settings.async_tasks.callback_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "callback_url is not permitted: async_tasks.callback_enabled is false"
+            })),
+        )
+            .into_response();
+    }
+    let id = crate::server::tasks::submit(&state.task_store, &state, &cfg, &tenant, req).await;
     tracing::debug!(task_id = %id, tenant = %tenant, "async scan submitted");
 
     (
@@ -629,9 +653,14 @@ async fn scan_async(
 /// Query an asynchronous scan task's status and result.
 async fn scan_async_status(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.task_store.get(&id).await {
+    // A task answers only to its owning tenant; a mismatch is reported the
+    // same as an unknown id so the endpoint cannot be used to probe which
+    // task ids exist.
+    let tenant = tenant_from(&extensions).label().to_string();
+    match state.task_store.get_for_tenant(&id, &tenant).await {
         Some(task) => (StatusCode::OK, Json(task)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -671,7 +700,7 @@ async fn scan_batch(
     // Each item is scanned under the submitting tenant's policy.
     let settings = state.settings();
     let (cfg, tenant) = effective_scan_cfg(&settings, &extensions);
-    let results = crate::server::tasks::scan_batch(&state, &cfg, &req.items).await;
+    let results = crate::server::tasks::scan_batch(&state, &cfg, &tenant, &req.items).await;
     (
         StatusCode::OK,
         Json(json!({ "results": results, "tenant": tenant })),
@@ -852,6 +881,24 @@ async fn scan_cdr(
 
     let req = ScanRequest::new(Source::Http, content_type.clone(), body.clone());
     let report = pipeline::run(&req, scan_cfg);
+
+    // CDR scans are real scans: they belong in metrics, reports, SIEM and SLO
+    // like every other channel (they were previously invisible there).
+    let payload_hash = crate::cache::hash_payload(&body);
+    state
+        .record_scan(
+            &report,
+            crate::server::ScanContext {
+                source: Source::Http,
+                content_type: content_type.as_deref(),
+                body_size: body.len(),
+                cache_hit: false,
+                payload_hash: &payload_hash,
+                tenant: &tenant,
+                client_ip: None,
+            },
+        )
+        .await;
 
     // Reconstruction is CPU-bound (archive rebuilds plus a full re-scan), so it
     // runs on the blocking pool rather than stalling the async worker.
@@ -1626,6 +1673,68 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Negative (R2): a task belongs to its tenant. Polling another tenant's
+    /// task id yields the same 404 as an unknown id — the endpoint cannot be
+    /// used to probe which task ids exist across tenants.
+    #[tokio::test]
+    async fn async_task_is_invisible_to_other_tenants() {
+        let app = app_with(tenancy_settings(true));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/scan/async")
+            .header("x-zephyr-tenant", "shadowed")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "body_b64": base64_of("<patient><name>ok</name></patient>") }).to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let task_id = json_body(res).await["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Poll WITHOUT the tenant header (default tenant) → 404, not 200.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/scan/async/{task_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "another tenant's task must be indistinguishable from unknown"
+        );
+    }
+
+    /// Switch (R2): callbacks are off by default; a submission carrying a
+    /// callback_url is refused with a clear error instead of accepted with a
+    /// silently dropped callback.
+    #[tokio::test]
+    async fn callback_url_is_refused_when_channel_is_off() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/scan/async")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "body_b64": base64_of("<patient><name>ok</name></patient>"),
+                    "callback_url": "https://collector.example.com/hook"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = json_body(res).await;
+        assert!(body["error"].as_str().unwrap().contains("callback"));
+    }
+
     /// Boundary: an async submit with an empty body is rejected with 400.
     #[tokio::test]
     async fn async_scan_empty_body_is_400() {
@@ -2380,6 +2489,86 @@ mod tests {
     /// The EICAR string, used as a reliably-malicious payload.
     fn eicar_body() -> &'static [u8] {
         b"<root>X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*</root>"
+    }
+
+    /// Tenancy settings with L3 enabled, so scans take the deep path
+    /// (`run_deep`). The LLM endpoint points at the discard port: connection
+    /// refused, immediately — the LLM layer degrades to a warn finding
+    /// without hanging the test.
+    fn tenancy_settings_with_deep_path() -> Settings {
+        let mut settings = tenancy_settings(true);
+        settings.llm.enabled = true;
+        settings.llm.endpoint = "http://127.0.0.1:9/v1/chat/completions".to_string();
+        settings.llm.timeout_secs = 2;
+        settings
+    }
+
+    /// Positive (R1): the tenant's shadow-mode override applies on the DEEP
+    /// path too. This is the exact bypass the fix closes: run_deep used to
+    /// receive the global scan config, so enabling L3 silently dropped every
+    /// tenant override (block_threshold, shadow_mode, exceptions, limits).
+    #[tokio::test]
+    async fn tenant_override_survives_the_deep_path() {
+        let res = app_with(tenancy_settings_with_deep_path())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["verdict"], "malicious");
+        assert_eq!(
+            body["action"], "monitor",
+            "tenant shadow mode must apply on the L3 path"
+        );
+        assert_eq!(body["shadowed"], true);
+    }
+
+    /// Negative (R1): with the deep path active, a tenant WITHOUT overrides
+    /// still gets the global block — the fix must not invert into "deep path
+    /// always shadows".
+    #[tokio::test]
+    async fn other_tenant_blocks_on_the_deep_path() {
+        let res = app_with(tenancy_settings_with_deep_path())
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("someone-else"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["action"], "block");
+        assert_eq!(body["shadowed"], false);
+    }
+
+    /// Switch (R1): with L3 off (the default), the fast path keeps its
+    /// existing tenant behaviour — the fix only changes which config the
+    /// deep path receives.
+    #[tokio::test]
+    async fn fast_path_tenant_behaviour_is_unchanged() {
+        let res = app_with(tenancy_settings(true))
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["action"], "monitor");
+        assert_eq!(body["shadowed"], true);
     }
 
     /// Positive: a tenant's shadow_mode override changes the action for that

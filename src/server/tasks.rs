@@ -15,11 +15,23 @@
 //! multi-level cache first (keyed by payload SHA-256) and reuses a cached
 //! report when present. This satisfies "results are not re-scanned".
 //!
+//! # Tenancy
+//!
+//! A task belongs to the tenant that submitted it: the cache key is
+//! tenant-scoped (a permissive tenant's verdict must not be served to a
+//! strict one) and the status endpoint only answers the owning tenant —
+//! an unknown id and someone else's id are indistinguishable (404).
+//!
 //! # Callbacks
 //!
 //! If the submitter supplies a `callback_url`, the finished result is POSTed
-//! there as JSON. Callback delivery is best-effort and never affects the task's
-//! own state.
+//! there as JSON. The callback channel is **off by default** and, when
+//! enabled, restricted to an allowlist of host suffixes — it is otherwise an
+//! SSRF and report-exfiltration channel into the caller's choice of network
+//! destination. Requests may carry an HMAC-SHA256 signature header
+//! (`X-ZephyrScan-Signature`) when a key is configured. Delivery is
+//! best-effort, happens after the task is already complete, and never
+//! affects the task's own state.
 //!
 //! # Retention
 //!
@@ -56,6 +68,8 @@ pub enum TaskStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
+    /// Tenant that submitted the task; status reads are scoped to it.
+    pub tenant: String,
     pub status: TaskStatus,
     /// The scan result, present once the task completes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,9 +159,10 @@ impl TaskStore {
     }
 
     /// Register a task in the `pending` state and return its id.
-    pub async fn register(&self, id: String) -> Task {
+    pub async fn register(&self, id: String, tenant: String) -> Task {
         let task = Task {
             id: id.clone(),
+            tenant,
             status: TaskStatus::Pending,
             report: None,
             error: None,
@@ -219,6 +234,15 @@ impl TaskStore {
         guard.get(id).map(|t| t.task.clone())
     }
 
+    /// Look up a task by id for a tenant.
+    ///
+    /// `None` for unknown ids AND for another tenant's task — a mismatch is
+    /// indistinguishable from absence, so the endpoint cannot be used to
+    /// probe which task ids exist across tenants.
+    pub async fn get_for_tenant(&self, id: &str, tenant: &str) -> Option<Task> {
+        self.get(id).await.filter(|t| t.tenant == tenant)
+    }
+
     /// Number of tasks currently retained (for tests/diagnostics).
     pub async fn len(&self) -> usize {
         self.inner.read().await.len()
@@ -242,15 +266,17 @@ pub async fn submit(
     store: &TaskStore,
     state: &AppState,
     cfg: &Arc<ScanConfig>,
+    tenant: &str,
     req: AsyncScanRequest,
 ) -> String {
     let id = pipeline::new_id();
-    store.register(id.clone()).await;
+    store.register(id.clone(), tenant.to_string()).await;
 
     let task_id = id.clone();
     let store = store.clone();
     let state = state.clone();
     let cfg = cfg.clone();
+    let tenant = tenant.to_string();
 
     tokio::spawn(async move {
         store.mark_running(&task_id).await;
@@ -263,13 +289,26 @@ pub async fn submit(
             }
         };
 
-        match scan_one(&state, &cfg, body, req.content_type).await {
+        // Async tasks exist for the slow path: this is the documented home
+        // of L3 (sandbox/LLM) analysis, so the deep path runs when either
+        // layer is enabled. Batch stays on the fast path by design.
+        match scan_one(
+            &state,
+            &cfg,
+            &tenant,
+            body,
+            req.content_type,
+            ScanMode::Deep,
+        )
+        .await
+        {
             Ok(report) => {
-                // Best-effort callback — never affects task state.
+                // Complete FIRST: a slow or hanging callback must never
+                // delay the task's own status polling.
+                store.complete(&task_id, report.clone()).await;
                 if let Some(url) = &req.callback_url {
-                    fire_callback(url, &report).await;
+                    fire_callback(url, &report, &state).await;
                 }
-                store.complete(&task_id, report).await;
             }
             Err(err) => {
                 store.fail(&task_id, err).await;
@@ -280,32 +319,89 @@ pub async fn submit(
     id
 }
 
+/// Which pipeline depth a scan runs at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    /// L1 + L2 only (the batch endpoint: bulk throughput).
+    Fast,
+    /// L1 + L2 + L3 when either L3 layer is enabled (the async endpoint,
+    /// whose documented purpose is hosting the slow analysis).
+    Deep,
+}
+
 /// Scan a single payload, consulting the cache first so identical payloads are
 /// not re-scanned.
+///
+/// The cache key is **tenant-scoped**: without it, a verdict cached for a
+/// permissive tenant would be served to a strict one (and vice versa).
+/// Every scan — async or batch — is recorded through [`AppState::record_scan`]
+/// so these channels stay in metrics, reports, SIEM and SLO like the
+/// synchronous path.
 pub async fn scan_one(
     state: &AppState,
     cfg: &ScanConfig,
+    tenant: &str,
     body: Vec<u8>,
     content_type: Option<String>,
+    mode: ScanMode,
 ) -> Result<ScanReport, String> {
     let payload_hash = crate::cache::hash_payload(&body);
-    let key = crate::cache::key_for(&state.settings().cache.key_prefix, &body);
+    let key = crate::cache::key_for_tenant(&state.settings().cache.key_prefix, tenant, &body);
 
     // Dedup: reuse a cached report for the same payload.
     if state.cache.is_enabled() {
         if let Some(mut cached) = state.cache.get(&key, &payload_hash).await {
             cached.cached = true;
+            state
+                .record_scan(
+                    &cached,
+                    crate::server::ScanContext {
+                        source: Source::Http,
+                        content_type: content_type.as_deref(),
+                        body_size: body.len(),
+                        cache_hit: true,
+                        payload_hash: &payload_hash,
+                        tenant,
+                        client_ip: None,
+                    },
+                )
+                .await;
             return Ok(cached);
         }
     }
 
-    let scan_req = ScanRequest::new(Source::Http, content_type, Bytes::from(body));
-    let report = pipeline::run(&scan_req, cfg);
+    let scan_req = ScanRequest::new(
+        Source::Http,
+        content_type.clone(),
+        Bytes::from(body.clone()),
+    );
+    let settings = state.settings();
+    let report = match mode {
+        ScanMode::Deep if settings.llm.enabled || settings.sandbox.enabled => {
+            pipeline::run_deep(&scan_req, cfg, &settings.llm, &settings.sandbox, &key).await
+        }
+        _ => pipeline::run(&scan_req, cfg),
+    };
 
     if state.cache.is_enabled() {
-        let entry = crate::cache::CachedEntry::new(payload_hash, report.clone());
+        let entry = crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
         state.cache.set(&key, &entry).await;
     }
+
+    state
+        .record_scan(
+            &report,
+            crate::server::ScanContext {
+                source: Source::Http,
+                content_type: content_type.as_deref(),
+                body_size: body.len(),
+                cache_hit: false,
+                payload_hash: &payload_hash,
+                tenant,
+                client_ip: None,
+            },
+        )
+        .await;
 
     Ok(report)
 }
@@ -314,15 +410,27 @@ pub async fn scan_one(
 pub async fn scan_batch(
     state: &AppState,
     cfg: &ScanConfig,
+    tenant: &str,
     items: &[BatchItem],
 ) -> Vec<BatchResult> {
     let mut results = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let outcome = match decode_b64(&item.body_b64) {
-            Some(body) => match scan_one(state, cfg, body, item.content_type.clone()).await {
-                Ok(report) => BatchOutcome::Report(report),
-                Err(err) => BatchOutcome::Error(err),
-            },
+            Some(body) => {
+                match scan_one(
+                    state,
+                    cfg,
+                    tenant,
+                    body,
+                    item.content_type.clone(),
+                    ScanMode::Fast,
+                )
+                .await
+                {
+                    Ok(report) => BatchOutcome::Report(report),
+                    Err(err) => BatchOutcome::Error(err),
+                }
+            }
             None => BatchOutcome::Error("invalid base64 body".into()),
         };
         results.push(BatchResult {
@@ -334,16 +442,115 @@ pub async fn scan_batch(
 }
 
 /// POST the finished report to the callback URL (best-effort).
-async fn fire_callback(url: &str, report: &ScanReport) {
-    if let Err(err) = reqwest::Client::new()
-        .post(url)
-        .json(report)
+///
+/// # Why the checks exist
+///
+/// An unrestricted callback is two channels in one: an **SSRF** channel (the
+/// scanner POSTs to any URL the caller names — including internal services,
+/// cloud metadata, or loopback admin panels) and a **report-exfiltration**
+/// channel (scan verdicts for one tenant shipped to another party's
+/// listener). Both are closed the same way:
+///
+/// - the whole feature is off unless `async_tasks.callback_enabled = true`;
+/// - the host must match a configured allowlist suffix
+///   (`async_tasks.callback_allow_hosts`);
+/// - loopback, link-local, private and unspecified IP literals are refused
+///   outright unless the allowlist names them;
+/// - only `http`/`https` schemes, and no credentials in the URL;
+/// - when a signing key is configured, the body carries
+///   `X-ZephyrScan-Signature: hmac-sha256=<hex>` so the receiver can
+///   authenticate the delivery.
+async fn fire_callback(url: &str, report: &ScanReport, state: &AppState) {
+    let cfg = state.settings().async_tasks.clone();
+    if !cfg.callback_enabled {
+        tracing::warn!("async scan callback requested but async_tasks.callback_enabled is false");
+        return;
+    }
+    let Some(parsed) = validate_callback_url(url, &cfg) else {
+        return; // already logged
+    };
+
+    let body = match serde_json::to_vec(report) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "async scan callback body could not be serialized");
+            return;
+        }
+    };
+
+    let mut request = reqwest::Client::new()
+        .post(parsed.as_str())
         .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if !cfg.callback_hmac_key.is_empty() {
+        let sig =
+            crate::pipeline::rule_dist::hmac_sha256_hex(cfg.callback_hmac_key.as_bytes(), &body);
+        request = request.header("X-ZephyrScan-Signature", format!("hmac-sha256={sig}"));
+    }
+    if let Err(err) = request.body(body).send().await {
         tracing::warn!(error = %err, "async scan callback failed");
     }
+}
+
+/// Validate a callback URL against the configured policy. Returns the
+/// normalized URL on success; every rejection is logged and yields `None`.
+fn validate_callback_url(url: &str, cfg: &crate::config::AsyncTasksConfig) -> Option<url::Url> {
+    let parsed = match url::Url::parse(url) {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(error = %err, "callback URL is not parseable");
+            return None;
+        }
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        tracing::warn!(scheme = %parsed.scheme(), "callback URL scheme not allowed");
+        return None;
+    }
+    // Credentials in the callback URL would be exfiltrated into logs.
+    if parsed.username() != "" || parsed.password().is_some() {
+        tracing::warn!("callback URL carries credentials; refused");
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.is_empty() {
+        tracing::warn!("callback URL has no host");
+        return None;
+    }
+
+    let allowlisted = cfg.callback_allow_hosts.iter().any(|suffix| {
+        let suffix = suffix.to_ascii_lowercase();
+        host == suffix || host.ends_with(&format!(".{suffix}"))
+    });
+    if !allowlisted {
+        tracing::warn!(host = %host, "callback host is not in async_tasks.callback_allow_hosts");
+        return None;
+    }
+
+    // Refuse IP literals in infrastructure ranges even when the suffix list
+    // would match them mechanically (an allowlist entry like "254..." should
+    // not be able to name a link-local address by accident).
+    if let Some(ip) = parsed.host().and_then(|h| match h {
+        url::Host::Ipv4(v) => Some(std::net::IpAddr::V4(v)),
+        url::Host::Ipv6(v) => Some(std::net::IpAddr::V6(v)),
+        url::Host::Domain(_) => None,
+    }) {
+        let infra = match ip {
+            std::net::IpAddr::V4(v) => {
+                v.is_loopback()
+                    || v.is_link_local()
+                    || v.is_private()
+                    || v.is_unspecified()
+                    || v.octets()[0] == 169 && v.octets()[1] == 254
+            }
+            std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unspecified(),
+        };
+        if infra {
+            tracing::warn!(%ip, "callback IP literal is in an infrastructure range");
+            return None;
+        }
+    }
+
+    Some(parsed)
 }
 
 /// Decode base64 (standard alphabet). Returns `None` on malformed input.
@@ -362,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn register_then_complete() {
         let store = store();
-        store.register("t1".into()).await;
+        store.register("t1".into(), "default".into()).await;
         store.mark_running("t1").await;
         store.complete("t1", completed_report()).await;
         let task = store.get("t1").await.expect("task exists");
@@ -374,7 +581,7 @@ mod tests {
     #[tokio::test]
     async fn fail_records_error() {
         let store = store();
-        store.register("t2".into()).await;
+        store.register("t2".into(), "default".into()).await;
         store.fail("t2", "boom".into()).await;
         let task = store.get("t2").await.expect("task exists");
         assert_eq!(task.status, TaskStatus::Failed);
@@ -390,9 +597,96 @@ mod tests {
     #[tokio::test]
     async fn running_status_is_visible() {
         let store = store();
-        store.register("t3".into()).await;
+        store.register("t3".into(), "default".into()).await;
         store.mark_running("t3").await;
         assert_eq!(store.get("t3").await.unwrap().status, TaskStatus::Running);
+    }
+
+    // ── R2: callback URL validation ───────────────────────────────────
+
+    fn cb_cfg(allow: &[&str]) -> crate::config::AsyncTasksConfig {
+        crate::config::AsyncTasksConfig {
+            callback_enabled: true,
+            callback_allow_hosts: allow.iter().map(|s| s.to_string()).collect(),
+            callback_hmac_key: String::new(),
+        }
+    }
+
+    /// Positive: an allowlisted https host passes.
+    #[test]
+    fn allowlisted_callback_url_passes() {
+        let cfg = cb_cfg(&["collector.example.com"]);
+        assert!(validate_callback_url("https://collector.example.com/hook", &cfg).is_some());
+        // Subdomains of an allowlisted suffix pass.
+        assert!(validate_callback_url("https://eu.collector.example.com/hook", &cfg).is_some());
+    }
+
+    /// Negative: non-allowlisted hosts, non-http(s) schemes, URLs with
+    /// credentials and loopback/private IP literals are all refused —
+    /// the callback is an SSRF channel and stays closed.
+    #[test]
+    fn disallowed_callback_urls_are_refused() {
+        let cfg = cb_cfg(&["collector.example.com"]);
+        assert!(validate_callback_url("https://evil.example.net/hook", &cfg).is_none());
+        assert!(validate_callback_url("ftp://collector.example.com/hook", &cfg).is_none());
+        assert!(
+            validate_callback_url("https://user:pw@collector.example.com/hook", &cfg).is_none()
+        );
+        // A host that merely CONTAINS the suffix must not match.
+        assert!(
+            validate_callback_url("https://collector.example.com.evil.net/hook", &cfg).is_none()
+        );
+    }
+
+    /// Negative: infrastructure IP literals are refused even when an
+    /// allowlist entry would mechanically match the textual host.
+    #[test]
+    fn infrastructure_ip_literals_are_refused() {
+        let cfg = cb_cfg(&["127.0.0.1", "169.254.169.254", "10.0.0.5"]);
+        assert!(validate_callback_url("http://127.0.0.1:8080/hook", &cfg).is_none());
+        assert!(validate_callback_url("http://169.254.169.254/latest/meta-data", &cfg).is_none());
+        assert!(validate_callback_url("http://10.0.0.5/hook", &cfg).is_none());
+        assert!(validate_callback_url("http://[::1]/hook", &cfg).is_none());
+    }
+
+    /// Switch: with callbacks disabled the validator is unreachable from the
+    /// API (submission is refused earlier); the default config is off with
+    /// an empty allowlist.
+    #[test]
+    fn callback_defaults_are_off() {
+        let cfg = crate::config::AsyncTasksConfig::default();
+        assert!(!cfg.callback_enabled);
+        assert!(cfg.callback_allow_hosts.is_empty());
+    }
+
+    /// Boundary: an empty allowlist refuses everything — enabling the
+    /// channel without naming hosts is not an implicit allow-all.
+    #[test]
+    fn empty_allowlist_refuses_everything() {
+        let cfg = cb_cfg(&[]);
+        assert!(validate_callback_url("https://collector.example.com/hook", &cfg).is_none());
+    }
+
+    /// Positive (R2): task ids come from the CSPRNG, not from timestamps —
+    /// two consecutive ids share no visible structure.
+    #[test]
+    fn task_ids_are_not_timestamp_shaped() {
+        let a = pipeline::new_id();
+        let b = pipeline::new_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32, "16 random bytes, hex-encoded");
+        assert!(!a.contains('-'), "ids must not be timestamp-counter shaped");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// Positive (R2): tasks record their tenant and answer only to it.
+    #[tokio::test]
+    async fn task_lookup_is_tenant_scoped() {
+        let store = store();
+        store.register("t-tenant".into(), "acme".into()).await;
+        assert!(store.get_for_tenant("t-tenant", "acme").await.is_some());
+        assert!(store.get_for_tenant("t-tenant", "other").await.is_none());
+        assert!(store.get_for_tenant("t-tenant", "default").await.is_none());
     }
 
     fn completed_report() -> ScanReport {

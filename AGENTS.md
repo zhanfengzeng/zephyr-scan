@@ -119,6 +119,7 @@ conf/
 ├── tenancy.toml.example      ← Multi-tenant policy isolation
 ├── rules_dist.toml.example   ← Cluster rule distribution
 ├── model_dist.toml.example   ← Verified L2 model distribution
+├── async_tasks.toml.example  ← Async scan callback channel hardening
 ├── tls.toml.example          ← Inbound TLS / mTLS
 └── reload.toml.example       ← Live config reload (SIGHUP + file watch)
 ```
