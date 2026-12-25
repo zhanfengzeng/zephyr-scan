@@ -18,10 +18,11 @@
 //! | `rbac.*` | checked per request |
 //! | `tenancy.*` | resolved per request, and applied to a copy |
 //! | `cdr.*` | read per request |
-//! | `siem.*` | read when an event is queued |
-//! | `slo.*` | read when an observation is recorded |
+//! | `siem.format`, `siem.transport`... | the exporter is built once, at startup (address/transport/format are restart-required); the remaining fields are read when an event is queued |
+//! | `slo.*` | the window is built once, at startup; thresholds are read when an observation is recorded |
 //! | `report.*` | read when a scan is recorded |
-//! | `llm.*`, `sandbox.*` | read per request |
+//! | `llm.*` | read per request |
+//! | `sandbox.endpoint` | the client is built once, at startup; the remaining fields are read per request |
 //! | `cache.key_prefix`, `cache.ttl_secs` | read when a key is formed |
 //!
 //! **Not reloaded** — reported as ignored, with the old value kept:
@@ -71,6 +72,11 @@ const RESTART_REQUIRED: &[&str] = &[
     "cache.redis.*",
     "cache.persistence.*",
     "reload.*",
+    "siem.addr",
+    "siem.transport",
+    "siem.format",
+    "sandbox.endpoint",
+    "slo.window",
 ];
 
 /// Why each restart-required setting cannot be applied live.
@@ -100,6 +106,26 @@ const RESTART_REASONS: &[(&str, &str)] = &[
     ),
     ("tls.*", "certificate material is loaded once, at startup"),
     ("logging.*", "the log subscriber is installed once"),
+    (
+        "siem.addr",
+        "the SIEM exporter binds its transport once, at startup",
+    ),
+    (
+        "siem.transport",
+        "the SIEM exporter's transport is fixed when built, at startup",
+    ),
+    (
+        "siem.format",
+        "the SIEM exporter's record format is fixed when built, at startup",
+    ),
+    (
+        "sandbox.endpoint",
+        "the sandbox HTTP client is built once, at startup",
+    ),
+    (
+        "slo.window",
+        "the SLO sliding window is allocated once, at startup",
+    ),
     (
         "cache.enabled",
         "cache connections are established at startup and owned by the cache manager",
@@ -219,6 +245,11 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
         "cache.redis.*" => diff(&a.cache.redis, &b.cache.redis),
         "cache.persistence.*" => diff(&a.cache.persistence, &b.cache.persistence),
         "reload.*" => diff(&a.reload, &b.reload),
+        "siem.addr" => a.siem.addr != b.siem.addr,
+        "siem.transport" => a.siem.transport != b.siem.transport,
+        "siem.format" => a.siem.format != b.siem.format,
+        "sandbox.endpoint" => a.sandbox.endpoint != b.sandbox.endpoint,
+        "slo.window" => a.slo.window != b.slo.window,
         // An unknown name is treated as changed, so a typo in the list surfaces
         // as a spurious "needs a restart" line rather than as silence.
         _ => true,
@@ -961,7 +992,6 @@ mod tests {
             enabled: false,
             watch: true,
             interval_secs: 0, // would be invalid if enabled
-            log_resolved: false,
         };
         assert!(cfg.validate().is_ok());
     }
@@ -974,7 +1004,6 @@ mod tests {
             enabled: true,
             watch: true,
             interval_secs: 0,
-            log_resolved: false,
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("interval_secs"), "unhelpful message: {err}");
@@ -988,7 +1017,6 @@ mod tests {
             enabled: true,
             watch: false,
             interval_secs: 0,
-            log_resolved: false,
         };
         assert!(cfg.validate().is_ok());
     }
@@ -1108,6 +1136,13 @@ mod tests {
                     candidate.cache.persistence = Some(crate::config::PersistenceConfig::default())
                 }
                 "reload.*" => candidate.reload.interval_secs += 1,
+                "siem.addr" => candidate.siem.addr = "elsewhere.internal:514".into(),
+                "siem.transport" => {
+                    candidate.siem.transport = crate::util::siem::SiemTransport::Tcp
+                }
+                "siem.format" => candidate.siem.format = crate::util::siem::SiemFormat::Leef,
+                "sandbox.endpoint" => candidate.sandbox.endpoint = "http://elsewhere:8090".into(),
+                "slo.window" => candidate.slo.window += 1,
                 other => panic!("no way to change {other} in this test — add one"),
             }
 

@@ -26,8 +26,13 @@ use crate::config::{LogFormat, LogOutput, LoggingConfig, RotationPolicy};
 /// Safe to call once; subsequent calls are ignored so tests can run in the
 /// same process.
 pub fn init(cfg: &LoggingConfig) {
-    let filter = tracing_subscriber::EnvFilter::try_new(&cfg.level)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // The audit trail rides a dedicated target and must survive a raised
+    // log level: `level = warn` used to silence `audit=info` events with it,
+    // losing the compliance record whenever someone quieted noisy logs. The
+    // audit directive is therefore appended to whatever the operator chose.
+    let level_spec = format!("{},audit=info", cfg.level);
+    let filter = tracing_subscriber::EnvFilter::try_new(&level_spec)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,audit=info"));
 
     // Build file writer (if needed).
     let file_writer: Option<FileWriter> = match cfg.output {

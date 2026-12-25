@@ -150,14 +150,6 @@ pub struct ReloadConfig {
     /// platform and on every kind of mount — including the network and
     /// container-overlay filesystems where inotify events famously do not fire.
     pub interval_secs: u64,
-
-    /// Log the resolved settings after each successful reload, at INFO.
-    ///
-    /// Off by default. The resolved configuration contains API keys and the
-    /// rule-distribution signing key, so dumping it wholesale would put
-    /// secrets in the log (invariant 2). The reload log line already says
-    /// *which* sections changed, which is what an operator actually needs.
-    pub log_resolved: bool,
 }
 
 impl Default for ReloadConfig {
@@ -166,7 +158,6 @@ impl Default for ReloadConfig {
             enabled: false,
             watch: true,
             interval_secs: 5,
-            log_resolved: false,
         }
     }
 }
@@ -373,6 +364,11 @@ pub struct ScanConfig {
     /// prefixes are suppressed (downgraded to Info) so a known false positive
     /// does not block. Exact prefix match against `finding.rule_id`.
     pub exception_rule_prefixes: Vec<String>,
+    /// Request-level expansion ceiling (O1): the total decompressed /
+    /// decoded bytes permitted across ONE scan, including every nested
+    /// archive level and decode view. Per-layer budgets compound otherwise;
+    /// this is the ceiling that actually bounds a bomb.
+    pub max_request_bytes: usize,
     /// Fail-closed escalation for stage errors and timeouts (D1).
     ///
     /// Off by default (compatibility): a `rules.scan_timeout`,
@@ -493,6 +489,7 @@ impl Default for ScanConfig {
             feedback_enabled: true,
             feedback_persistence: false,
             fail_closed_on_stage_error: false,
+            max_request_bytes: 128 * 1024 * 1024,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,

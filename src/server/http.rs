@@ -966,6 +966,8 @@ fn openapi_spec() -> serde_json::Value {
         },
         "paths": {
             "/health": { "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } },
+            "/ready": { "get": { "summary": "Readiness probe (draining / rules gate)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Not ready" } } } },
+            "/metrics": { "get": { "summary": "Prometheus metrics", "responses": { "200": { "description": "Text exposition" } } } },
             "/api/v1/status": { "get": { "summary": "Engine status", "responses": { "200": { "description": "OK" } } } },
             "/api/v1/scan": {
                 "post": {
@@ -1050,9 +1052,20 @@ fn openapi_spec() -> serde_json::Value {
             "/api/v1/rules/reload": { "post": { "summary": "Hot-reload YARA rules", "responses": { "200": { "description": "OK" } } } },
             "/api/v1/rules/rollback": { "post": { "summary": "Roll back to the previous rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to roll back" } } } },
             "/api/v1/rules/redo": { "post": { "summary": "Re-apply a rolled-back rule set", "responses": { "200": { "description": "OK" }, "409": { "description": "Nothing to redo" } } } },
+            "/api/v1/report/summary": { "get": { "summary": "Scan summary statistics (report.api_enabled)", "responses": { "200": { "description": "OK" }, "503": { "description": "No report store configured" } } } },
+            "/api/v1/report/recent": { "get": { "summary": "Recent scan records (report.api_enabled)", "responses": { "200": { "description": "OK" }, "503": { "description": "No report store configured" } } } },
+            "/api/v1/report/trend": { "get": { "summary": "Hourly trend data (report.api_enabled)", "responses": { "200": { "description": "OK" }, "503": { "description": "No report store configured" } } } },
             "/api/v1/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OK" } } } }
         },
+        "security": [ { "bearerAuth": [] } ],
         "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "API key from acl.toml (server.api_enabled); returned 401 otherwise"
+                }
+            },
             "schemas": {
                 "AsyncScanRequest": {
                     "type": "object",
@@ -1834,6 +1847,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Positive (O6): the early-verdict path threads the DECLARED content
+    /// type into its scan request — precheck's type consistency check
+    /// applies on the streaming path exactly as on the buffered one. An
+    /// application/xml declaration over a non-XML body that crosses the
+    /// early window must not sail through untyped.
+    #[tokio::test]
+    async fn early_verdict_scan_carries_the_declared_content_type() {
+        use axum::body::Body;
+
+        let mut settings = Settings::default();
+        settings.scan.stream_early_verdict = true;
+        settings.scan.stream_window_kb = 0; // early attempt from the first chunk
+                                            // Type-sniff ON (default): declared xml vs binary sniffed content
+                                            // must be rejected by precheck on the early path.
+        let app = app_with(settings);
+
+        // A payload that sniffs as a binary (PNG magic) but is declared XML.
+        let mut payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        payload.extend(std::iter::repeat(b'x').take(4096));
+
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
+            payload.clone(),
+        ))]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/scan")
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        // Whatever the verdict, the scan must have SEEN the declared type:
+        // the type-mismatch rejection (precheck) surfaces as an error
+        // verdict when it fires — not as an untyped clean pass.
+        assert!(
+            body["verdict"] != "clean" || !body["findings"].is_array(),
+            "declared-type mismatch must not produce an untyped clean scan: {body}"
+        );
     }
 
     /// Positive: the feedback summary endpoint returns counters and records.

@@ -45,7 +45,11 @@ struct DecodedView {
 /// finding uses [`Engine::Decoder`] and the rule id
 /// `decoder.<encoding>.<original_rule_id>`, so a decoded hit is distinguishable
 /// from a raw hit in the report.
-pub fn scan_views(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
+pub fn scan_views(
+    body: &[u8],
+    cfg: &ScanConfig,
+    budget: Option<&crate::pipeline::ScanBudget>,
+) -> Vec<Finding> {
     if !cfg.decode_enabled || body.is_empty() {
         return Vec::new();
     }
@@ -54,6 +58,19 @@ pub fn scan_views(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     for view in &views {
+        // Decoded bytes are decompression-equivalent output: they draw from
+        // the request-level account too (O1).
+        if let Some(b) = budget {
+            if !b.charge_decompressed(view.bytes.len() as u64) {
+                findings.push(Finding::new(
+                    Engine::Decoder,
+                    "pipeline.request_budget_exceeded",
+                    crate::pipeline::Severity::Critical,
+                    "decoded view bytes exhausted the request-level ceiling",
+                ));
+                return findings;
+            }
+        }
         for hit in rules::match_all(&view.bytes) {
             findings.push(Finding::new(
                 Engine::Decoder,
@@ -61,6 +78,52 @@ pub fn scan_views(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
                 hit.severity,
                 format!("{} [via decode {}]", hit.message, view.path),
             ));
+        }
+
+        // O2: a decoded view is first-class content, not a YARA-only
+        // curiosity. IOC hashes apply to the decoded bytes, and the view is
+        // parsed so the heuristics and the L2 model judge the SAME text a
+        // cleartext payload would have been judged by. Bounded by the decode
+        // budget and the parser's own node/depth caps.
+        if cfg.ioc_enabled {
+            for hit in crate::pipeline::ioc::match_payload(&view.bytes, cfg) {
+                findings.push(Finding::new(
+                    Engine::Decoder,
+                    hit.rule_id,
+                    hit.severity,
+                    format!("{} [via decode {}]", hit.message, view.path),
+                ));
+            }
+        }
+
+        if cfg.heuristic_enabled || cfg.ai_enabled {
+            let view_req = crate::pipeline::ScanRequest::new(
+                crate::pipeline::Source::Http,
+                None,
+                bytes::Bytes::from(view.bytes.clone()),
+            );
+            if let Ok(parsed) = crate::pipeline::parser::parse(&view_req) {
+                if cfg.heuristic_enabled {
+                    for f in crate::pipeline::heuristic::analyze(&parsed, cfg) {
+                        findings.push(Finding::new(
+                            Engine::Decoder,
+                            f.rule_id,
+                            f.severity,
+                            format!("{} [via decode {}]", f.message, view.path),
+                        ));
+                    }
+                }
+                if cfg.ai_enabled {
+                    for f in crate::pipeline::analyzer::analyze(&parsed) {
+                        findings.push(Finding::new(
+                            Engine::Decoder,
+                            f.rule_id,
+                            f.severity,
+                            format!("{} [via decode {}]", f.message, view.path),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -391,6 +454,31 @@ mod tests {
         assert!(views.is_empty());
     }
 
+    /// Positive (O2): a decoded view is judged by the heuristics too, not
+    /// only by YARA — an XML document whose encoded view hides an undeclared
+    /// long base64 run is caught by heuristic.encoded_content THROUGH the
+    /// view (finding carries the decoder engine and the decode path).
+    #[test]
+    fn views_run_heuristics_on_decoded_content() {
+        let mut c = cfg();
+        c.heuristic_enabled = true;
+        // Inner XML: a non-attachment-named element holding a long base64
+        // run — exactly what the encoded-content heuristic exists for, and
+        // not exempt (the declared-attachment exemption is name-based).
+        let blob = "c3RhbmRhcmQgYmFzZTY0IGF0dGFjaG1lbnQgYmxvYiBvZiBhIHJlcG9ydA==".repeat(6);
+        let inner = format!(r#"<?xml version="1.0"?><doc><payload>{blob}</payload></doc>"#);
+        let encoded = crate::pipeline::decode::base64_encode(inner.as_bytes());
+        let findings = scan_views(encoded.as_bytes(), &c, None);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "heuristic.encoded_content"
+                    && f.engine == crate::pipeline::Engine::Decoder
+                    && f.message.contains("[via decode")),
+            "decoded views must feed the detector stack, got {findings:?}"
+        );
+    }
+
     /// Switch: when disabled, scan_views is a no-op.
     #[test]
     fn disabled_layer_is_noop() {
@@ -398,13 +486,13 @@ mod tests {
             decode_enabled: false,
             ..cfg()
         };
-        assert!(scan_views(b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", &c).is_empty());
+        assert!(scan_views(b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", &c, None).is_empty());
     }
 
     /// Boundary: an empty payload produces no findings.
     #[test]
     fn empty_payload_is_safe() {
-        assert!(scan_views(b"", &cfg()).is_empty());
+        assert!(scan_views(b"", &cfg(), None).is_empty());
     }
 
     /// Budget: the layer cap bounds recursion — nested base64 deeper than the

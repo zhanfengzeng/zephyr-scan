@@ -400,6 +400,17 @@ ai_inference_timeout_ms = 2000
 #            alone on the corpus gate).
 ai_drift_threshold_delta = 0.25
 
+# Request-level expansion ceiling
+#   Type:    Integer (bytes)
+#   Default: 134217728 (128 MiB)
+#   Meaning: The TOTAL decompressed/decoded bytes permitted across ONE scan,
+#            including every nested archive level and every decode view.
+#            Per-layer budgets (binary_unpack_max_total_bytes,
+#            decode_max_total_bytes, ...) compound across nesting levels;
+#            this is the ceiling that actually bounds a bomb. Exceeding it
+#            raises a critical pipeline.request_budget_exceeded finding.
+max_request_bytes = 134217728
+
 # Feedback loop switch
 #   Type:    Boolean
 #   Default: true

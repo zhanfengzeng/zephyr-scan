@@ -204,7 +204,65 @@ impl ScanReport {
 ///
 /// This is the only entry point the service layer should call.
 pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
-    run_at_depth(req, cfg, 0, None)
+    let budget = std::sync::Arc::new(ScanBudget::from_config(cfg));
+    run_budgeted(req, cfg, 0, None, &budget)
+}
+
+/// Request-scoped resource budget (O1).
+///
+/// Every layer that expands input — archive unpacking, decode views — draws
+/// from ONE account instead of each call site minting its own budget. The
+/// hole this closes: nested archives each received a fresh per-archive
+/// budget, so `max_entries × depth` could multiply decompression work far
+/// past any configured ceiling before a single limit tripped.
+///
+/// Charging is atomic and lock-free; when an account is exhausted the
+/// charging layer reports a Critical finding and stops expanding. That is
+/// fail-closed: work already produced is still scanned, work past the
+/// ceiling is not.
+pub struct ScanBudget {
+    /// Total decompressed/decoded bytes permitted across the whole request.
+    decompressed_limit: u64,
+    decompressed_used: std::sync::atomic::AtomicU64,
+    /// Total extracted entries permitted across all nesting levels.
+    entries_limit: u64,
+    entries_used: std::sync::atomic::AtomicU64,
+}
+
+impl ScanBudget {
+    pub fn from_config(cfg: &crate::config::ScanConfig) -> Self {
+        Self {
+            decompressed_limit: cfg.max_request_bytes as u64,
+            decompressed_used: std::sync::atomic::AtomicU64::new(0),
+            entries_limit: cfg.binary_unpack_max_entries as u64 * 4,
+            entries_used: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Charge `bytes` of decompressed/decoded output. Returns false when the
+    /// request-level ceiling is exhausted.
+    pub fn charge_decompressed(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let used = self.decompressed_used.fetch_add(bytes, Ordering::Relaxed);
+        used.saturating_add(bytes) <= self.decompressed_limit
+    }
+
+    /// Charge one extracted entry. Returns false past the request-level cap.
+    pub fn charge_entry(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let used = self.entries_used.fetch_add(1, Ordering::Relaxed);
+        used < self.entries_limit
+    }
+}
+
+fn run_budgeted(
+    req: &ScanRequest,
+    cfg: &crate::config::ScanConfig,
+    depth: usize,
+    path_prefix: Option<&str>,
+    budget: &std::sync::Arc<ScanBudget>,
+) -> ScanReport {
+    run_at_depth(req, cfg, depth, path_prefix, budget)
 }
 
 /// Core scan entry, carrying the archive recursion depth and the entry path
@@ -215,6 +273,7 @@ fn run_at_depth(
     cfg: &crate::config::ScanConfig,
     depth: usize,
     path_prefix: Option<&str>,
+    budget: &std::sync::Arc<ScanBudget>,
 ) -> ScanReport {
     let started = Instant::now();
     let mut findings = Vec::new();
@@ -234,7 +293,7 @@ fn run_at_depth(
     if cfg.binary_enabled {
         match binary::detect(&req.body, req.content_type.as_deref()) {
             binary::DetectionResult::Binary(binary_type) => {
-                return run_binary(req, cfg, binary_type, started, depth, path_prefix);
+                return run_binary(req, cfg, binary_type, started, depth, path_prefix, budget);
             }
             binary::DetectionResult::Structured => {
                 // Continue to structured path below.
@@ -337,7 +396,7 @@ fn run_at_depth(
     // payload (base64/hex/url) so a single encoding pass cannot bypass the
     // raw-byte rules. Bounded by decode_max_layers / decode_max_total_bytes.
     if cfg.decode_enabled {
-        findings.extend(decode::scan_views(&req.body, cfg));
+        findings.extend(decode::scan_views(&req.body, cfg, Some(budget)));
     }
 
     // Stage 4.5 — heuristic analysis (L1.5). Needs parse result; skipped if unavailable.
@@ -370,8 +429,16 @@ fn run_binary(
     started: Instant,
     depth: usize,
     path_prefix: Option<&str>,
+    budget: &std::sync::Arc<ScanBudget>,
 ) -> ScanReport {
     let mut findings = Vec::new();
+
+    // O2: the binary payload itself gets decode views — an encoded payload
+    // hidden in a non-archive binary container (OLE document, unusual blob)
+    // is judged on its decoded content, not only on its raw bytes. Views are
+    // bounded by the request budget and re-use the same detector stack
+    // (rules, IOC, heuristics, L2) the text path applies to them.
+    findings.extend(decode::scan_views(&req.body, cfg, Some(budget)));
 
     // Check if this binary type should be rejected outright.
     if let Some(rejection) = binary::should_reject(&binary_type, cfg) {
@@ -443,16 +510,52 @@ fn run_binary(
             // Collect unpack findings (limits exceeded, encrypted entries, etc.).
             findings.extend(unpack_result.findings);
 
+            // Charge the request-level account (O1): per-archive budgets
+            // compound across nesting levels, so the ceiling that actually
+            // bounds a bomb is the request total.
+            if !budget.charge_decompressed(unpack_result.total_decompressed as u64) {
+                findings.push(Finding::new(
+                    Engine::Parser,
+                    "pipeline.request_budget_exceeded",
+                    Severity::Critical,
+                    format!(
+                        "total decompressed bytes across this request exceeded the ceiling of {} (nested archive expansion)",
+                        cfg.max_request_bytes
+                    ),
+                ));
+                let decision = verdict::decide(&mut findings, cfg);
+                return ScanReport {
+                    id: req.id.clone(),
+                    verdict: decision.verdict,
+                    score: decision.score,
+                    findings,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cached: false,
+                    action: decision.action,
+                    shadowed: decision.shadowed,
+                };
+            }
+
             // Scan each extracted entry recursively, threading the depth and
             // the entry path so hits can be traced inside the archive.
             for entry in &unpack_result.entries {
+                if !budget.charge_entry() {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "pipeline.request_budget_exceeded",
+                        Severity::Critical,
+                        "total extracted entries across this request exceeded the ceiling",
+                    ));
+                    break;
+                }
                 let entry_req =
                     ScanRequest::new(Source::Http, None, Bytes::from(entry.data.clone()));
                 let prefix = match path_prefix {
                     Some(outer) => format!("{outer}/{}", entry.path),
                     None => entry.path.clone(),
                 };
-                let mut entry_report = run_at_depth(&entry_req, cfg, depth + 1, Some(&prefix));
+                let mut entry_report =
+                    run_at_depth(&entry_req, cfg, depth + 1, Some(&prefix), budget);
                 prefix_findings(&mut entry_report.findings, &prefix);
                 findings.extend(entry_report.findings);
             }
@@ -694,6 +797,115 @@ mod tests {
         let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
         assert_eq!(report.verdict, Verdict::Clean);
         assert!(!report.is_blocking());
+    }
+
+    // ── O1: request-level budget ────────────────────────────────────────
+
+    /// Negative (O1): nested archives whose TOTAL decompressed output
+    /// exceeds the request ceiling are refused by the REQUEST budget, not
+    /// by any single archive's budget — the per-layer budgets compound and
+    /// the request total is the only ceiling that bounds a bomb.
+    #[test]
+    fn nested_bomb_is_bounded_by_the_request_budget() {
+        use crate::pipeline::binary::BinaryType;
+        // Inner "bomb": many copies of high-entropy content, packaged so the
+        // outer zip nests it one level deep. Sizes chosen so EACH level is
+        // within the per-archive budget but the TOTAL crosses the request
+        // ceiling.
+        // STORED entries at every level, so no compression-ratio guard
+        // trips and the ONLY ceiling that can fire is the request budget:
+        // three inner archives x 100 entries x 24 KiB = ~7.2 MiB total,
+        // each single archive well inside every per-layer limit.
+        let entry_bytes = vec![0x42u8; 24 * 1024];
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut outer = Vec::new();
+        {
+            use std::io::Write;
+            let mut inner_archives: Vec<Vec<u8>> = Vec::new();
+            for n in 0..3 {
+                let mut ib = Vec::new();
+                {
+                    let mut inner = zip::ZipWriter::new(std::io::Cursor::new(&mut ib));
+                    for i in 0..100 {
+                        let _ = inner.start_file(format!("payload_{n}_{i}"), stored);
+                        let _ = inner.write_all(&entry_bytes);
+                    }
+                    let _ = inner.finish();
+                }
+                inner_archives.push(ib);
+            }
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut outer));
+            for (n, ib) in inner_archives.iter().enumerate() {
+                let _ = w.start_file(format!("inner_{n}.zip"), stored);
+                let _ = w.write_all(ib);
+            }
+            let _ = w.finish();
+        }
+
+        // Request ceiling far below the nested total (~7.2 MiB).
+        let cfg = crate::config::ScanConfig {
+            max_request_bytes: 1024 * 1024,
+            ..Default::default()
+        };
+        let req = ScanRequest::new(Source::Http, None, bytes::Bytes::from(outer));
+        let report = run(&req, &cfg);
+        assert!(
+            report.is_blocking(),
+            "nested bomb must be refused by the request budget, got {:?}",
+            report.verdict
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "pipeline.request_budget_exceeded"),
+            "expected the request-budget finding, got {:?}",
+            report.findings
+        );
+        // Silence the unused import path if BinaryType isn't needed.
+        let _ = BinaryType::Zip;
+    }
+
+    /// Boundary (O1): a single archive whose output fits the request ceiling
+    /// still scans normally — the budget must bound bombs, not traffic.
+    #[test]
+    fn single_archive_within_budget_scans_normally() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let _ = w.start_file("note.txt", zip::write::SimpleFileOptions::default());
+            let _ = w.write_all(b"an ordinary text file");
+            let _ = w.finish();
+        }
+        let cfg = crate::config::ScanConfig::default();
+        let req = ScanRequest::new(Source::Http, None, bytes::Bytes::from(buf));
+        let report = run(&req, &cfg);
+        assert_eq!(
+            report.verdict,
+            Verdict::Clean,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    /// Positive (O1): the budget account itself — charging past the limit
+    /// reports exhaustion, and entry charging caps the total count.
+    #[test]
+    fn budget_account_reports_exhaustion() {
+        let cfg = crate::config::ScanConfig {
+            max_request_bytes: 1000,
+            ..Default::default()
+        };
+        let b = ScanBudget::from_config(&cfg);
+        assert!(b.charge_decompressed(600));
+        assert!(b.charge_decompressed(400));
+        assert!(!b.charge_decompressed(1), "past the 1000-byte ceiling");
+        for _ in 0..(cfg.binary_unpack_max_entries * 4) {
+            assert!(b.charge_entry());
+        }
+        assert!(!b.charge_entry(), "entry ceiling is request-wide");
     }
 
     // ── R5: fail-closed escalation (D1) ─────────────────────────────────
