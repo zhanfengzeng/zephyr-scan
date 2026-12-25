@@ -140,6 +140,24 @@ jobs:
           path: server.log
           if-no-files-found: ignore
 
+  supply-chain:
+    name: dependency advisories and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Enforce advisory, license and source policy
+        # RUSTSEC advisories and license compliance are hard gates. The
+        # ignore list in deny.toml is justification-carrying and expiring;
+        # see that file before adding to it.
+        run: cargo deny check advisories licenses sources
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest
@@ -154,8 +172,30 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Generate coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+      - name: Generate coverage and enforce the floor
+        # The floor starts just under the measured baseline (78.27% line
+        # coverage, aarch64-apple-darwin, 2026-12-26) to absorb runner
+        # variance, and only ever moves up: lowering it requires editing this
+        # file, where review will see it.
+        run: |
+          cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+          python3 - <<'EOF'
+          import sys
+          hit = total = 0
+          for line in open("lcov.info"):
+              if line.startswith("DA:"):
+                  # DA:<line number>,<execution count>[,...]
+                  count = int(line.strip().split(":", 1)[1].split(",")[1])
+                  total += 1
+                  if count > 0:
+                      hit += 1
+          pct = 100.0 * hit / total if total else 0.0
+          floor = 75.0
+          print(f"line coverage {pct:.2f}% ({hit}/{total}, floor {floor:.0f}%)")
+          if pct < floor:
+              print(f"coverage below floor: {pct:.2f}% < {floor:.0f}%")
+              sys.exit(1)
+          EOF
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v4

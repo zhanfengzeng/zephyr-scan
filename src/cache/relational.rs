@@ -57,6 +57,7 @@ impl RelationalStore {
 
     /// Create the cache table if it does not exist.
     async fn ensure_schema(&self, table: &str) -> Result<()> {
+        validate_identifier(table)?;
         let ddl = match self {
             Self::Postgres(_) => format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
@@ -87,13 +88,13 @@ impl RelationalStore {
     async fn execute(&self, sql: &str) -> Result<()> {
         match self {
             Self::Postgres(pool) => {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .execute(pool)
                     .await
                     .map_err(|e| Error::Cache(format!("postgres execute failed: {e}")))?;
             }
             Self::Mysql(pool) => {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .execute(pool)
                     .await
                     .map_err(|e| Error::Cache(format!("mysql execute failed: {e}")))?;
@@ -111,6 +112,7 @@ impl RelationalStore {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<CachedEntry>> {
+        validate_identifier(table)?;
         let sql = format!(
             "SELECT payload_hash, report, created_at FROM {table} \
              WHERE created_at >= $1 AND created_at <= $2 ORDER BY created_at ASC"
@@ -118,7 +120,7 @@ impl RelationalStore {
 
         match self {
             Self::Postgres(pool) => {
-                let rows = sqlx::query(&sql)
+                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(from)
                     .bind(to)
                     .fetch_all(pool)
@@ -129,7 +131,7 @@ impl RelationalStore {
             Self::Mysql(pool) => {
                 // MySQL uses ? placeholders.
                 let sql = sql.replace("$1", "?").replace("$2", "?");
-                let rows = sqlx::query(&sql)
+                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(from)
                     .bind(to)
                     .fetch_all(pool)
@@ -142,10 +144,11 @@ impl RelationalStore {
 
     /// Delete entries older than cutoff. Returns the number deleted.
     pub async fn purge_older_than(&self, table: &str, cutoff: DateTime<Utc>) -> Result<u64> {
+        validate_identifier(table)?;
         let sql = format!("DELETE FROM {table} WHERE created_at < $1");
 
         let affected = match self {
-            Self::Postgres(pool) => sqlx::query(&sql)
+            Self::Postgres(pool) => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(cutoff)
                 .execute(pool)
                 .await
@@ -153,7 +156,7 @@ impl RelationalStore {
                 .rows_affected(),
             Self::Mysql(pool) => {
                 let sql = sql.replace("$1", "?");
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(cutoff)
                     .execute(pool)
                     .await
@@ -201,7 +204,7 @@ impl CacheStore for RelationalStore {
 
         match self {
             Self::Postgres(pool) => {
-                let row = sqlx::query(sql)
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(key)
                     .fetch_optional(pool)
                     .await
@@ -210,7 +213,7 @@ impl CacheStore for RelationalStore {
             }
             Self::Mysql(pool) => {
                 let sql = sql.replace("$1", "?");
-                let row = sqlx::query(&sql)
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(key)
                     .fetch_optional(pool)
                     .await
@@ -233,7 +236,7 @@ impl CacheStore for RelationalStore {
 
         match self {
             Self::Postgres(pool) => {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(key)
                     .bind(&entry.payload_hash)
                     .bind(&report_json)
@@ -250,7 +253,7 @@ impl CacheStore for RelationalStore {
                            payload_hash = VALUES(payload_hash), \
                            report = VALUES(report), \
                            created_at = VALUES(created_at)";
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(key)
                     .bind(&entry.payload_hash)
                     .bind(&report_json)
@@ -269,5 +272,22 @@ impl CacheStore for RelationalStore {
             Self::Postgres(_) => "postgres",
             Self::Mysql(_) => "mysql",
         }
+    }
+}
+
+/// Table names come from operator configuration and are interpolated into
+/// SQL (identifiers cannot be bind parameters). Restrict them to plain
+/// identifier characters so even a misconfigured value cannot become an
+/// injection — this is the audit behind the `AssertSqlSafe` wrappers above.
+fn validate_identifier(table: &str) -> Result<()> {
+    let valid = !table.is_empty()
+        && table.len() <= 64
+        && table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Cache(format!(
+            "invalid cache table identifier: {table:?}"
+        )))
     }
 }

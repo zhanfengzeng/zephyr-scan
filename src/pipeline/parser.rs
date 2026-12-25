@@ -204,7 +204,9 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 stack.pop();
             }
             Event::Text(ref e) => {
-                let content = e.unescape().unwrap_or_default();
+                // quick-xml 0.38 renamed `unescape()` to `decode()` (same
+                // semantics: unescape entity references to text).
+                let content = e.decode().unwrap_or_default();
                 let content = content.trim();
                 if !content.is_empty() {
                     append_text(&mut extracted, content);

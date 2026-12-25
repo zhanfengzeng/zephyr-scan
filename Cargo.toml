@@ -54,7 +54,7 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 toml = "0.8"
 
 # --- parsing ---
-quick-xml = "0.37"
+quick-xml = "0.41"
 
 # --- rule engine (L1) ---
 yara-x = { version = "1.25", features = ["pe-module", "elf-module", "macho-module"] }
@@ -81,7 +81,7 @@ md5 = "0.7"
 sha1 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "any", "chrono", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "any", "chrono", "json"] }
 mongodb = "3"
 futures = "0.3"
 http-body-util = "0.1"

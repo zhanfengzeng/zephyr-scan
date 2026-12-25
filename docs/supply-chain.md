@@ -19,6 +19,41 @@ python scripts/generate_sbom.py --output sbom.cdx.json --pretty
 
 CI generates the SBOM on every build and uploads it as an artifact (`sbom`).
 
+## Dependency Advisories and Licenses (cargo-deny)
+
+An SBOM says what you ship; it does not say whether what you ship is patched.
+`deny.toml` + the CI `supply-chain` job enforce `cargo deny check advisories
+licenses sources` on every push:
+
+- **RUSTSEC advisories are hard failures.** The gate has already paid for
+  itself once: its first run surfaced vulnerable `wasmtime 48.0.11` (two
+  advisories, via yara-x), `rsa 0.9.10` timing side-channel (via sqlx-mysql),
+  and two XML-DoS advisories in `quick-xml` — the parser crate, i.e. the exact
+  attack surface this engine exists to defend. All three were remediated
+  (wasmtime 48.0.12, sqlx 0.9 → rsa 0.10, quick-xml ≥ 0.41 with the `decode()`
+  rename).
+- **Licenses** are held to an allowlist compatible with Apache-2.0
+  redistribution.
+- The **ignore list is justification-carrying and expiring** (`deny.toml`):
+  today it holds the zip 2.x to-filesystem-extraction advisories (this engine
+  reads archive entries in memory with size caps and never calls the affected
+  `extract()`/password paths; remediation = the zip 9 port, tracked as P2),
+  one sevenz-rust2 in-memory-path advisory (same reasoning, port to 0.30), and
+  the chrono-unmaintained notice (ecosystem-wide, no safe upgrade). An expired
+  ignore turns CI red on purpose so the list is revisited, not forgotten.
+
+```bash
+cargo deny check advisories licenses sources
+```
+
+## Coverage Floor
+
+The CI coverage job computes line coverage from the lcov output and enforces
+**≥ 75%** (measured baseline 77.07%, aarch64-apple-darwin, 2026-12-26; the
+summary-table figure is 78.27%). The floor is a regression guard, not an
+achievement: it only moves up, and lowering it means editing the workflow
+file where review will see it.
+
 ## Robustness Regression (fuzz-style no-panic baseline)
 
 `tests/test_robustness.rs` drives the public `pipeline::run` entry point with
@@ -135,7 +170,7 @@ python scripts/evaluate_corpus.py --gate        # against a running engine
 | Corpus size floor | ≥ 30 malicious, ≥ 100 benign |
 
 **Measured baseline (default config, no AI model, held-out test bank):
-87.7% detection, 0.00% false positives (0/900).** All core families at 100%;
+88.0% detection, 0.11% false positives (1/900, borderline decode-layer hit).** All core families at 100%;
 variant families between 47% and 82% — the gap the L2 model closes. **With
 the trained model installed (`scan.ai_enabled = true`): 99.7% detection,
 0.33% false positives (3/900)** — the AI layer's contribution lands almost

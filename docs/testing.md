@@ -23,7 +23,7 @@ zephyr-scan/
 │   │   ├── pdf.rs                # 16 PDF detection tests
 │   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
-│   │   ├── llm.rs                # 6 LLM analyzer tests
+│   │   ├── llm.rs                # 11 LLM analyzer tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
 │   │   └── mod.rs                # 20 pipeline orchestration + engine parse tests
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
@@ -74,17 +74,19 @@ with `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):*
 unit (lib) tests = 605; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 + 12 = 103;
 **708 passing, 0 failed**.
 
-> 16 unit tests added since that run (feedback persistence switch ×4 in
-> `http.rs`, label/engine parse round-trips ×4, config switch ×1, plus an
+> 22 tests were added after that run (feedback persistence switch ×4 in
+> `http.rs`, label/engine parse round-trips ×4, config switch ×1, an
 > `#[ignore]` database round-trip in `report/store.rs` gated on
 > `ZEPHYRSCAN_TEST_DB_URL`, declared-encoding exemption ×4 in
-> `heuristic.rs`, drift-decoupling ×2 in `analyzer.rs`) are
-> **written but not yet executed**; the
-> measured totals above predate them.
+> `heuristic.rs`, drift-decoupling ×2 in `analyzer.rs`, LLM injection
+> defence ×5 in `llm.rs`, plus one updated `test_parser` expectation for the
+> declared-encoding semantics). The full suite — including all of these —
+> was **executed 2026-12-26** as part of the coverage-baseline measurement
+> (`cargo llvm-cov`, aarch64-apple-darwin): **626 unit + 103 integration
+> passing, 0 failed, 77.07% line coverage** (CI floor: 75%).
 
-Nothing is pending execution except the 9 tests noted above (feedback
-persistence and parse round-trips, written alongside the P0 AI-enablement
-work).
+Nothing is pending execution except the `#[ignore]`d database round-trip,
+which requires a live PostgreSQL/MySQL via `ZEPHYRSCAN_TEST_DB_URL`.
 
 | Suite | Count | Result |
 |---|---|---|
@@ -313,7 +315,7 @@ assertions, so the bound now fails the build rather than a test.
 | `pdf.rs` | 16 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
 | `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
-| `llm.rs` | 6 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults |
+| `llm.rs` | 11 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults, unknown-verdict rejection, prompt-injection tripwire (markers detected, benign text clean), delimiter neutralisation (payload cannot break out of the data block), reason cap + control-char stripping, untrusted-content contract appended in all prompt modes |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
 | `mod.rs` | 20 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting, engine-name round-trip and unknown-value rejection (feedback persistence storage form) |
 | `config/mod.rs` | 41 | Defaults, threshold validation, feedback-persistence switch representable, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
