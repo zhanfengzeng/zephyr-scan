@@ -1,7 +1,7 @@
 # cargo-deny configuration
 #
 # CI enforces this file (see .github/workflows/ci.yml, job `supply-chain`):
-#   cargo deny check advisories licenses
+#   cargo deny check advisories licenses sources
 #
 # ZephyrScan is a security component; its dependency tree must not carry known
 # vulnerabilities or licenses that are incompatible with Apache-2.0
@@ -13,44 +13,6 @@
 # on purpose, so the list is revisited rather than rotting silently.
 version = 2
 yanked = "deny"
-
-[[advisories.ignore]]
-# zip 2.6.1 — fixed only in zip >= 4 (semver-incompatible with our "2").
-# All five advisories target the to-filesystem `extract()` / `ZipStreamReader`
-# paths or password-decrypted AES entries. This engine reads archive entries
-# in memory via `by_index` with per-entry size caps (see src/pipeline/unpack.rs)
-# and never writes to the filesystem or decrypts, so the vulnerable code paths
-# are not reachable. Remediation: port unpack.rs / cdr.rs to zip 9 (tracked as
-# P2 dependency-port work). Expiry: 2027-03-31.
-id = "RUSTSEC-2026-0367"
-reason = "extract()-to-filesystem path not used; in-memory by_index with size caps"
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0368"
-reason = "extract()-to-filesystem path not used; in-memory by_index with size caps"
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0369"
-reason = "extract()-to-filesystem path not used; in-memory by_index with size caps"
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0429"
-reason = "extract()-to-filesystem path not used; in-memory by_index with size caps"
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0545"
-reason = "AES path requires aes-crypto feature + password decryption; neither is enabled"
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0548"
-reason = "ZipStreamReader not used; archives are read in memory"
-
-[[advisories.ignore]]
-# sevenz-rust2 0.13.2 — extraction-to-disk path; we use
-# decompress_with_extract_fn into memory with bounded sizes. Remediation:
-# port to 0.30 (P2). Expiry: 2027-03-31.
-id = "RUSTSEC-2026-0624"
-reason = "in-memory extract_fn with size caps; no filesystem extraction"
 
 [[advisories.ignore]]
 # chrono is declared unmaintained (RUSTSEC-2026-0543); no safe upgrade exists.
@@ -79,6 +41,9 @@ allow = [
     "CDLA-Permissive-2.0",
     "BSL-1.0",
     "CC0-1.0",
+    # bzip2 / libbzip2 license: BSD-style permissive, carried by
+    # libbz2-rs-sys (via zip 9 / sevenz-rust2 0.30).
+    "bzip2-1.0.6",
 ]
 # Some crates have no machine-readable license; confidence threshold catches
 # parse mismatches so they surface instead of passing silently.

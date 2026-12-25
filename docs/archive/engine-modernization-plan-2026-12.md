@@ -1,3 +1,10 @@
+> **ARCHIVED 2026-12-26.** Historical planning document, superseded by
+> `docs/next-phase-plan.md`. Everything in its P0 list is closed (verified
+> item by item during the 2026-12 P0/P1 push series); its P1/P2 items landed
+> with the AI-enablement work (corpus, trained model, evaluation gate,
+> feedback persistence, supply-chain gates). Kept for provenance. The
+> workspace paths below reference the original Windows machine.
+
 # 任务：ZephyrScan 扫描引擎能力补齐与现代化开发
 
 ## 0. 上下文与硬性约束

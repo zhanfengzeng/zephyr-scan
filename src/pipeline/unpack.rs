@@ -45,6 +45,10 @@ pub struct UnpackResult {
     pub entries: Vec<ExtractedEntry>,
     /// Findings raised during unpacking (limits exceeded, encrypted entries, etc.).
     pub findings: Vec<Finding>,
+    /// Total decompressed bytes accounted against the budget. Exposed so
+    /// callers (and the fuzz targets, which assert it never exceeds the
+    /// configured cap) can verify the accounting rather than trust it.
+    pub total_decompressed: usize,
 }
 
 /// Unpack a ZIP archive in memory.
@@ -63,7 +67,11 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 Severity::Warn,
                 format!("ZIP archive could not be opened: {e}"),
             ));
-            return UnpackResult { entries, findings };
+            return UnpackResult {
+                entries,
+                findings,
+                total_decompressed,
+            };
         }
     };
 
@@ -78,7 +86,11 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 entry_count, cfg.binary_unpack_max_entries
             ),
         ));
-        return UnpackResult { entries, findings };
+        return UnpackResult {
+            entries,
+            findings,
+            total_decompressed,
+        };
     }
 
     for i in 0..entry_count {
@@ -95,7 +107,12 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             }
         };
 
-        let path = file.name().to_string();
+        // zip 9: name() returns Result (entry names may be invalid UTF-8).
+        // An undecodable name keeps the entry scannable under a stable label.
+        let path = file
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| format!("<entry-{i}>"));
         let compressed_size = file.compressed_size() as usize;
 
         // Skip directories.
@@ -215,7 +232,11 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         });
     }
 
-    UnpackResult { entries, findings }
+    UnpackResult {
+        entries,
+        findings,
+        total_decompressed,
+    }
 }
 
 /// Unpack a TAR archive in memory.
@@ -234,7 +255,11 @@ pub fn unpack_tar(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 Severity::Warn,
                 format!("TAR archive could not be read: {e}"),
             ));
-            return UnpackResult { entries, findings };
+            return UnpackResult {
+                entries,
+                findings,
+                total_decompressed,
+            };
         }
     };
 
@@ -341,7 +366,11 @@ pub fn unpack_tar(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         });
     }
 
-    UnpackResult { entries, findings }
+    UnpackResult {
+        entries,
+        findings,
+        total_decompressed,
+    }
 }
 
 /// Decompress GZIP data in memory.
@@ -362,7 +391,11 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             Severity::Warn,
             format!("GZIP decompression failed: {e}"),
         ));
-        return UnpackResult { entries, findings };
+        return UnpackResult {
+            entries,
+            findings,
+            total_decompressed: 0,
+        };
     }
 
     if buf.len() > cfg.binary_unpack_max_total_bytes {
@@ -376,7 +409,11 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 cfg.binary_unpack_max_total_bytes
             ),
         ));
-        return UnpackResult { entries, findings };
+        return UnpackResult {
+            entries,
+            findings,
+            total_decompressed: buf.len(),
+        };
     }
 
     // Check compression ratio.
@@ -392,17 +429,26 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                     cfg.binary_unpack_max_compression_ratio
                 ),
             ));
-            return UnpackResult { entries, findings };
+            return UnpackResult {
+                entries,
+                findings,
+                total_decompressed: buf.len(),
+            };
         }
     }
 
+    let total_decompressed = buf.len();
     entries.push(ExtractedEntry {
         path: "gzip-content".to_string(),
         data: buf,
         compressed_size: data.len(),
     });
 
-    UnpackResult { entries, findings }
+    UnpackResult {
+        entries,
+        findings,
+        total_decompressed,
+    }
 }
 
 /// Unpack a 7z archive in memory.
@@ -521,7 +567,11 @@ pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         ));
     }
 
-    UnpackResult { entries, findings }
+    UnpackResult {
+        entries,
+        findings,
+        total_decompressed,
+    }
 }
 
 #[cfg(test)]

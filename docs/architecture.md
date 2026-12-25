@@ -56,6 +56,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | Feedback | `src/pipeline/feedback.rs` | FP/FN labeling loop, in-memory ring + optional database write-through |
 | Rule Engine | `src/pipeline/rules.rs` | L1 signature matching, hot reload, version history |
 | Rule Distribution | `src/pipeline/rule_dist.rs` | Verified rule bundles across a cluster (SHA-256 + HMAC + replay protection) |
+| Model Distribution | `src/pipeline/model_dist.rs` | Verified L2 model delivery (SHA-256 + HMAC + persisted replay watermark + load-before-swap) |
 | Heuristic Analysis | `src/pipeline/heuristic.rs` | L1.5 structural and content anomaly detection |
 | Binary Heuristic | `src/pipeline/binary_heuristic.rs` | PE/ELF structural analysis |
 | VBA Detection | `src/pipeline/vba.rs` | Office macro threat detection |
@@ -237,6 +238,24 @@ Both transports converge on the same verification path, so a downloaded bundle i
 A bundle already installed is detected from the manifest alone, so a steady state costs a manifest read rather than a full rule compile. Distributed updates share the undo history with hot-reload, so `POST /api/v1/rules/rollback` reverts a distributed rule set exactly as it reverts a local one.
 
 Rejections are counted in `zephyrscan_rule_dist_total{outcome="rejected"}`. **Alert on that counter**: it means nodes have stopped taking rule updates, and in practice that means the fleet is drifting apart in what it can detect.
+
+
+#### Model Distribution (verified L2 delivery)
+
+`src/pipeline/model_dist.rs` applies the rule-distribution trust scheme to
+model artifacts: a signed manifest (SHA-256 per file, HMAC-SHA256 over a
+canonical payload, same format as rule bundles with a `zephyrscan-model-v1`
+domain tag), an extension allowlist (`.onnx` / `.json` only — a bundle is
+not a file drop), and a **persisted** sequence watermark so replay
+protection survives restarts. `model_dist.enabled = true` requires a
+signing key: unsigned model distribution is a detection-disablement channel
+(a model that scores everything benign replaces every AI verdict).
+
+The install order is the safety property: the candidate model is loaded
+into a fresh `Analyzer` **before** anything is written; only then are files
+installed via write-temp-then-rename and the process-global analyzer
+swapped with a single `Arc` write. A model that fails to load — or a bundle
+that fails any check — leaves the running model and its verdicts untouched.
 
 #### IOC Hash Matching (L1)
 

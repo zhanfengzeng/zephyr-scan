@@ -851,7 +851,11 @@ fn sanitize_zip(input: &[u8], scan_cfg: &ScanConfig, cdr_cfg: &CdrConfig) -> Reb
             }
         };
 
-        let path = file.name().to_string();
+        // zip 9: name() returns Result (entry names may be invalid UTF-8).
+        let path = file
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| format!("<entry-{index}>"));
         if path.ends_with('/') {
             // Directory marker; recreated implicitly by the entry paths.
             continue;
@@ -895,7 +899,7 @@ fn sanitize_zip(input: &[u8], scan_cfg: &ScanConfig, cdr_cfg: &CdrConfig) -> Reb
     let mut out_buf = Vec::new();
     {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut out_buf));
-        let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default();
         for (path, data) in &kept {
             if writer.start_file(path.as_str(), options).is_err() {
                 return Err((
@@ -1304,7 +1308,13 @@ mod tests {
     fn entry_names(archive: &[u8]) -> Vec<String> {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
         (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| {
+                zip.by_index(i)
+                    .unwrap()
+                    .name()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default()
+            })
             .collect()
     }
 

@@ -289,7 +289,11 @@ fn extract_vba_from_ooxml(body: &[u8]) -> Option<Vec<u8>> {
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
-        let name = file.name().to_string();
+        // zip 9: name() returns Result (entry names may be invalid UTF-8).
+        let name = file
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| format!("<entry-{i}>"));
         if name.ends_with(".xml") || name.ends_with(".rels") {
             let mut content = Vec::new();
             if std::io::Read::read_to_end(&mut file, &mut content).is_ok()

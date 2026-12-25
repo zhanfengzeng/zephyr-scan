@@ -47,6 +47,8 @@ pub struct Settings {
     #[serde(default)]
     pub rules_dist: crate::pipeline::rule_dist::RuleDistConfig,
     #[serde(default)]
+    pub model_dist: crate::pipeline::model_dist::ModelDistConfig,
+    #[serde(default)]
     pub tls: crate::server::tls::TlsConfig,
     #[serde(default)]
     pub reload: ReloadConfig,
@@ -963,6 +965,50 @@ impl Settings {
                 return Err(crate::Error::Other(anyhow::anyhow!(
                     "rules_dist.require_signature is true but rules_dist.signing_key is empty"
                 )));
+            }
+        }
+        if self.model_dist.enabled {
+            let md = &self.model_dist;
+            if md.interval_secs == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "model_dist.interval_secs must be greater than 0 when model_dist.enabled is true"
+                )));
+            }
+            if md.max_total_bytes == 0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "model_dist.max_total_bytes must be greater than 0 when model_dist.enabled is true"
+                )));
+            }
+            // A model without authenticity is a detection-disablement channel:
+            // whoever can write the source can ship a model that scores
+            // everything benign. Enabled distribution therefore requires a
+            // signing key, and unsigned bundles are refused by verify_bundle.
+            if md.signing_key.is_empty() {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "model_dist.signing_key must be set when model_dist.enabled is true \
+                     (unsigned model distribution would let the source replace every AI verdict)"
+                )));
+            }
+            if md.model_name.is_empty() || md.model_name.contains('/') {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "model_dist.model_name must be a plain file name"
+                )));
+            }
+            match md.source {
+                crate::pipeline::model_dist::ModelDistSource::Dir => {
+                    if md.dir.as_os_str().is_empty() {
+                        return Err(crate::Error::Other(anyhow::anyhow!(
+                            "model_dist.dir must be set when model_dist.source = \"dir\""
+                        )));
+                    }
+                }
+                crate::pipeline::model_dist::ModelDistSource::Http => {
+                    if !md.url.starts_with("http://") && !md.url.starts_with("https://") {
+                        return Err(crate::Error::Other(anyhow::anyhow!(
+                            "model_dist.url must be an http(s) URL when model_dist.source = \"http\""
+                        )));
+                    }
+                }
             }
         }
         Ok(())

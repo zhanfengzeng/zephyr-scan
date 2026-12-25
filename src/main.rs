@@ -227,6 +227,22 @@ async fn main() -> Result<()> {
         zephyr_scan::pipeline::rule_dist::start(settings.rules_dist.clone());
     }
 
+    // Model distribution: same trust scheme as rule distribution (SHA-256 +
+    // HMAC + replay watermark), applied to the L2 model. Swaps the global
+    // analyzer only after the candidate model loads cleanly.
+    if settings.model_dist.enabled {
+        tracing::info!(
+            source = settings.model_dist.source.as_str(),
+            install_dir = %settings.model_dist.install_dir.display(),
+            model = %settings.model_dist.model_name,
+            "model distribution enabled"
+        );
+        zephyr_scan::pipeline::model_dist::start(
+            settings.model_dist.clone(),
+            settings.scan.ai_threshold,
+        );
+    }
+
     let state = AppState::new(settings.clone(), cache);
 
     // Config hot-reload. The task owns the current configuration and swaps it

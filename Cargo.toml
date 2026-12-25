@@ -69,10 +69,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 infer = "0.19"
 
 # --- binary analysis ---
-zip = "2"
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "aes-crypto"] }
 tar = "0.4"
 goblin = "0.9"
-sevenz-rust2 = "0.13"
+sevenz-rust2 = "0.30"
 
 # --- caching ---
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }

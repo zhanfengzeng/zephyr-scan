@@ -35,12 +35,11 @@ licenses sources` on every push:
 - **Licenses** are held to an allowlist compatible with Apache-2.0
   redistribution.
 - The **ignore list is justification-carrying and expiring** (`deny.toml`):
-  today it holds the zip 2.x to-filesystem-extraction advisories (this engine
-  reads archive entries in memory with size caps and never calls the affected
-  `extract()`/password paths; remediation = the zip 9 port, tracked as P2),
-  one sevenz-rust2 in-memory-path advisory (same reasoning, port to 0.30), and
-  the chrono-unmaintained notice (ecosystem-wide, no safe upgrade). An expired
-  ignore turns CI red on purpose so the list is revisited, not forgotten.
+  after the zip 2→9 and sevenz-rust2 0.13→0.30 ports it holds exactly one
+  entry — the chrono-unmaintained notice (ecosystem-wide, no safe upgrade).
+  The port also removed the tree's duplicate zip copies (2.6.1 + 9.10 → one
+  9.x). An expired ignore turns CI red on purpose so the list is revisited,
+  not forgotten.
 
 ```bash
 cargo deny check advisories licenses sources

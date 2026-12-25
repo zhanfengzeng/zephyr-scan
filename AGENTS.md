@@ -118,6 +118,7 @@ conf/
 ├── rbac.toml.example         ← Role-based access control
 ├── tenancy.toml.example      ← Multi-tenant policy isolation
 ├── rules_dist.toml.example   ← Cluster rule distribution
+├── model_dist.toml.example   ← Verified L2 model distribution
 ├── tls.toml.example          ← Inbound TLS / mTLS
 └── reload.toml.example       ← Live config reload (SIGHUP + file watch)
 ```

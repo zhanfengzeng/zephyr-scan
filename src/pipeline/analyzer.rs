@@ -25,7 +25,7 @@
 //! - High-throughput scenarios with latency requirements
 
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::pipeline::parser::Parsed;
 use crate::pipeline::{Engine, Finding, Severity};
@@ -611,20 +611,44 @@ pub fn tokenize_windows(text: &str) -> Vec<Vec<i64>> {
 // Global analyzer
 // ---------------------------------------------------------------------------
 
-static ANALYZER: OnceLock<Analyzer> = OnceLock::new();
+/// The process-wide analyzer handle.
+///
+/// `RwLock<Option<Arc<…>>>` rather than a `OnceLock`: the model-distribution
+/// layer (`pipeline::model_dist`) swaps the analyzer in place after a
+/// verified bundle installs, and a reload must never half-apply — the swap
+/// is a single write of a fully-constructed `Arc`.
+static ANALYZER: std::sync::RwLock<Option<std::sync::Arc<Analyzer>>> = std::sync::RwLock::new(None);
 
 /// Install the process-wide analyzer.
 ///
 /// Returns an error if already installed.
 pub fn init_global(analyzer: Analyzer) -> Result<()> {
-    ANALYZER
-        .set(analyzer)
-        .map_err(|_| Error::Other(anyhow::anyhow!("analyzer already initialized")))
+    let mut slot = ANALYZER
+        .write()
+        .map_err(|_| Error::Other(anyhow::anyhow!("analyzer global lock poisoned")))?;
+    if slot.is_some() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "analyzer already initialized"
+        )));
+    }
+    *slot = Some(std::sync::Arc::new(analyzer));
+    Ok(())
+}
+
+/// Replace the process-wide analyzer (verified model distribution).
+///
+/// Fail-closed in the strong sense: the previous analyzer keeps serving every
+/// scan until the new one is fully constructed and swapped in. A failed load
+/// leaves the running model untouched.
+pub fn replace_global(analyzer: Analyzer) {
+    if let Ok(mut slot) = ANALYZER.write() {
+        *slot = Some(std::sync::Arc::new(analyzer));
+    }
 }
 
 /// Process-wide analyzer, if installed.
-pub fn global() -> Option<&'static Analyzer> {
-    ANALYZER.get()
+pub fn global() -> Option<std::sync::Arc<Analyzer>> {
+    ANALYZER.read().ok().and_then(|slot| slot.clone())
 }
 
 /// Run AI analysis on the parsed payload.
@@ -632,7 +656,7 @@ pub fn global() -> Option<&'static Analyzer> {
 /// Returns an empty vec when no model is loaded — the pipeline treats this
 /// as "AI layer unavailable", not "clean".
 pub fn analyze(parsed: &Parsed) -> Vec<Finding> {
-    match ANALYZER.get() {
+    match global() {
         Some(analyzer) => analyzer.analyze(parsed),
         None => Vec::new(),
     }
@@ -678,7 +702,7 @@ pub fn analyze_or_degraded_budgeted(
     reference: f32,
     drift_delta: f32,
 ) -> Vec<Finding> {
-    let (findings, observed) = match ANALYZER.get() {
+    let (findings, observed) = match global() {
         Some(analyzer) => analyzer.analyze_budgeted_scored(parsed, budget),
         None => (vec![model_missing_finding()], None),
     };
@@ -1232,7 +1256,7 @@ mod tests {
     #[test]
     fn no_model_observes_no_score() {
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
-        let (findings, observed) = match ANALYZER.get() {
+        let (findings, observed) = match global() {
             Some(analyzer) => analyzer.analyze_budgeted_scored(&parsed, None),
             None => (vec![model_missing_finding()], None),
         };

@@ -1,0 +1,109 @@
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║                 ZephyrScan Model Distribution Configuration                ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║ Include from main config:                                                ║
+# ║   include = ["model_dist.toml"]                                          ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Model Distribution — verified L2 model delivery
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Rules are distributed with SHA-256 digests, an HMAC-authenticated manifest
+# and replay protection. A model deserves the identical trust scheme:
+# whoever can replace the fleet's model can replace every verdict the AI
+# layer produces, and a model that scores everything benign is a
+# detection-disablement channel exactly like an emptied rule set.
+#
+# Bundle layout (dir source or a gzipped tar at the http URL):
+#
+#   manifest.json                  signed manifest (see below)
+#   zephyrscan-v1.onnx             the model (must match model_name)
+#   zephyrscan-v1-metrics.json     optional metrics sidecar
+#
+# manifest.json:
+#   { "schema": 1, "sequence": 12, "version": "2026.12.26-a1b2c3",
+#     "created_at": "2026-12-26T00:00:00Z",
+#     "files": [ { "name": "...", "sha256": "...", "bytes": 123 } ],
+#     "hmac_sha256": "<HMAC-SHA256 over the canonical signing payload>" }
+#
+# The signing payload is the same canonical format as rule bundles, with the
+# domain tag "zephyrscan-model-v1" (see src/pipeline/model_dist.rs).
+#
+# Safety properties:
+#   - enabled = true REQUIRES signing_key; unsigned bundles are refused
+#   - the candidate model is loaded into a fresh Analyzer BEFORE anything is
+#     written; a model that cannot load leaves the running one untouched
+#   - install is write-temp-then-rename; a crash cannot truncate the live model
+#   - the sequence watermark is persisted next to the installed model, so
+#     replay protection survives restarts
+#   - downgrades are refused unless allow_downgrade = true
+
+[model_dist]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+#   Note:    Replacing the deployed model replaces what every AI verdict is
+#            computed from. Requires signing_key when enabled.
+enabled = false
+
+# Bundle source
+#   Type:    String ("dir" | "http")
+#   Default: "dir"
+source = "dir"
+
+# Directory holding the bundle (source = "dir")
+#   Default: "./model-dist"
+dir = "./model-dist"
+
+# Bundle URL, a gzipped tar (source = "http")
+#   Default: ""
+#url = "https://models.internal.example/zephyrscan/bundle.tar.gz"
+
+# Staging directory for HTTP downloads
+#   Default: "./model-dist-staging"
+staging_dir = "./model-dist-staging"
+
+# Where verified models are installed; the live model file is
+# <install_dir>/<model_name>. Point scan.model_path at the same file.
+#   Default: "./models"
+install_dir = "./models"
+
+# Model file name inside the bundle and after install
+#   Default: "zephyrscan-v1.onnx"
+model_name = "zephyrscan-v1.onnx"
+
+# Poll interval
+#   Type:    Integer (seconds)
+#   Default: 300
+interval_secs = 300
+
+# HMAC-SHA256 signing key (shared with the bundling tooling)
+#   Type:    String
+#   Default: ""
+#   Note:    REQUIRED when enabled = true. Keep it out of committed configs;
+#            inject via environment or a secret manager.
+signing_key = ""
+
+# Refuse unsigned bundles
+#   Type:    Boolean
+#   Default: true
+#   Note:    Forced on when enabled = true — unsigned model distribution
+#            would let the source replace every AI verdict.
+require_signature = true
+
+# Accept lower sequence numbers (replays / rollbacks)
+#   Type:    Boolean
+#   Default: false
+allow_downgrade = false
+
+# Maximum total bytes across the bundle's files
+#   Type:    Integer
+#   Default: 134217728 (128 MiB; the model contract caps at 100 MB)
+max_total_bytes = 134217728
+
+# HTTP fetch timeout
+#   Type:    Integer (milliseconds)
+#   Default: 30000
+timeout_ms = 30000

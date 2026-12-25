@@ -102,7 +102,13 @@ fn cdr_strips_vba_project_from_ooxml() {
 
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(rebuilt)).unwrap();
     let names: Vec<String> = (0..zip.len())
-        .map(|i| zip.by_index(i).unwrap().name().to_string())
+        .map(|i| {
+            zip.by_index(i)
+                .unwrap()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        })
         .collect();
     assert!(
         !names.iter().any(|n| n.ends_with("vbaProject.bin")),

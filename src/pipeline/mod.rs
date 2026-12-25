@@ -19,6 +19,7 @@ pub mod feedback;
 pub mod heuristic;
 pub mod ioc;
 pub mod llm;
+pub mod model_dist;
 pub mod parser;
 pub mod pdf;
 pub mod precheck;
@@ -435,6 +436,7 @@ fn run_binary(
                 _ => unpack::UnpackResult {
                     entries: vec![],
                     findings: vec![],
+                    total_decompressed: 0,
                 },
             };
 
