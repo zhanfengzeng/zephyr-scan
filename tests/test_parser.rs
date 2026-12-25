@@ -341,21 +341,32 @@ fn benign_doctype_without_entity_is_not_flagged_as_xxe() {
 #[test]
 fn base64_encoded_payload_is_flagged_by_entropy_heuristic() {
     // base64(" <script>alert(1)</script> ") = PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==
-    // 该 blob 熵值高于阈值，被 heuristic.high_entropy 拦截 —— 属于正向检出。
+    // 语义更新（P0 声明式编码豁免后）：attachment 命名的纯 base64 字段不再
+    // 触发 heuristic.high_entropy（合法临床附件同理），隐藏载荷由 decode 层
+    // 解码重扫后以 decoder.active.* **Critical** 精确检出 —— 比模糊的熵告警
+    // 更强。本测试断言：仍然拦截 + 检出来自 decode 层 + 熵启发式保持沉默。
     let doc = r#"<?xml version="1.0"?>
 <doc><data encoding="base64">PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==</data></doc>"#;
     let report = pipeline::run(&req("application/xml", doc), &ScanConfig::default());
     assert!(
         report.is_blocking(),
-        "高熵 base64 载荷应被启发式拦截，got {:?}",
+        "高熵 base64 载荷应被拦截，got {:?}",
         report.verdict
     );
     assert!(
         report
             .findings
             .iter()
+            .any(|f| f.engine == pipeline::Engine::Decoder && f.rule_id.contains("script")),
+        "decode 层应解码并检出隐藏脚本，findings: {:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
             .any(|f| f.rule_id == "heuristic.high_entropy"),
-        "应命中 high_entropy，findings: {:?}",
+        "声明式编码通道不应触发熵启发式，findings: {:?}",
         report.findings
     );
 }
