@@ -90,6 +90,35 @@ pub enum Engine {
     Decoder,
 }
 
+impl Engine {
+    /// Stable lowercase name (the serde form), for storage and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Engine::Precheck => "precheck",
+            Engine::Parser => "parser",
+            Engine::Rule => "rule",
+            Engine::Ai => "ai",
+            Engine::Sandbox => "sandbox",
+            Engine::Decoder => "decoder",
+        }
+    }
+
+    /// Parse the [`Engine::as_str`] form back. Unknown values yield `None` —
+    /// a persisted engine column written by something else must not silently
+    /// become an engine it is not.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "precheck" => Some(Engine::Precheck),
+            "parser" => Some(Engine::Parser),
+            "rule" => Some(Engine::Rule),
+            "ai" => Some(Engine::Ai),
+            "sandbox" => Some(Engine::Sandbox),
+            "decoder" => Some(Engine::Decoder),
+            _ => None,
+        }
+    }
+}
+
 /// A single concrete observation about the payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
@@ -626,6 +655,32 @@ mod tests {
         let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
         assert_eq!(report.verdict, Verdict::Clean);
         assert!(!report.is_blocking());
+    }
+
+    /// Positive: every engine name round-trips through the storage form used
+    /// by the feedback persistence table.
+    #[test]
+    fn engine_str_round_trips() {
+        for engine in [
+            Engine::Precheck,
+            Engine::Parser,
+            Engine::Rule,
+            Engine::Ai,
+            Engine::Sandbox,
+            Engine::Decoder,
+        ] {
+            assert_eq!(Engine::parse(engine.as_str()), Some(engine));
+        }
+    }
+
+    /// Negative: an unknown persisted engine value yields None instead of a
+    /// default engine — a row written by something else must not silently
+    /// claim an engine it is not.
+    #[test]
+    fn engine_parse_rejects_unknown_values() {
+        assert_eq!(Engine::parse("llm"), None);
+        assert_eq!(Engine::parse("Rule"), None);
+        assert_eq!(Engine::parse(""), None);
     }
 
     #[test]

@@ -345,6 +345,14 @@ pub struct ScanConfig {
     /// Default: true (the store is bounded to 1000 records and holds no
     /// payload bytes, so it is safe to leave on).
     pub feedback_enabled: bool,
+    /// Persist feedback records to the report database (`feedback_records`
+    /// table, reusing `cache.persistence`). When true, submissions are written
+    /// through to durable storage and survive a restart, and the summary
+    /// endpoint reads from the database; a write failure is reported to the
+    /// caller (`503`) rather than silently dropped. When false (default) the
+    /// bounded in-memory ring from [`crate::pipeline::feedback`] is used.
+    /// Requires `cache.persistence` to be configured.
+    pub feedback_persistence: bool,
     /// A payload is [`Verdict::Malicious`] at or above this score.
     ///
     /// [`Verdict::Malicious`]: crate::pipeline::Verdict::Malicious
@@ -468,6 +476,7 @@ impl Default for ScanConfig {
             ai_inference_timeout_ms: 2000,
             ai_drift_threshold_delta: 0.25,
             feedback_enabled: true,
+            feedback_persistence: false,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,
@@ -477,7 +486,7 @@ impl Default for ScanConfig {
             heuristic_enabled: true,
             heuristic_max_depth: 20,
             heuristic_max_nodes: 100_000,
-            heuristic_entropy_threshold: 4.5,
+            heuristic_entropy_threshold: 4.8,
             heuristic_max_field_len: 4096,
             stream_window_kb: 64,
             stream_early_verdict: true,
@@ -1139,6 +1148,20 @@ mod tests {
         assert_eq!(s.scan.ai_inference_timeout_ms, 2000);
         assert!((s.scan.ai_drift_threshold_delta - 0.25).abs() < f32::EPSILON);
         assert!(s.scan.feedback_enabled);
+        // Persistence is opt-in: without cache.persistence configured the
+        // bounded memory ring remains the default store.
+        assert!(!s.scan.feedback_persistence);
+    }
+
+    /// Switch: feedback persistence can be enabled on its own — the switch
+    /// must not make an otherwise-valid config unloadable (the handler
+    /// degrades with a clear error when no database is reachable, it does not
+    /// break boot).
+    #[test]
+    fn feedback_persistence_switch_is_representable() {
+        let mut s = Settings::default();
+        s.scan.feedback_persistence = true;
+        assert!(s.validate().is_ok());
     }
 
     /// Switch: CDR is off by default — reconstruction changes the bytes a

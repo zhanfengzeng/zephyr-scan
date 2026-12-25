@@ -12,11 +12,21 @@
 //! | POST | `/api/v1/feedback` | Record a label for a scan |
 //! | GET  | `/api/v1/feedback` | List recent feedback + counters |
 //!
+//! # Persistence
+//!
+//! Two tiers, selected by `scan.feedback_persistence`:
+//!
+//! - **memory** (default) — the bounded process-local ring below. Records are
+//!   lost on restart; sufficient for evaluation and small deployments.
+//! - **database** — write-through to the `feedback_records` table via the
+//!   report store (reuses `cache.persistence`, PostgreSQL/MySQL). Records
+//!   survive restarts and can be exported for rule/model tuning. A failed
+//!   write is surfaced to the caller rather than silently dropped.
+//!
 //! # Privacy
 //!
 //! Feedback carries the scan id, a label, and an optional short operator note —
-//! **never payload bytes**. The store is process-local and bounded; production
-//! deployments should forward the records to durable storage.
+//! **never payload bytes**.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -36,10 +46,21 @@ pub enum FeedbackLabel {
 }
 
 impl FeedbackLabel {
-    fn as_str(self) -> &'static str {
+    /// Stable wire/storage representation (also the serde form).
+    pub fn as_str(self) -> &'static str {
         match self {
             FeedbackLabel::FalsePositive => "false_positive",
             FeedbackLabel::FalseNegative => "false_negative",
+        }
+    }
+
+    /// Parse the storage representation back. Unknown values are rejected —
+    /// a corrupted row must not silently become a label it is not.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "false_positive" => Some(FeedbackLabel::FalsePositive),
+            "false_negative" => Some(FeedbackLabel::FalseNegative),
+            _ => None,
         }
     }
 }
@@ -212,5 +233,22 @@ mod tests {
         record(req("scan-fn-2", FeedbackLabel::FalseNegative));
         let s = summary(0);
         assert!(s.recent.is_empty());
+    }
+
+    /// Positive: label string round-trips through the storage form.
+    #[test]
+    fn label_round_trips_through_str() {
+        for label in [FeedbackLabel::FalsePositive, FeedbackLabel::FalseNegative] {
+            assert_eq!(FeedbackLabel::parse(label.as_str()), Some(label));
+        }
+    }
+
+    /// Negative: an unknown persisted label is rejected, not defaulted — a
+    /// corrupted row must not silently become a real label.
+    #[test]
+    fn label_parse_rejects_unknown_values() {
+        assert_eq!(FeedbackLabel::parse("false_positive "), None);
+        assert_eq!(FeedbackLabel::parse("FALSE_POSITIVE"), None);
+        assert_eq!(FeedbackLabel::parse(""), None);
     }
 }

@@ -685,6 +685,14 @@ async fn scan_batch(
 /// and rule/model tuning. Never carries payload bytes. Returns `403` when
 /// `scan.feedback_enabled` is false — the switch is honoured before anything
 /// is stored, so a disabled deployment retains nothing.
+///
+/// With `scan.feedback_persistence` the record is **also** written to the
+/// report database (`feedback_records`, reusing `cache.persistence`) so
+/// labels survive a restart. A failed durable write is reported to the
+/// caller (`503`) rather than silently dropped: an operator told "accepted"
+/// must be able to trust that the label is durably recorded. The in-memory
+/// ring is still updated first, so even a subsequent database outage never
+/// loses the label entirely.
 async fn feedback_submit(
     State(state): State<AppState>,
     Json(req): Json<pipeline::feedback::FeedbackRequest>,
@@ -704,18 +712,86 @@ async fn feedback_submit(
             .into_response();
     }
     let rec = pipeline::feedback::record(req);
+
+    if state.settings().scan.feedback_persistence {
+        match open_report_store(&state).await {
+            Ok(store) => match store.insert_feedback(&rec).await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!(target: "audit", event = "feedback.persist_error", error = %e);
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": "feedback persistence is enabled but the write failed",
+                            "detail": format!("{e}"),
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+            Err(status) => {
+                return (
+                    status,
+                    Json(json!({
+                        "error": "feedback persistence is enabled but no report database is configured",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     (StatusCode::ACCEPTED, Json(rec)).into_response()
 }
 
 /// Query recorded feedback counters and recent records.
+///
+/// With `scan.feedback_persistence` the answer comes from the database
+/// (restart-surviving totals); otherwise from the bounded in-memory ring.
 #[derive(Deserialize)]
 struct FeedbackQuery {
     #[serde(default)]
     limit: Option<usize>,
 }
 
-async fn feedback_summary(Query(q): Query<FeedbackQuery>) -> impl IntoResponse {
+async fn feedback_summary(
+    State(state): State<AppState>,
+    Query(q): Query<FeedbackQuery>,
+) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).min(500);
+
+    if state.settings().scan.feedback_persistence {
+        return match open_report_store(&state).await {
+            Ok(store) => match (
+                store.feedback_counts().await,
+                store.recent_feedback(limit).await,
+            ) {
+                (Ok((fp, fn_)), Ok(recent)) => (
+                    StatusCode::OK,
+                    Json(pipeline::feedback::FeedbackSummary {
+                        false_positives: fp,
+                        false_negatives: fn_,
+                        recent,
+                    }),
+                )
+                    .into_response(),
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::error!(target: "audit", event = "feedback.read_error", error = %e);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "feedback store unavailable" })),
+                    )
+                        .into_response()
+                }
+            },
+            Err(status) => (
+                status,
+                Json(json!({ "error": "no report database configured" })),
+            )
+                .into_response(),
+        };
+    }
+
     (StatusCode::OK, Json(pipeline::feedback::summary(limit))).into_response()
 }
 
@@ -1704,6 +1780,79 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = json_body(res).await;
         assert!(body["recent"].as_array().unwrap().len() <= 500);
+    }
+
+    // ── Feedback persistence (P0-4) ────────────────────────────────────
+
+    /// Switch: `feedback_persistence` without a configured report database
+    /// is a visible 503, not a silent drop — the caller asked for durable
+    /// storage and must not be told "accepted" when none is possible.
+    #[tokio::test]
+    async fn feedback_persistence_without_database_is_503() {
+        let mut settings = Settings::default();
+        settings.scan.feedback_persistence = true;
+        let res = app_with(settings)
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "fb-persist-nodb", "label": "false_positive" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = json_body(res).await;
+        assert!(body["error"].is_string());
+    }
+
+    /// Switch: the summary endpoint also reports the missing database when
+    /// persistence is enabled, rather than answering from the memory ring it
+    /// is no longer authoritative.
+    #[tokio::test]
+    async fn feedback_persistence_summary_without_database_is_503() {
+        let mut settings = Settings::default();
+        settings.scan.feedback_persistence = true;
+        let res = app_with(settings)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/feedback")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Switch precedence: `feedback_enabled = false` wins over persistence —
+    /// a deployment that must retain nothing keeps retaining nothing.
+    #[tokio::test]
+    async fn feedback_disabled_wins_over_persistence() {
+        let mut settings = Settings::default();
+        settings.scan.feedback_enabled = false;
+        settings.scan.feedback_persistence = true;
+        let res = app_with(settings)
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "fb-off", "label": "false_positive" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Switch: persistence off (the default) keeps the memory-ring behaviour —
+    /// submissions are accepted without any database.
+    #[tokio::test]
+    async fn feedback_memory_mode_needs_no_database() {
+        let settings = Settings::default();
+        assert!(!settings.scan.feedback_persistence);
+        let res = app_with(settings)
+            .oneshot(json_request(
+                "/api/v1/feedback",
+                json!({ "scan_id": "fb-memory", "label": "false_negative" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
     }
 
     // ── CDR (P2-1) ───────────────────────────────────────────────────────

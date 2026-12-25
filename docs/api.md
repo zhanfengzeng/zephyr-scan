@@ -376,7 +376,7 @@ Request body (`application/json`):
 | `scan_id` | yes | `id` from the `ScanReport` being labeled |
 | `label` | yes | `false_positive` or `false_negative` |
 | `note` | no | Short operator note. Must not contain payload data |
-| `engine` | no | Engine that produced the disputed finding (`precheck`, `parser`, `rule`, `ai`, `sandbox`, `decoder`, `heuristic`, `binary`, `vba`, `pdf`, `archive`, `ioc`, `decode`) |
+| `engine` | no | Engine that produced the disputed finding (`precheck`, `parser`, `rule`, `ai`, `sandbox`, `decoder`) |
 
 Response (`202 Accepted`) — the stored record, including a server-assigned
 `created_at` (RFC 3339):
@@ -386,7 +386,7 @@ Response (`202 Accepted`) — the stored record, including a server-assigned
   "scan_id": "0f9a1c2b",
   "label": "false_positive",
   "note": "benign HL7 message flagged by heuristic.long_base64_run",
-  "engine": "heuristic",
+  "engine": "rule",
   "created_at": "2026-12-23T09:14:22Z"
 }
 ```
@@ -396,15 +396,23 @@ Response (`202 Accepted`) — the stored record, including a server-assigned
 | `202` | Feedback recorded |
 | `400` | `scan_id` is empty, or the body is not valid JSON / the label is unknown |
 | `403` | Feedback is disabled (`scan.feedback_enabled = false`) |
+| `503` | Persistence is enabled (`scan.feedback_persistence = true`) but the durable write failed or no report database is configured |
 
 Only identifiers and the operator note are stored — **no payload bytes ever
-enter the feedback store**. A bounded in-memory ring retains the most recent
-1000 records (oldest evicted first); production deployments should forward
-records to durable storage, as the store is process-local and non-durable.
+enter the feedback store**. Storage has two tiers, selected by
+`scan.feedback_persistence`:
 
-The endpoint is gated by `scan.feedback_enabled` (default `true`). When set to
-`false`, submissions are refused with `403` **before** anything is stored, so a
-deployment that must not retain operator notes can turn the loop off entirely.
+- **memory** (default) — a bounded in-process ring of the most recent 1000
+  records (oldest evicted first). Not durable: records are lost on restart.
+- **database** — write-through to the `feedback_records` table in the report
+  database (reuses `cache.persistence`; PostgreSQL/MySQL). Records survive a
+  restart and `GET /api/v1/feedback` reads from the database. A failed write
+  is surfaced to the caller as `503` instead of being silently dropped — the
+  in-memory ring is still updated first, so the label is not lost either way.
+
+The endpoint is gated by `scan.feedback_enabled` (default `true`); the gate is
+checked **before** persistence, so a deployment that must retain nothing keeps
+retaining nothing even with persistence configured.
 
 ### `GET /api/v1/feedback`
 
@@ -427,7 +435,7 @@ Response (`200 OK`):
       "scan_id": "0f9a1c2b",
       "label": "false_positive",
       "note": "benign HL7 message",
-      "engine": "heuristic",
+      "engine": "rule",
       "created_at": "2026-12-23T09:14:22Z"
     }
   ]
@@ -436,6 +444,9 @@ Response (`200 OK`):
 
 The counters are cumulative and are **not** bounded by `limit` — only `recent`
 is. Requesting `limit=0` returns the counters with an empty `recent` array.
+With `scan.feedback_persistence = true` the response comes from the report
+database (restart-surviving totals); a database error is reported as `503`
+rather than answered from the memory ring.
 
 ### `POST /api/v1/rules/reload`
 

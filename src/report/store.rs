@@ -5,8 +5,11 @@
 //! content is never stored — only metadata (format, verdict, finding count,
 //! latency, etc.).
 
+use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
+use crate::pipeline::feedback::{FeedbackLabel, FeedbackRecord};
+use crate::pipeline::Engine;
 use crate::report::{
     EngineCounts, FormatCounts, LatencyStats, ReportSummary, RuleCount, ScanRecord, TrendPoint,
     VerdictCounts,
@@ -75,6 +78,31 @@ impl ReportStore {
             .await
             .ok();
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_scan_verdict ON scan_records (verdict)")
+            .execute(&self.pool)
+            .await
+            .ok();
+
+        // Operator feedback (FP/FN labels). Written when
+        // `scan.feedback_persistence` is enabled; never contains payload
+        // bytes — only the scan id, label, engine and an operator note.
+        // The id is client-generated (no autoincrement) so the same DDL works
+        // on both PostgreSQL and MySQL, matching scan_records above.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS feedback_records (
+                id VARCHAR(64) PRIMARY KEY,
+                scan_id VARCHAR(64) NOT NULL,
+                label VARCHAR(16) NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                engine VARCHAR(16) NOT NULL DEFAULT '',
+                created_at VARCHAR(32) NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            crate::Error::Other(anyhow::anyhow!("failed to create feedback table: {e}"))
+        })?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_feedback_ts ON feedback_records (created_at)")
             .execute(&self.pool)
             .await
             .ok();
@@ -371,5 +399,148 @@ impl ReportStore {
             })?;
 
         Ok(result.rows_affected())
+    }
+
+    // -----------------------------------------------------------------------
+    // Feedback records (scan.feedback_persistence)
+    // -----------------------------------------------------------------------
+
+    /// Insert one feedback record durably.
+    ///
+    /// The row id is derived from the record's identity (scan id + label +
+    /// timestamp) rather than an autoincrement, so the same DDL works across
+    /// PostgreSQL and MySQL.
+    pub async fn insert_feedback(&self, rec: &FeedbackRecord) -> Result<()> {
+        let digest = Sha256::digest(
+            format!("{}|{}|{}", rec.scan_id, rec.label.as_str(), rec.created_at).as_bytes(),
+        );
+        let prefix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("fb-{prefix}-{}", rec.label.as_str());
+        sqlx::query(
+            "INSERT INTO feedback_records (id, scan_id, label, note, engine, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&rec.scan_id)
+        .bind(rec.label.as_str())
+        .bind(rec.note.as_deref().unwrap_or(""))
+        .bind(
+            rec.engine
+                .map(|e| e.as_str().to_string())
+                .unwrap_or_default(),
+        )
+        .bind(&rec.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            crate::Error::Other(anyhow::anyhow!("failed to insert feedback record: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Most recent feedback records, newest first.
+    pub async fn recent_feedback(&self, limit: usize) -> Result<Vec<FeedbackRecord>> {
+        let rows = sqlx::query(
+            "SELECT scan_id, label, note, engine, created_at FROM feedback_records
+             ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            crate::Error::Other(anyhow::anyhow!("failed to query feedback records: {e}"))
+        })?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let label_str: String = row.get("label");
+            let Some(label) = FeedbackLabel::parse(&label_str) else {
+                // A label that is not one of the two known values means the
+                // row was written by something else (or corrupted). Skipping
+                // it keeps the API honest instead of inventing a label.
+                tracing::warn!(target: "audit", label = %label_str, "skipping feedback row with unknown label");
+                continue;
+            };
+            let engine_str: String = row.get("engine");
+            records.push(FeedbackRecord {
+                scan_id: row.get("scan_id"),
+                label,
+                note: {
+                    let note: String = row.get("note");
+                    if note.is_empty() {
+                        None
+                    } else {
+                        Some(note)
+                    }
+                },
+                engine: Engine::parse(&engine_str),
+                created_at: row.get("created_at"),
+            });
+        }
+        Ok(records)
+    }
+
+    /// Feedback counters: `(false_positives, false_negatives)`.
+    pub async fn feedback_counts(&self) -> Result<(u64, u64)> {
+        let row = sqlx::query(
+            "SELECT
+                COALESCE(SUM(CASE WHEN label = 'false_positive' THEN 1 ELSE 0 END), 0) as fp,
+                COALESCE(SUM(CASE WHEN label = 'false_negative' THEN 1 ELSE 0 END), 0) as fn_cnt
+             FROM feedback_records",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| {
+            crate::Error::Other(anyhow::anyhow!("failed to count feedback records: {e}"))
+        })?;
+        Ok((
+            row.get::<i64, _>("fp") as u64,
+            row.get::<i64, _>("fn_cnt") as u64,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trips a feedback record through a real database: insert, read
+    /// back, count. Requires a live PostgreSQL/MySQL — run explicitly with:
+    ///
+    /// ```text
+    /// ZEPHYRSCAN_TEST_DB_URL=postgres://... cargo test --lib report::store -- --ignored
+    /// ```
+    ///
+    /// Without the variable the test is skipped (`#[ignore]`), because the
+    /// unit suite must pass on machines with no database at all. The
+    /// HTTP-level behaviour around the switch (403 / 202 / 503) is covered
+    /// by the non-ignored tests in `server::http`.
+    #[tokio::test]
+    #[ignore = "requires ZEPHYRSCAN_TEST_DB_URL pointing at a throwaway database"]
+    async fn feedback_round_trips_through_database() {
+        let url = match std::env::var("ZEPHYRSCAN_TEST_DB_URL") {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+        let store = ReportStore::connect(&url).await.expect("connect");
+
+        let rec = FeedbackRecord {
+            scan_id: format!("scan-rt-{}", chrono::Utc::now().timestamp_micros()),
+            label: FeedbackLabel::FalsePositive,
+            note: Some("round-trip".into()),
+            engine: Some(Engine::Rule),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        store.insert_feedback(&rec).await.expect("insert");
+
+        let recent = store.recent_feedback(10).await.expect("recent");
+        let found = recent
+            .iter()
+            .find(|r| r.scan_id == rec.scan_id && r.label == FeedbackLabel::FalsePositive)
+            .expect("inserted record readable back");
+        assert_eq!(found.engine, Some(Engine::Rule));
+
+        let (fp, _fn) = store.feedback_counts().await.expect("counts");
+        assert!(fp >= 1, "counted at least the record just inserted");
     }
 }
