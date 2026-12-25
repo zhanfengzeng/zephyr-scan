@@ -151,6 +151,20 @@ pub fn observe_score(score: f32, reference: f32, delta: f32, flagged: bool) -> b
 /// Minimum observations before drift is judged (avoids noise on a cold start).
 pub const DRIFT_MIN_SAMPLES: u64 = 20;
 
+/// Bytes covered by `max_windows` windows (None when the cap is 0).
+fn coverage_bytes(text_len: usize, max_windows: usize) -> Option<usize> {
+    if max_windows == 0 {
+        return None;
+    }
+    if text_len == 0 {
+        return Some(0);
+    }
+    // Window i starts at i * stride and covers MAX_TOKENS bytes; the last
+    // window extends past (windows-1)*stride by MAX_TOKENS.
+    let stride = MAX_TOKENS / 2;
+    Some((max_windows - 1) * stride + MAX_TOKENS)
+}
+
 /// Edge-triggered drift state, so the warning log fires on the *transition*
 /// into (and out of) drift rather than on every scan while drifted.
 static DRIFT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -418,7 +432,7 @@ impl Analyzer {
         parsed: &Parsed,
         budget: Option<std::time::Duration>,
     ) -> Vec<Finding> {
-        self.analyze_budgeted_scored(parsed, budget).0
+        self.analyze_budgeted_scored(parsed, budget, MAX_WINDOWS).0
     }
 
     /// As [`Analyzer::analyze_budgeted`], but also returning the highest
@@ -434,8 +448,9 @@ impl Analyzer {
         &self,
         parsed: &Parsed,
         budget: Option<std::time::Duration>,
+        max_windows: usize,
     ) -> (Vec<Finding>, Option<f32>) {
-        let windows = tokenize_windows(&parsed.text);
+        let windows = tokenize_windows_capped(&parsed.text, max_windows);
         if windows.is_empty() {
             return (Vec::new(), None);
         }
@@ -571,7 +586,9 @@ pub fn tokenize(text: &str) -> Vec<i64> {
 ///
 /// Bounds inference cost for very large documents; each window covers
 /// [`MAX_TOKENS`] bytes, so the default cap scans the first ~1 MiB of
-/// extracted text.
+/// extracted text. Configurable as `scan.ai_max_windows` — and whatever the
+/// cap, text beyond it raises `ai.coverage_truncated` so a partial judgment
+/// is never mistaken for a complete one.
 pub const MAX_WINDOWS: usize = 2048;
 
 /// Split text into overlapping token windows, each exactly [`MAX_TOKENS`]
@@ -583,6 +600,11 @@ pub const MAX_WINDOWS: usize = 2048;
 ///
 /// Returns an empty vec for empty input; the caller then skips inference.
 pub fn tokenize_windows(text: &str) -> Vec<Vec<i64>> {
+    tokenize_windows_capped(text, MAX_WINDOWS)
+}
+
+/// [`tokenize_windows`] with an explicit window cap (`scan.ai_max_windows`).
+pub fn tokenize_windows_capped(text: &str, max_windows: usize) -> Vec<Vec<i64>> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return Vec::new();
@@ -592,7 +614,7 @@ pub fn tokenize_windows(text: &str) -> Vec<Vec<i64>> {
     let mut windows = Vec::new();
     let mut start = 0usize;
 
-    while start < bytes.len() && windows.len() < MAX_WINDOWS {
+    while start < bytes.len() && windows.len() < max_windows {
         let end = (start + MAX_TOKENS).min(bytes.len());
         let mut window: Vec<i64> = bytes[start..end].iter().map(|b| i64::from(*b)).collect();
         window.resize(MAX_TOKENS, 0);
@@ -684,7 +706,7 @@ pub fn model_missing_finding() -> Finding {
 /// available — the invariant is "never silently pass", not "never produce a
 /// finding".
 pub fn analyze_or_degraded(parsed: &Parsed) -> Vec<Finding> {
-    analyze_or_degraded_budgeted(parsed, None, 0.0, 0.0)
+    analyze_or_degraded_budgeted(parsed, None, 0.0, 0.0, MAX_WINDOWS)
 }
 
 /// Run AI analysis with an inference time budget and drift monitoring.
@@ -701,11 +723,31 @@ pub fn analyze_or_degraded_budgeted(
     budget: Option<std::time::Duration>,
     reference: f32,
     drift_delta: f32,
+    max_windows: usize,
 ) -> Vec<Finding> {
-    let (findings, observed) = match global() {
-        Some(analyzer) => analyzer.analyze_budgeted_scored(parsed, budget),
+    let (mut findings, observed) = match global() {
+        Some(analyzer) => analyzer.analyze_budgeted_scored(parsed, budget, max_windows),
         None => (vec![model_missing_finding()], None),
     };
+
+    // Coverage honesty (U4): the parser allows 4 MiB of extracted text but
+    // windowed inference covers only the first `max_windows` windows
+    // (~0.5 MiB at the default cap). Text beyond the cap was never scored —
+    // say so instead of letting a partial judgment read as a complete one.
+    if let Some(covered) = coverage_bytes(parsed.text.len(), max_windows) {
+        if parsed.text.len() > covered {
+            findings.push(Finding::new(
+                Engine::Ai,
+                "ai.coverage_truncated",
+                Severity::Warn,
+                format!(
+                    "extracted text is {} bytes but the window cap covers the first {} (scan.ai_max_windows = {max_windows}); the tail was not model-scored",
+                    parsed.text.len(),
+                    covered
+                ),
+            ));
+        }
+    }
 
     // Feed drift monitoring the score the model actually produced — including
     // for payloads it judged benign, which yield no finding at all. `None`
@@ -1166,7 +1208,7 @@ mod tests {
             observe_score(0.99, 0.0, 0.25, true);
         }
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
-        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.0, 0.25);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.0, 0.25, 2048);
         assert!(
             !findings.iter().any(|f| f.rule_id == "ai.drift_detected"),
             "drift is an operational signal and must not be a per-scan finding"
@@ -1220,6 +1262,7 @@ mod tests {
             Some(std::time::Duration::from_millis(1)),
             0.5,
             0.25,
+            2048,
         );
         assert!(findings.iter().any(|f| f.rule_id == "ai.model_missing"));
     }
@@ -1229,7 +1272,7 @@ mod tests {
     #[test]
     fn absent_budget_emits_no_timeout_finding() {
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
-        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0, 2048);
         assert!(
             !findings.iter().any(|f| f.rule_id == "ai.inference_timeout"),
             "no timeout finding when the budget is disabled"
@@ -1241,7 +1284,7 @@ mod tests {
     #[test]
     fn degradation_returns_findings_not_silence() {
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
-        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0);
+        let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.0, 2048);
         assert!(!findings.is_empty(), "degraded analysis must not be silent");
         assert!(findings
             .iter()
@@ -1257,7 +1300,7 @@ mod tests {
     fn no_model_observes_no_score() {
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
         let (findings, observed) = match global() {
-            Some(analyzer) => analyzer.analyze_budgeted_scored(&parsed, None),
+            Some(analyzer) => analyzer.analyze_budgeted_scored(&parsed, None, 2048),
             None => (vec![model_missing_finding()], None),
         };
         assert!(
@@ -1275,7 +1318,7 @@ mod tests {
     fn unscored_scans_emit_no_drift_finding() {
         let parsed = Parsed::empty(crate::pipeline::Format::Unknown);
         for _ in 0..5 {
-            let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.25);
+            let findings = analyze_or_degraded_budgeted(&parsed, None, 0.5, 0.25, 2048);
             assert!(
                 !findings.iter().any(|f| f.rule_id == "ai.drift_detected"),
                 "an unscored scan must never produce a drift finding"

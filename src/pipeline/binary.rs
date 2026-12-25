@@ -53,7 +53,10 @@ pub enum BinaryType {
 impl BinaryType {
     /// Returns `true` if this type should be unpacked and recursed.
     pub fn is_archive(&self) -> bool {
-        matches!(self, Self::Zip | Self::Tar | Self::Gzip)
+        // SevenZ belongs here: the recursive unpack path has a dedicated
+        // `unpack_7z` arm that was unreachable while this gate excluded it,
+        // so 7z payloads were never expanded (their entries never scanned).
+        matches!(self, Self::Zip | Self::Tar | Self::Gzip | Self::SevenZ)
     }
 
     /// Returns `true` if this type is an executable format.

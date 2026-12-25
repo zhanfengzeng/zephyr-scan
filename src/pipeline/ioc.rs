@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use crate::config::ScanConfig;
 use crate::pipeline::{Engine, Finding, Severity};
@@ -47,23 +47,40 @@ impl HashAlgo {
     }
 }
 
-/// Process-global hash blocklist: digest → algorithm.
-static BLOCKLIST: OnceLock<HashSet<String>> = OnceLock::new();
+/// Process-global hash blocklist: digest set. `RwLock` (not `OnceLock`) so
+/// the rule hot-reload path can refresh the intelligence with it — a
+/// OnceLock made the blocklist a startup-only fact in a system where
+/// everything else reloads.
+static BLOCKLIST: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
-/// Load the IOC blocklist from `dir` (containing `md5.txt`, `sha1.txt`,
-/// `sha256.txt`) into the process-global set. Idempotent: a second call is a
-/// no-op and returns the loaded count.
+/// Load (or reload) the IOC blocklist from `dir` (containing `md5.txt`,
+/// `sha1.txt`, `sha256.txt`) into the process-global set.
 ///
 /// Returns the number of digests loaded. Missing files are skipped with a
-/// warning; malformed lines are ignored.
+/// warning; malformed lines are ignored. Called at startup and from the
+/// rules-reload path, so the intelligence moves with the signatures.
 pub fn load_global(dir: &Path) -> usize {
-    let set = BLOCKLIST.get_or_init(|| load_dir(dir));
-    set.len()
+    let set = load_dir(dir);
+    let n = set.len();
+    if let Ok(mut slot) = BLOCKLIST.write() {
+        *slot = Some(set);
+    }
+    n
 }
 
 /// Number of digests currently loaded (0 if never loaded).
 pub fn loaded_count() -> usize {
-    BLOCKLIST.get().map(|s| s.len()).unwrap_or(0)
+    BLOCKLIST
+        .read()
+        .ok()
+        .and_then(|s| s.as_ref().map(|set| set.len()))
+        .unwrap_or(0)
+}
+
+/// The loaded blocklist, if any (cloned out under the read lock; lookup
+/// paths then run lock-free over their snapshot).
+fn blocklist() -> Option<HashSet<String>> {
+    BLOCKLIST.read().ok().and_then(|s| s.clone())
 }
 
 /// Read all hash files in `dir` into a set (lowercase digests).
@@ -92,8 +109,12 @@ fn load_dir(dir: &Path) -> HashSet<String> {
 }
 
 /// Whether `s` is a non-empty, even-length hex string.
+/// A plausible digest: hex AND one of the real algorithm output lengths
+/// (md5 32, sha1 40, sha256 64). Accepting any even-length hex string let a
+/// truncated or garbage line join the blocklist, silently matching nothing
+/// while claiming coverage.
 fn is_hex(s: &str) -> bool {
-    !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 32 | 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Match a payload against the loaded blocklist.
@@ -106,7 +127,7 @@ pub fn match_payload(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
         return Vec::new();
     }
 
-    let Some(set) = BLOCKLIST.get() else {
+    let Some(set) = blocklist() else {
         return Vec::new();
     };
 
@@ -220,10 +241,18 @@ mod tests {
         assert!(match_payload(b"", &cfg()).is_empty());
     }
 
-    /// Negative: non-hex and odd-length lines are rejected by the parser.
+    /// Negative: non-hex input, and hex of NO real algorithm length, are
+    /// rejected by the parser (U4: any even-length hex used to be accepted,
+    /// letting garbage silently join the blocklist).
     #[test]
     fn is_hex_rejects_malformed() {
-        assert!(is_hex("deadbeef"));
+        // Real digest lengths pass.
+        assert!(is_hex(&"a".repeat(32))); // md5
+        assert!(is_hex(&"a".repeat(40))); // sha1
+        assert!(is_hex(&"a".repeat(64))); // sha256
+                                          // Wrong lengths, non-hex, empty: rejected.
+        assert!(!is_hex("deadbeef"), "8 hex chars are no algorithm's digest");
+        assert!(!is_hex(&"a".repeat(33)));
         assert!(!is_hex("not-hex"));
         assert!(!is_hex("abc")); // odd length
         assert!(!is_hex(""));

@@ -411,6 +411,25 @@ ai_drift_threshold_delta = 0.25
 #            raises a critical pipeline.request_budget_exceeded finding.
 max_request_bytes = 134217728
 
+# AI window cap
+#   Type:    Integer (windows)
+#   Default: 2048
+#   Meaning: How many 512-byte windows the L2 model scores per scan (stride
+#            256, so 2048 covers ~1 MiB of extracted text; the parser allows
+#            4 MiB). Text beyond the cap raises an ai.coverage_truncated
+#            warning — a partial judgment is never mistaken for a complete
+#            one. Lower for latency, raise for coverage.
+ai_max_windows = 2048
+
+# Policy version label
+#   Type:    String
+#   Default: "1"
+#   Meaning: Free-form policy version (e.g. "2026.12-3"). Exposed in
+#            /api/v1/status (with the internal generation counter that
+#            rotates cache keys on every reload) and folded into the ICAP
+#            ISTag so proxy-side caches invalidate when policy changes.
+policy_version = "1"
+
 # Feedback loop switch
 #   Type:    Boolean
 #   Default: true

@@ -364,6 +364,18 @@ pub struct ScanConfig {
     /// prefixes are suppressed (downgraded to Info) so a known false positive
     /// does not block. Exact prefix match against `finding.rule_id`.
     pub exception_rule_prefixes: Vec<String>,
+    /// Policy version label (U3): recorded in status output and folded into
+    /// the ICAP ISTag so proxy-side caches invalidate when policy changes.
+    /// Free-form (e.g. "2026.12-3"); paired with the internal generation
+    /// counter that rotates server-side cache keys on every reload.
+    pub policy_version: String,
+    /// Windowed-inference cap: how many 512-byte windows the L2 model
+    /// scores per scan (`scan.ai_max_windows`). Each window strides 256
+    /// bytes, so the default 2048 covers the first ~1 MiB of extracted
+    /// text; the parser allows 4 MiB. Whatever the cap, text beyond it
+    /// raises an `ai.coverage_truncated` warning — a partial judgment is
+    /// never mistaken for a complete one.
+    pub ai_max_windows: usize,
     /// Request-level expansion ceiling (O1): the total decompressed /
     /// decoded bytes permitted across ONE scan, including every nested
     /// archive level and decode view. Per-layer budgets compound otherwise;
@@ -490,6 +502,8 @@ impl Default for ScanConfig {
             feedback_persistence: false,
             fail_closed_on_stage_error: false,
             max_request_bytes: 128 * 1024 * 1024,
+            ai_max_windows: 2048,
+            policy_version: "1".to_string(),
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,

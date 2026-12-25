@@ -362,6 +362,7 @@ fn run_at_depth(
                         budget,
                         cfg.ai_threshold,
                         cfg.ai_drift_threshold_delta,
+                        cfg.ai_max_windows,
                     ));
                 }
             }
@@ -440,6 +441,17 @@ fn run_binary(
     // (rules, IOC, heuristics, L2) the text path applies to them.
     findings.extend(decode::scan_views(&req.body, cfg, Some(budget)));
 
+    // Structural heuristics run BEFORE the unsupported-format rejection:
+    // a RAR payload is still rejected (fail-closed), but its structure is
+    // analysed first — the heuristic layer used to sit behind the reject
+    // and its RAR arm was dead code.
+    if matches!(
+        binary_type,
+        binary::BinaryType::SevenZ | binary::BinaryType::Rar
+    ) {
+        findings.extend(archive_heuristic::analyze(&req.body, cfg));
+    }
+
     // Check if this binary type should be rejected outright.
     if let Some(rejection) = binary::should_reject(&binary_type, cfg) {
         findings.push(rejection);
@@ -510,6 +522,25 @@ fn run_binary(
             // Collect unpack findings (limits exceeded, encrypted entries, etc.).
             findings.extend(unpack_result.findings);
 
+            // Uniform compression-ratio guard across every archive format
+            // (U2): gzip had one internally; zip/tar/7z had none at this
+            // level. Total decompressed output against the archive's own
+            // size is the bomb signal that does not need format internals.
+            if !req.body.is_empty() {
+                let ratio = unpack_result.total_decompressed as f64 / req.body.len() as f64;
+                if ratio > cfg.binary_unpack_max_compression_ratio {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "binary.compression_ratio_exceeded",
+                        Severity::Critical,
+                        format!(
+                            "archive expands to {ratio:.1}x its compressed size (limit {:.1}x, possible decompression bomb)",
+                            cfg.binary_unpack_max_compression_ratio
+                        ),
+                    ));
+                }
+            }
+
             // Charge the request-level account (O1): per-archive budgets
             // compound across nesting levels, so the ceiling that actually
             // bounds a bomb is the request total.
@@ -578,14 +609,6 @@ fn run_binary(
     // PDF threat detection.
     if matches!(binary_type, binary::BinaryType::Pdf) {
         findings.extend(pdf::analyze(&req.body, cfg));
-    }
-
-    // Archive structural heuristics (7z/RAR).
-    if matches!(
-        binary_type,
-        binary::BinaryType::SevenZ | binary::BinaryType::Rar
-    ) {
-        findings.extend(archive_heuristic::analyze(&req.body, cfg));
     }
 
     // Rule matching (L1) — runs on raw bytes, including the archive shell
@@ -797,6 +820,73 @@ mod tests {
         let report = run(&req("<patient><name>ok</name></patient>"), &cfg);
         assert_eq!(report.verdict, Verdict::Clean);
         assert!(!report.is_blocking());
+    }
+
+    // ── U2: archive coverage ─────────────────────────────────────────────
+
+    /// Positive (U2): a RAR payload is analysed by the structural heuristics
+    /// BEFORE the unsupported-format rejection fires — both findings present,
+    /// verdict still blocking. The heuristic layer's RAR arm used to sit
+    /// behind the reject and was dead code.
+    #[test]
+    fn rar_heuristics_run_before_the_rejection() {
+        // Minimal RAR4 signature + junk, SHORTER than the heuristic's
+        // 14-byte floor so the truncation check fires.
+        let mut rar = vec![0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
+        rar.extend_from_slice(b"junk");
+        let req = ScanRequest::new(Source::Http, None, bytes::Bytes::from(rar));
+        let report = run(&req, &crate::config::ScanConfig::default());
+        assert!(report.is_blocking(), "RAR stays fail-closed");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "binary.unsupported_archive"),
+            "the rejection must still fire: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id.starts_with("archive.")),
+            "the structural heuristics must run too: {:?}",
+            report.findings
+        );
+    }
+
+    /// Positive (U2): the compression-ratio guard applies to EVERY archive
+    /// format via total output vs archive size — a small zip expanding far
+    /// past the configured ratio is flagged as a bomb.
+    #[test]
+    fn uniform_ratio_guard_flags_any_archive_bomb() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            // 2 MiB of a single byte deflates to a few KiB — ratio >> 100:1.
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let _ = w.start_file("bomb.txt", zip::write::SimpleFileOptions::default());
+            let _ = w.write_all(&vec![0x41u8; 2 * 1024 * 1024]);
+            let _ = w.finish();
+        }
+        let req = ScanRequest::new(Source::Http, None, bytes::Bytes::from(buf));
+        let report = run(&req, &crate::config::ScanConfig::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "binary.compression_ratio_exceeded"),
+            "expected the uniform ratio guard, got {:?}",
+            report.findings
+        );
+    }
+
+    /// Positive (U2): the 7z type is part of the archive family — the
+    /// recursive unpack arm for it is reachable (it was dead code while the
+    /// gate excluded SevenZ).
+    #[test]
+    fn sevenz_is_in_the_archive_family() {
+        assert!(crate::pipeline::binary::BinaryType::SevenZ.is_archive());
     }
 
     // ── O1: request-level budget ────────────────────────────────────────

@@ -471,7 +471,7 @@ pub fn init_global(engine: RuleEngine) -> Result<()> {
 /// must never weaken existing protection. Returns the new rule count.
 ///
 /// The replacement engine inherits the currently configured scan timeout.
-pub fn reload_global(dir: &Path) -> Result<usize> {
+pub fn reload_global(dir: &Path, ioc_dir: &Path) -> Result<usize> {
     let timeout = current_scan_timeout();
     let new_engine = RuleEngine::from_dir(dir)?.with_scan_timeout(timeout);
     let slot = engine_slot();
@@ -481,7 +481,13 @@ pub fn reload_global(dir: &Path) -> Result<usize> {
     let mut history = history_state()
         .lock()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
-    Ok(history.install(&mut guard, new_engine))
+    let installed = history.install(&mut guard, new_engine);
+    // Intelligence moves with the signatures: the IOC blocklist reloads on
+    // the same trigger (the hash files live beside the rules). A failed IOC
+    // load keeps the previous set — same never-weaken contract as the rules.
+    let n = crate::pipeline::ioc::load_global(ioc_dir);
+    tracing::debug!(ioc_hashes = n, "IOC blocklist refreshed with the rules");
+    Ok(installed)
 }
 
 /// Recompile rules from multiple directories and replace the global engine.
@@ -493,7 +499,7 @@ pub fn reload_global(dir: &Path) -> Result<usize> {
 /// must never weaken existing protection. Returns the new rule count.
 ///
 /// The replacement engine inherits the currently configured scan timeout.
-pub fn reload_global_dirs(dirs: &[&Path]) -> Result<usize> {
+pub fn reload_global_dirs(dirs: &[&Path], ioc_dir: &Path) -> Result<usize> {
     let timeout = current_scan_timeout();
     let new_engine = RuleEngine::from_dirs(dirs)?.with_scan_timeout(timeout);
     let slot = engine_slot();
@@ -503,7 +509,9 @@ pub fn reload_global_dirs(dirs: &[&Path]) -> Result<usize> {
     let mut history = history_state()
         .lock()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
-    Ok(history.install(&mut guard, new_engine))
+    let installed = history.install(&mut guard, new_engine);
+    let _ = crate::pipeline::ioc::load_global(ioc_dir);
+    Ok(installed)
 }
 
 /// Snapshot of the process-wide engine's rule count, if installed.

@@ -744,11 +744,16 @@ async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) ->
 fn istag(state: &AppState) -> String {
     let rules = pipeline::rules::rule_count();
     let max_body = state.settings().scan.max_body_bytes;
+    // The policy version joins the tag (U3): a threshold or exception change
+    // deployed under a new version must invalidate proxy-side cached
+    // decisions, not only server-side ones.
+    let policy = &state.settings().scan.policy_version;
     format!(
-        "zephyrscan-{}-{}-{}",
+        "zephyrscan-{}-{}-{}-{}",
         env!("CARGO_PKG_VERSION"),
         rules,
-        max_body
+        max_body,
+        policy
     )
 }
 

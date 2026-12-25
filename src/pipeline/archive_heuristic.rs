@@ -11,14 +11,20 @@
 //! | Encrypted entries | Archive uses encryption (suspicious for business documents) |
 //! | Header corruption | File header is malformed or truncated |
 //! | Suspicious entry names | Executable extensions in archive names |
-//! | Compression ratio | Unusual compression ratio (bomb indicator) |
+//!
+//! Compression ratio is NOT checked here: it needs decompressed totals,
+//! which the unpack layer owns. The uniform ratio guard for every archive
+//! format lives in the pipeline (`binary.compression_ratio_exceeded`,
+//! total output vs archive size); this layer only reads headers.
 
 use crate::config::ScanConfig;
 use crate::pipeline::{Engine, Finding, Severity};
 
 /// Analyze a 7z or RAR archive for structural anomalies.
 ///
-/// Does not decompress — only inspects headers and metadata.
+/// Does not decompress — only inspects headers and metadata. Runs BEFORE the
+/// unsupported-format rejection so a RAR payload's structure is still
+/// analysed (the payload itself remains rejected, fail-closed).
 pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
     if !cfg.binary_heuristic_enabled {
         return vec![];

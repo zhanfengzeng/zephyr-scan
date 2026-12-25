@@ -153,9 +153,10 @@ async fn main() -> Result<()> {
         // Start hot-reload task if enabled.
         if settings.scan.rules_hot_reload {
             let rules_dir = settings.scan.rules_dir.clone();
+            let ioc_dir = settings.scan.ioc_dir.clone();
             let interval = settings.scan.rules_reload_interval_secs;
             tokio::spawn(async move {
-                rules_hot_reload_task(rules_dir, interval).await;
+                rules_hot_reload_task(rules_dir, ioc_dir, interval).await;
             });
             tracing::info!(interval_secs = interval, "YARA rules hot-reload enabled");
         }
@@ -525,7 +526,7 @@ async fn main() -> Result<()> {
 ///
 /// Monitors the rules directory for changes and reloads rules when needed.
 /// On compilation failure the old engine is preserved unchanged.
-async fn rules_hot_reload_task(rules_dir: PathBuf, interval_secs: u64) {
+async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_secs: u64) {
     let mut last_modified = get_latest_modified(&rules_dir);
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
 
@@ -538,7 +539,7 @@ async fn rules_hot_reload_task(rules_dir: PathBuf, interval_secs: u64) {
                 dir = %rules_dir.display(),
                 "YARA rules changed, reloading"
             );
-            match zephyr_scan::pipeline::rules::reload_global(&rules_dir) {
+            match zephyr_scan::pipeline::rules::reload_global(&rules_dir, &ioc_dir) {
                 Ok(count) => {
                     tracing::info!(rules = count, "YARA rules hot-reloaded");
                     last_modified = current_modified;

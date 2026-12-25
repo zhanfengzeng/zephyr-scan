@@ -16,21 +16,21 @@ zephyr-scan/
 │   │   ├── feedback.rs           # 6 FP/FN feedback loop + label parse tests
 │   │   ├── cdr.rs                # 21 CDR reconstruction tests
 │   │   ├── heuristic.rs          # 17 heuristic analysis tests
-│   │   ├── ioc.rs                # 7 IOC hash matching tests
+│   │   ├── ioc.rs                # 8 IOC hash matching tests
 │   │   ├── binary.rs             # 18 binary format detection tests
 │   │   ├── unpack.rs             # 7 archive extraction tests
 │   │   ├── vba.rs                # 22 VBA macro detection tests
-│   │   ├── pdf.rs                # 16 PDF detection tests
+│   │   ├── pdf.rs                # 19 PDF detection tests
 │   │   ├── archive_heuristic.rs  # 8 archive anomaly tests
 │   │   ├── binary_heuristic.rs   # 5 PE/ELF structural tests
 │   │   ├── llm.rs                # 11 LLM analyzer tests
 │   │   ├── model_dist.rs         # 9 verified model distribution tests
 │   │   ├── sandbox.rs            # 25 sandbox analyzer tests
-│   │   └── mod.rs                # 27 pipeline orchestration + engine parse tests
+│   │   └── mod.rs                # 30 pipeline orchestration + engine parse tests
 │   ├── acl.rs                   # 20 ACL + constant-time compare tests
 │   ├── rbac.rs                  # 17 role and permission tests
 │   ├── tenant.rs                # 17 tenant isolation tests
-│   ├── config/mod.rs             # 42 config loading tests
+│   ├── config/mod.rs             # 43 config loading tests
 │   ├── cache/mod.rs              # 13 multi-level cache tests
 │   ├── util/
 │   │   ├── logger.rs            # 6 logging tests
@@ -319,18 +319,18 @@ assertions, so the bound now fails the build rather than a test.
 | `feedback.rs` | 6 | FP/FN feedback recording, label counters, empty summary well-formed, zero-limit boundary, label string round-trip, unknown label rejected |
 | `cdr.rs` | 21 | Markup disarm (script, DOCTYPE/ENTITY, event handlers, js URLs, stylesheet PI), JSON round-trip, PDF offset-preserving neutralisation, ZIP/OOXML macro and malicious-entry dropping, benign input delivered unchanged, re-scan gate declining a surviving threat, switch off, oversized/empty/unsupported boundaries, byte-helper edges |
 | `heuristic.rs` | 17 | Nesting depth, node count, entropy, field length, control chars, encoded content, switch control, declared-encoding exemption (HL7 ED `^Base64^`, JSON Attachment.data) incl. name-alone boundary and short-attachment boundary |
-| `ioc.rs` | 7 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
+| `ioc.rs` | 8 | IOC hash blocklist loading, digest matching, unlisted payload, switch, empty input, digest lengths |
 | `binary.rs` | 18 | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | `unpack.rs` | 7 | ZIP/TAR/GZIP/7z extraction, entry limits, bomb guard |
 | `vba.rs` | 22 | Office macro / VBA detection, MS-OVBA decompression, file-system API (dropper) detection incl. single-API false-positive guard and inclusive threshold |
-| `pdf.rs` | 16 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
+| `pdf.rs` | 19 | PDF JS / embedded file detection, FlateDecode stream recovery, incremental updates |
 | `archive_heuristic.rs` | 8 | 7z/RAR structural anomaly detection |
 | `binary_heuristic.rs` | 5 | PE/ELF structural analysis, packing, suspicious imports |
 | `llm.rs` | 11 | UTF-8-safe truncation at char boundaries, verdict parsing with and without a reason, analyzer construction from defaults, unknown-verdict rejection, prompt-injection tripwire (markers detected, benign text clean), delimiter neutralisation (payload cannot break out of the data block), reason cap + control-char stripping, untrusted-content contract appended in all prompt modes |
 | `model_dist.rs` | 9 | Signed bundle verifies; tampered digest / wrong signature / unsigned / no-model / empty rejections; replay against the persisted watermark (incl. allow_downgrade switch); unloadable model rejected without touching the install dir; safe defaults |
 | `sandbox.rs` | 25 | Pluggable sandbox analyzer, Cuckoo backend, poller, cache writeback |
-| `mod.rs` | 27 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting, engine-name round-trip and unknown-value rejection (feedback persistence storage form) |
-| `config/mod.rs` | 42 | Defaults, threshold validation, feedback-persistence switch representable, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
+| `mod.rs` | 30 | Pipeline orchestration, unpack depth, entry path prefixing, clean does not block, error reporting, engine-name round-trip and unknown-value rejection (feedback persistence storage form) |
+| `config/mod.rs` | 43 | Defaults, threshold validation, feedback-persistence switch representable, missing file fallback, include, precedence, AI engineering knob defaults and disabled values, CDR/SIEM/SLO/RBAC/tenancy/rules_dist off-by-default, SIEM address and SLO rate/window validation, tenant policy coherence, empty RBAC key rejection, rolling-upgrade defaults and zero values, rule-distribution interval/limit/URL validation, plain-http-without-signature rejection, require-signature-without-key rejection, disabled section not validated, missing-include detection (present/absent/mixed/no-path/malformed) |
 | `acl.rs` | 20 | IP allow/deny lists, denylist precedence, API key checks, constant-time comparison incl. shared-prefix and length-mismatch cases |
 | `rbac.rs` | 17 | Role/permission matrix per role, key authentication, unknown/missing key denial, disabled switch, anonymous least-privilege, key tenant binding, route→permission mapping, unknown-route fail-closed default |
 | `tenant.rs` | 17 | Key/header/default resolution, untrusted header ignored, key binding beats header, disabled switch, malformed tenant id rejection, unknown tenant gets default policy, override application, base config not mutated, CDR cannot be widened, kill switch, threshold validation |

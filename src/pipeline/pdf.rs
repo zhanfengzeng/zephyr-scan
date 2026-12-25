@@ -61,6 +61,18 @@ pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
     // content that only the final cross-reference table exposes).
     check_incremental_updates(&content, &mut findings);
 
+    // Object streams (ObjStm): compressed object containers that hide the
+    // real object graph from naive pattern matching, and chained filter
+    // arrays (multiple decoders). Either alone is legitimate; BOTH together
+    // is the classic layout of content that does not want to be read. This
+    // is the implementation of the long-documented-but-missing
+    // `pdf.suspicious_stream` check.
+    if cfg.pdf_decompress_streams {
+        if let Some(finding) = check_object_streams(&content) {
+            findings.push(finding);
+        }
+    }
+
     // Deep parsing: decompress FlateDecode streams and re-run the content
     // checks on each decompressed view. Deduplicated by the caller's dedup
     // pass would collapse duplicates, but we keep distinct findings here.
@@ -225,7 +237,6 @@ fn scan_compressed_streams(body: &[u8], cfg: &ScanConfig, findings: &mut Vec<Fin
     }
 
     let mut budget = cfg.pdf_max_decompressed_bytes;
-    let mut decompressed_any = false;
 
     for stream in iter_flatedecode_streams(body) {
         if budget == 0 {
@@ -239,25 +250,47 @@ fn scan_compressed_streams(body: &[u8], cfg: &ScanConfig, findings: &mut Vec<Fin
             continue; // Malformed/empty stream — not a threat by itself.
         }
         budget = budget.saturating_sub(out.len());
-        decompressed_any = true;
 
         let text = String::from_utf8_lossy(&out);
         check_javascript(&text, findings);
         check_embedded_files(&text, findings);
         check_launch_actions(&text, findings);
     }
+}
 
-    // If content was hidden inside compressed streams, note it once so the
-    // report makes the compressed-stream inspection explicit.
-    if decompressed_any {
-        // Only meaningful if a threat was found inside; a stream with no
-        // indicators stays quiet (no false positive from mere compression).
-        let has_stream_finding = findings
-            .iter()
-            .any(|f| f.rule_id.starts_with("pdf.") && f.rule_id != "pdf.incremental_update");
-        if !has_stream_finding {
-            // Nothing malicious found inside any stream — no extra finding.
-        }
+/// Detect object streams carrying chained filters.
+///
+/// `/Type /ObjStm` packs numbered objects into one compressed stream (so the
+/// dictionary text that pattern checks look for is inside the stream, not in
+/// the file body); a `/Filter [ ... ]` array chains decoders so a single
+/// FlateDecode pass does not reveal the content. The combination is worth a
+/// warning even when nothing else matched: inspection has to work harder for
+/// this document, and so should any downstream consumer.
+fn check_object_streams(content: &str) -> Option<Finding> {
+    let has_objstm = content.contains("/ObjStm");
+    // A filter array: `/Filter [/FlateDecode /ASCIIHexDecode]` or with
+    // whitespace variants.
+    let filter_array = {
+        // Byte-window search: the lossy-UTF8 content can carry multi-byte
+        // replacement characters, and str slicing at an arbitrary offset
+        // panics when it lands mid-character (found by the compressed-stream
+        // tests). /Filter and [ are ASCII, so bytes are the right domain.
+        let bytes = content.as_bytes();
+        let idx = bytes
+            .windows(b"/Filter".len())
+            .position(|w| w == b"/Filter")?;
+        let end = (idx + 80).min(bytes.len());
+        bytes[idx..end].contains(&b'[')
+    };
+    if has_objstm && filter_array {
+        Some(Finding::new(
+            Engine::Rule,
+            "pdf.suspicious_stream",
+            Severity::Warn,
+            "object stream with a chained filter array (compressed object graph; content deliberately opaque)",
+        ))
+    } else {
+        None
     }
 }
 
@@ -332,6 +365,51 @@ mod tests {
 
     fn cfg() -> ScanConfig {
         ScanConfig::default()
+    }
+
+    /// Positive (U1): an object stream with a chained filter array raises
+    /// pdf.suspicious_stream — the check documented in the module table but
+    /// never implemented until now.
+    #[test]
+    fn object_stream_with_filter_array_is_flagged() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter [/FlateDecode /ASCIIHexDecode] /Length 10 >>\nstream\n0123456789\nendstream\nendobj\n%%EOF";
+        let findings = analyze(pdf, &cfg());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "pdf.suspicious_stream"),
+            "expected pdf.suspicious_stream, got {findings:?}"
+        );
+    }
+
+    /// Negative (U1): an object stream with a SINGLE filter, and a plain
+    /// filter array without an object stream, both stay quiet — either alone
+    /// is a normal PDF construct.
+    #[test]
+    fn single_filter_or_plain_stream_stays_quiet() {
+        let single = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length 10 >>\nstream\n0123456789\nendstream\n%%EOF";
+        assert!(analyze(single, &cfg())
+            .iter()
+            .all(|f| f.rule_id != "pdf.suspicious_stream"));
+
+        let plain_array = b"%PDF-1.7\n1 0 obj\n<< /Filter [/FlateDecode /ASCIIHexDecode] /Length 10 >>\nstream\n0123456789\nendstream\n%%EOF";
+        assert!(analyze(plain_array, &cfg())
+            .iter()
+            .all(|f| f.rule_id != "pdf.suspicious_stream"));
+    }
+
+    /// Switch: the check rides pdf_decompress_streams (deep-inspection
+    /// toggle), consistent with the rest of the stream checks.
+    #[test]
+    fn suspicious_stream_respects_the_switch() {
+        let c = ScanConfig {
+            pdf_decompress_streams: false,
+            ..Default::default()
+        };
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter [/FlateDecode] /Length 4 >>\nstream\nabcd\nendstream\n%%EOF";
+        assert!(analyze(pdf, &c)
+            .iter()
+            .all(|f| f.rule_id != "pdf.suspicious_stream"));
     }
 
     #[test]

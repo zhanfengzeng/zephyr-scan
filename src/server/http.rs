@@ -408,6 +408,8 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     let (reloads_applied, reloads_rejected) = crate::util::lifecycle::global().reload_counts();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "policy_version": scan.policy_version,
+        "policy_generation": crate::cache::policy_generation(),
         "rules_enabled": scan.rules_enabled,
         "ai_enabled": scan.ai_enabled,
         "ai_model_version": pipeline::analyzer::MODEL_VERSION,
@@ -1252,8 +1254,9 @@ pub fn status_for(report: &ScanReport) -> StatusCode {
 /// an update must never weaken existing protection.
 async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
     let dir = state.settings().scan.rules_dir.clone();
+    let ioc_dir = state.settings().scan.ioc_dir.clone();
 
-    match pipeline::rules::reload_global(&dir) {
+    match pipeline::rules::reload_global(&dir, &ioc_dir) {
         Ok(count) => {
             tracing::info!(rules = count, dir = %dir.display(), "rule engine hot-reloaded");
             (

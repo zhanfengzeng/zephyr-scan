@@ -100,7 +100,7 @@ Detects binary formats by magic bytes and routes to the appropriate analysis pat
 | XML / HL7 / JSON / text | Structured path (parse → AI → heuristic) |
 | PE / ELF / Mach-O | Binary heuristics → rule matching |
 | ZIP / TAR / GZIP / 7z | Unpack → recursive scan |
-| 7z / RAR | Unpack (7z) or reject (RAR) → archive heuristics |
+| 7z / RAR | Structure heuristics, then unpack (7z) or reject (RAR, fail-closed) |
 | OLE (legacy Office) | VBA macro detection → rule matching |
 | PDF | PDF threat detection → rule matching |
 
@@ -930,3 +930,27 @@ Cache keys are `{prefix}:scan:{sha256(body)}`, and the full SHA-256 is stored al
 ## Testing
 
 For the complete testing documentation, see [docs/testing.md](testing.md). Covers unit tests, integration tests, test sample descriptions, and test authoring guidelines.
+
+
+## Accepted Limitations (reviewed 2026-12-26)
+
+Decisions taken after the U5/U6 review, recorded so they are re-evaluated
+deliberately rather than rediscovered:
+
+1. **ICAPS / outbound & inter-node mTLS (U5)**: the ICAP listener stays
+   plaintext by design; TLS for it is terminated in a sidecar (the documented
+   deployment convention). Outbound LLM/sandbox connections and node-to-node
+   rule-distribution traffic rely on network-level isolation plus the
+   bundle-signing scheme, not mutual TLS. Revisit when a deployment needs
+   zero-trust segmentation.
+2. **CDR action ladder (U6)**: CDR remains Sanitized/Declined. The full
+   ladder (convert-to-text, quarantine tiers, Office/OLE sanitisation
+   policies) needs product decisions about what a "sanitized" Office document
+   is allowed to keep; the current binary answer is honest and safe. The
+   re-scan gate intentionally uses the fast path (no L3): the gate must be
+   deterministic, and L3 on reconstructed output would send rebuilt bytes to
+   an external service — a decision an operator should make explicitly, not
+   one CDR should make implicitly.
+3. **ICAP tenant identity (carried from R8)**: ICAP connections attribute to
+   the default tenant; per-connection tenant identity needs an authenticated
+   mapping the protocol does not carry natively.
