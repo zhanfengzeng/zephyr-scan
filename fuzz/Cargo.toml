@@ -1,0 +1,32 @@
+[package]
+name = "zephyr-scan-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+
+[dependencies.zephyr-scan]
+path = ".."
+
+[[bin]]
+name = "scan_payload"
+path = "fuzz_targets/scan_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unpack_archives"
+path = "fuzz_targets/unpack_archives.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

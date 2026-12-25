@@ -33,3 +33,9 @@ Thumbs.db
 
 # Signatures repository (separate git repo)
 /zephyr-scan-signatures/
+
+# cargo-fuzz artifacts and grown corpora (crash reproducers move to tests/)
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/coverage/
+fuzz/target/

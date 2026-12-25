@@ -1,0 +1,53 @@
+name: fuzz
+
+# Continuous fuzzing of the scan pipeline and the archive unpack layer.
+# The engine parses untrusted documents for a living; "never panics on any
+# byte sequence" is a contract, and libFuzzer is how it stays true between
+# releases. Runs on a schedule (not per-push: a fuzz minute costs more than
+# a build minute and regressions here are not release-blocking discoveries).
+#
+# A crash artifact is uploaded for every failure; the reproducer goes into
+# tests/test_samples/ as a regression fixture and the no-panic baseline in
+# tests/test_robustness.rs grows a case for it.
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+  workflow_dispatch: {} # manual trigger
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [scan_payload, unpack_archives]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Run fuzz target
+        run: |
+          # 10 minutes per target per run: enough to re-explore the corpus
+          # weekly, cheap enough to keep the job green in the queue.
+          cargo fuzz run ${{ matrix.target }} \
+            -- -max_total_time=600 -rss_limit_mb=4096 -timeout=10
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/
+            fuzz/corpus/
+          if-no-files-found: ignore
