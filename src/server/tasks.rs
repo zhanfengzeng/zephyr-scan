@@ -345,6 +345,7 @@ pub async fn scan_one(
     content_type: Option<String>,
     mode: ScanMode,
 ) -> Result<ScanReport, String> {
+    let body_size = body.len();
     let payload_hash = crate::cache::hash_payload(&body);
     let key = crate::cache::key_for_tenant(&state.settings().cache.key_prefix, tenant, &body);
 
@@ -358,7 +359,7 @@ pub async fn scan_one(
                     crate::server::ScanContext {
                         source: Source::Http,
                         content_type: content_type.as_deref(),
-                        body_size: body.len(),
+                        body_size,
                         cache_hit: true,
                         payload_hash: &payload_hash,
                         tenant,
@@ -370,11 +371,8 @@ pub async fn scan_one(
         }
     }
 
-    let scan_req = ScanRequest::new(
-        Source::Http,
-        content_type.clone(),
-        Bytes::from(body.clone()),
-    );
+    // One copy into the request; size was captured before the move.
+    let scan_req = ScanRequest::new(Source::Http, content_type.clone(), Bytes::from(body));
     let settings = state.settings();
     let report = match mode {
         ScanMode::Deep if settings.llm.enabled || settings.sandbox.enabled => {
@@ -394,7 +392,7 @@ pub async fn scan_one(
             crate::server::ScanContext {
                 source: Source::Http,
                 content_type: content_type.as_deref(),
-                body_size: body.len(),
+                body_size,
                 cache_hit: false,
                 payload_hash: &payload_hash,
                 tenant,

@@ -308,6 +308,16 @@ stream_window_kb = 64
 #   Note:    When disabled, all scans use full-file mode
 stream_early_verdict = true
 
+# Early-verdict scan cap
+#   Type:    Integer (bytes)
+#   Default: 1048576 (1 MiB)
+#   Meaning: The streaming early attempt scans at most this many bytes of
+#            the arrived buffer. "Early" means the head of the stream —
+#            where malicious headers and fast threats live; scanning the
+#            whole arrived buffer made the attempt a second full scan. The
+#            final scan stays authoritative over every byte.
+stream_early_max_bytes = 1048576
+
 # Per-request deadline
 #   Type:    Integer
 #   Unit:    Milliseconds

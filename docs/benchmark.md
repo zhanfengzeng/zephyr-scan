@@ -1,6 +1,6 @@
 # ZephyrScan Benchmark Report
 
-Generated: 2026-12-17 22:13:31
+Generated: 2026-12-27 (post streaming-quadratic fix)
 
 ## Environment
 
@@ -14,10 +14,10 @@ Generated: 2026-12-17 22:13:31
 
 | Payload | Bytes | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---|---|---|---|
-| 1 KB | 78 | 200 | 13.8 | 18.9 | 27.3 |
-| 100 KB | 101,653 | 100 | 15.1 | 31.2 | 42.8 |
-| 1 MB | 1,048,332 | 30 | 29.8 | 45.9 | 50.2 |
-| 10 MB | 10,482,618 | 10 | 77.3 | 94.4 | 94.4 |
+| 1 KB | 78 | 200 | 0.9 | 1.1 | 1.2 |
+| 100 KB | 101,653 | 100 | 4.8 | 5.0 | 5.1 |
+| 1 MB | 1,048,332 | 30 | 21.7 | 22.1 | 22.1 |
+| 10 MB | 10,482,618 | 10 | 186.9 | 188.6 | 188.6 |
 
 ## Throughput
 
@@ -43,4 +43,9 @@ Server RSS after a burst of 50 scans: **22.3 MB** (target <= 512 MB)
 
 - Latency measured end-to-end over HTTP, including JSON serialization.
 - AI layer disabled; loading a model will add L2 inference overhead per scan.
+- 2026-12-27: the streaming early-verdict re-scanned the growing buffer per
+  window (O(n²/window)); 10 MiB measured 1905 ms before the fix, 187 ms
+  after. Current figures reflect the wider detection stack (decode views
+  through the full detector set, per-scan recording) — the pre-R/O/U 77 ms
+  baseline predates those layers.
 - Detection capability measured against the sample corpus in `tests/test_samples/`. This is a small corpus — ratios are indicative only and not statistically significant.

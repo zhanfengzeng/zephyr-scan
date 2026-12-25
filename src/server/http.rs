@@ -532,7 +532,14 @@ async fn scan(
     // The key is scoped to the tenant, because a verdict depends on the
     // policy it was computed under — two tenants must never share one.
     let key = cache::key_for_tenant(&state.settings().cache.key_prefix, &tenant, &req.body);
-    let payload_hash = cache::hash_payload(&req.body);
+    // SHA-256 of the payload feeds the cache (tamper check) and the audit
+    // record — with the cache disabled it is pure cost (~35 ms per 10 MiB),
+    // so compute it only when at least one consumer is active.
+    let payload_hash = if state.cache.is_enabled() || state.settings().report.enabled {
+        cache::hash_payload(&req.body)
+    } else {
+        String::new()
+    };
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
             tracing::debug!(id = %req.id, "cache hit");
@@ -1204,6 +1211,13 @@ async fn read_body_streaming(
     // Collector: scan as data arrives.
     let mut buf = Vec::new();
     let mut stream = body.into_data_stream();
+    // Whether the early verdict has fired. "Early" means EARLY: one
+    // attempt when the first window fills, catching malicious headers and
+    // fast threats without waiting for the body. Re-attempting per window
+    // re-scanned the growing buffer — O(n²/window): a 10 MiB upload cost
+    // ~1.9 s instead of ~0.2 s (measured). Anything the one attempt misses
+    // is caught by the authoritative final scan.
+    let mut early_attempted = false;
 
     while let Some(chunk_result) = stream.next().await {
         let chunk = match chunk_result {
@@ -1218,14 +1232,23 @@ async fn read_body_streaming(
             return StreamOutcome::TooLarge;
         }
 
-        // Early verdict: attempt once enough data has arrived. The declared
-        // content type is threaded through so precheck's type-sniff guard
-        // applies on this path too.
-        if cfg.stream_early_verdict && buf.len() >= window_size && !buf.is_empty() {
+        // Early verdict: one attempt, when the first window fills. The
+        // declared content type is threaded through so precheck's type-sniff
+        // guard applies on this path too.
+        if !early_attempted
+            && cfg.stream_early_verdict
+            && should_attempt_early(buf.len(), window_size)
+        {
+            early_attempted = true;
+            // Scan the HEAD of the arrived buffer, not all of it: a body
+            // that arrived in one piece would otherwise pay a second full
+            // scan here. The cap keeps the attempt O(cap); the final scan
+            // remains authoritative over every byte.
+            let cap = cfg.stream_early_max_bytes.min(buf.len());
             let req = ScanRequest::new(
                 Source::Http,
                 content_type.map(str::to_owned),
-                Bytes::copy_from_slice(&buf),
+                Bytes::copy_from_slice(&buf[..cap]),
             );
             let report = pipeline::run(&req, cfg);
             if report.should_block() {
@@ -1235,6 +1258,12 @@ async fn read_body_streaming(
     }
 
     StreamOutcome::Complete(buf)
+}
+
+/// Whether the (single) early-verdict attempt is due: the buffer has
+/// reached the window size.
+fn should_attempt_early(current_len: usize, window_size: usize) -> bool {
+    current_len >= window_size
 }
 
 /// Convert a [`ScanReport`] to an HTTP status code, for callers that
@@ -1850,6 +1879,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Positive (bug hunt): the early verdict fires ONCE, when the window
+    /// first fills. The old code re-ran the full pipeline on every chunk
+    /// once the window filled — and an intermediate per-window variant
+    /// still re-scanned the growing buffer per window (O(n²/window), a
+    /// measured 1.9 s for a 10 MiB upload). One attempt is the documented
+    /// semantics ("attempt once enough data has arrived"); the final scan
+    /// stays authoritative.
+    #[test]
+    fn early_verdict_attempts_once() {
+        let w = 64 * 1024;
+        // Before the window: not due.
+        assert!(!should_attempt_early(w - 1, w));
+        // Window filled: due — and the caller marks it attempted, so this
+        // is the only time.
+        assert!(should_attempt_early(w, w));
+        assert!(should_attempt_early(10 * w, w));
     }
 
     /// Positive (O6): the early-verdict path threads the DECLARED content

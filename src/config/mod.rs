@@ -364,6 +364,13 @@ pub struct ScanConfig {
     /// prefixes are suppressed (downgraded to Info) so a known false positive
     /// does not block. Exact prefix match against `finding.rule_id`.
     pub exception_rule_prefixes: Vec<String>,
+    /// Early-verdict scan cap: the streaming early attempt scans at most
+    /// this many bytes of the arrived buffer (`scan.stream_early_max_bytes`).
+    /// "Early" means the head of the stream — where malicious headers and
+    /// fast threats live; scanning the whole arrived buffer made the
+    /// attempt a second full scan. The final scan stays authoritative over
+    /// every byte.
+    pub stream_early_max_bytes: usize,
     /// Policy version label (U3): recorded in status output and folded into
     /// the ICAP ISTag so proxy-side caches invalidate when policy changes.
     /// Free-form (e.g. "2026.12-3"); paired with the internal generation
@@ -504,6 +511,7 @@ impl Default for ScanConfig {
             max_request_bytes: 128 * 1024 * 1024,
             ai_max_windows: 2048,
             policy_version: "1".to_string(),
+            stream_early_max_bytes: 1024 * 1024,
             block_threshold: 0.8,
             suspect_threshold: 0.3,
             shadow_mode: false,
