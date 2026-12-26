@@ -9,8 +9,9 @@
 
 [advisories]
 # RUSTSEC advisories are hard failures. An ignore must carry a justification,
-# an expiry date, and a remediation path — an expired ignore turns red in CI
-# on purpose, so the list is revisited rather than rotting silently.
+# an expiry date, and a remediation path. There is no automated date check
+# today: the list is reviewed at least quarterly (tracked in SECURITY.md),
+# and the expiry dates below are the review contract.
 version = 2
 yanked = "deny"
 

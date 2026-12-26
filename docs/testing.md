@@ -70,10 +70,10 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Measured totals (executed 2026-12-24, `cargo test -j1 -- --test-threads=2`,
-with `RUSTFLAGS=-D warnings` so the run also proves the build is warning-free):**
-unit (lib) tests = 605; integration tests = 34 + 15 + 8 + 7 + 11 + 7 + 9 + 12 = 103;
-**708 passing, 0 failed**.
+**Current totals: 675 tests passing / 0 failed** (lib + integration,
+`--all-features`, commit `886be7d`). This is the number the README's
+Measured Results table carries; per-file counts below stay for navigation.
+Batch history moved to the appendix at the end of this file.
 
 > 31 tests were added after that run (feedback persistence switch ×4 in
 > `http.rs`, label/engine parse round-trips ×4, config switch ×1, an

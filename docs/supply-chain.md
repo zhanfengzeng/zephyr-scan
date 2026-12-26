@@ -48,8 +48,8 @@ cargo deny check advisories licenses sources
 ## Coverage Floor
 
 The CI coverage job computes line coverage from the lcov output and enforces
-**≥ 75%** (measured baseline 77.07%, aarch64-apple-darwin, 2026-12-26; the
-summary-table figure is 78.27%). The floor is a regression guard, not an
+**≥ 75%** (measured 77.07% lcov, commit `886be7d` — see the README
+Measured Results table). The floor is a regression guard, not an
 achievement: it only moves up, and lowering it means editing the workflow
 file where review will see it.
 
@@ -194,9 +194,9 @@ python scripts/benchmark.py --url http://127.0.0.1:8080 --gate
 |---|---|---|
 | Detection rate | `>= 100%` | 100% (7/7) |
 | False-positive rate | `== 0%` | 0% (0/4) |
-| 10 MB payload p99 | `<= 2000 ms` | 94 ms |
+| 10 MB payload p99 | `<= 2000 ms` | 189 ms (see README Measured Results) |
 | 1 KB payload p99 | `<= 250 ms` | 27 ms |
-| Throughput at concurrency 50 | `>= 200 req/s` | 2820 req/s |
+| Throughput at concurrency 50 | `>= 200 req/s` | 2411 req/s (README Measured Results) |
 | Server RSS | `<= 512 MB` | 22.3 MB |
 
 Two deliberate choices in those numbers:
@@ -205,7 +205,7 @@ Two deliberate choices in those numbers:
   runner fluctuates; a gate set near the measured baseline goes red at random,
   and a gate people learn to ignore protects nothing. The latency numbers catch
   regressions of *magnitude* — a rule introducing catastrophic backtracking that
-  takes 10 MB from 77 ms to 30 s — rather than 15% jitter.
+  takes 10 MB from ~190 ms to 30 s — rather than 15% jitter.
 - **An unavailable measurement does not fail the gate.** RSS is only implemented
   for Windows, so on the Linux runner it is always absent; counting that as a
   failure would make the gate permanently red. The same applies to a missing

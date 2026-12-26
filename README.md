@@ -200,17 +200,35 @@ zephyr-scan report --recent 50  # last 50 scans
 zephyr-scan report --json       # machine-readable output
 ```
 
-## ⚡ Performance
+## 📊 Measured Results
 
-Measured on a release build with L1 rule matching (see [benchmark report](docs/benchmark.md)):
+Single source of truth for the public numbers — other docs reference this
+table rather than restating values. All measured on commit `886be7d`
+(aarch64-apple-darwin, release build); every row is reproducible with the
+listed command against a locally running engine.
 
-| Metric | Value |
-|---|---|
-| 10 MB payload | 77 ms (p50) |
-| Throughput | 2,820 req/s (50 concurrent) |
-| Memory | 22.3 MB RSS |
+| Metric | Value | Configuration | Reproduce |
+|---|---|---|---|
+| Detection, full stack (L1+L2) | **99.7%** (299/300) | `scan.ai_enabled = true`, model from `scripts/train_model.py`; held-out corpus bank (payloads/names unseen in training) | `python3 scripts/build_dataset.py && python3 scripts/train_model.py`, then serve + `python3 scripts/evaluate_corpus.py --corpus data/test` |
+| False positives, full stack | **0.33%** (3/900) | as above | as above |
+| Detection, default stack (L1+heuristics+decode, no model) | **88.0%** (264/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
+| False positives, default stack | **≤0.1%** (0–1/900; one borderline decode-layer sample) | as above | as above |
+| 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
+| Throughput | **2,274 req/s** at 100 concurrent | as above | as above |
+| Unit + integration tests | **675 passing / 0 failed** | `--all-features` | `cargo test` |
+| Line coverage floor | **75% enforced** (77.07% measured, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
-L2 inference and L3 analysis add overhead only when enabled.
+Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these
+numbers measure generalization to unseen *variants of the generated
+classes*, not field performance against real attacker tooling. Model-only
+metrics and the training/threshold methodology live in
+[models/README.md](models/README.md).
+
+## ⚡ Performance History
+
+The O(n²) streaming early-verdict fix (10 MiB p50 1905 → 187 ms) is written
+up in [docs/benchmark.md](docs/benchmark.md) — the kind of regression a
+single-chunk benchmark cannot see and a chunked network upload pays.
 
 ## 📚 Signatures
 

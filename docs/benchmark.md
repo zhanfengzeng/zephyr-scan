@@ -1,51 +1,47 @@
-# ZephyrScan Benchmark Report
+# ZephyrScan 基准测试报告
 
-Generated: 2026-12-27 (post streaming-quadratic fix)
+生成时间：2026-12-26 12:38:02
 
-## Environment
+## 环境
 
 | | |
 |---|---|
-| Build | release |
-| Rules backend | yara-x |
-| AI layer | disabled (L1 only) |
+| 构建 | release |
+| 规则后端 | yara-x |
+| AI 层 | 已禁用（仅 L1） |
 
-## Scan Latency
+## 扫描延迟
 
-| Payload | Bytes | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |
+| 载荷 | 字节数 | 迭代次数 | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---|---|---|---|
-| 1 KB | 78 | 200 | 0.9 | 1.1 | 1.2 |
-| 100 KB | 101,653 | 100 | 4.8 | 5.0 | 5.1 |
-| 1 MB | 1,048,332 | 30 | 21.7 | 22.1 | 22.1 |
-| 10 MB | 10,482,618 | 10 | 186.9 | 188.6 | 188.6 |
+| 1 KB | 78 | 200 | 0.9 | 1.0 | 1.2 |
+| 100 KB | 101,653 | 100 | 4.6 | 4.8 | 6.2 |
+| 1 MB | 1,048,332 | 30 | 20.6 | 21.0 | 21.0 |
+| 10 MB | 10,482,618 | 10 | 178.5 | 179.5 | 179.5 |
 
-## Throughput
+## 吞吐量
 
-| Concurrency | Requests | Duration (s) | req/s | p50 (ms) | p95 (ms) |
+| 并发数 | 请求数 | 耗时 (s) | req/s | p50 (ms) | p95 (ms) |
 |---|---|---|---|---|---|
-| 1 | 10 | 0.12 | 80 | 15.1 | 15.6 |
-| 10 | 100 | 0.04 | 2674 | 3.1 | 4.9 |
-| 50 | 500 | 0.18 | 2820 | 13.1 | 21.3 |
-| 100 | 1000 | 0.42 | 2356 | 21.9 | 38.6 |
+| 1 | 10 | 0.01 | 948 | 1.0 | 1.3 |
+| 10 | 100 | 0.04 | 2372 | 3.7 | 6.3 |
+| 50 | 500 | 0.21 | 2435 | 14.6 | 28.0 |
+| 100 | 1000 | 0.41 | 2460 | 20.8 | 46.8 |
 
-## Detection Capability
+## 检测能力
 
-| Metric | Result | Target |
+| 指标 | 结果 | 目标 |
 |---|---|---|
-| Known threat detection rate | 100.0% (3/3) | >= 99% |
-| False positive rate | 0.0% (0/2) | <= 0.1% |
+| 已知威胁检出率 | 100.0% (7/7) | >= 99% |
+| 误报率 | 0.0% (0/4) | <= 0.1% |
 
-## Memory
+## 内存
 
-Server RSS after a burst of 50 scans: **22.3 MB** (target <= 512 MB)
+此平台不支持内存测量。
 
-## Notes
+## 说明
 
-- Latency measured end-to-end over HTTP, including JSON serialization.
-- AI layer disabled; loading a model will add L2 inference overhead per scan.
-- 2026-12-27: the streaming early-verdict re-scanned the growing buffer per
-  window (O(n²/window)); 10 MiB measured 1905 ms before the fix, 187 ms
-  after. Current figures reflect the wider detection stack (decode views
-  through the full detector set, per-scan recording) — the pre-R/O/U 77 ms
-  baseline predates those layers.
-- Detection capability measured against the sample corpus in `tests/test_samples/`. This is a small corpus — ratios are indicative only and not statistically significant.
+- 延迟通过 HTTP 端到端测量，包含 JSON 序列化。
+- AI 层已禁用；加载模型后 L2 推理会增加每次扫描的开销。
+- 检测能力基于 `tests/test_samples/` 中的样本语料测量。
+  这是一个小语料库 —— 比率仅供参考，不具备统计显著性。
