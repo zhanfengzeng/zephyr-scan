@@ -76,6 +76,13 @@ are optional.
 
 ## 🏗️ Architecture
 
+![Architecture](docs/engineering/architecture.svg)
+
+**Engineering notes** (self-contained, reproducible):
+[the 10× latency regression your benchmark cannot see](docs/engineering/streaming-early-verdict-quadratic.md) ·
+[why verdict orchestration beats detection-rate math](docs/engineering/verdict-orchestration-over-detection.md) ·
+[signed distribution's three properties](docs/engineering/signed-distribution-three-properties.md)
+
 ```mermaid
 flowchart TB
     subgraph C["🌐 Clients"]

@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="460" viewBox="0 0 880 460" font-family="ui-monospace, Menlo, monospace">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.4; rx: 6; }
+    .lanes { fill: #eef2f6; stroke: #c6d0da; stroke-width: 1; }
+    .title { font-size: 15px; font-weight: 700; fill: #1f2328; }
+    .sub { font-size: 11px; fill: #57606a; }
+    .node { font-size: 12.5px; font-weight: 600; fill: #1f2328; }
+    .small { font-size: 10px; fill: #57606a; }
+    .flow { stroke: #57606a; stroke-width: 1.6; fill: none; marker-end: url(#arr); }
+    .dash { stroke: #95a1ad; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#arr); }
+  </style>
+
+  <text x="20" y="30" class="title">ZephyrScan — gateway content-security engine</text>
+
+  <!-- ingress -->
+  <rect x="20" y="52" width="180" height="120" class="box" rx="6"/>
+  <text x="34" y="74" class="node">Ingress</text>
+  <text x="34" y="94" class="small">ICAP :1344 (plaintext, sidecar TLS)</text>
+  <text x="34" y="110" class="small">HTTP :8080 (TLS/mTLS optional)</text>
+  <text x="34" y="126" class="small">streaming + early verdict (1 attempt,</text>
+  <text x="34" y="140" class="small">head-capped 1 MiB)</text>
+  <text x="34" y="156" class="small">fail-closed: stage errors block</text>
+
+  <!-- pipeline -->
+  <rect x="240" y="52" width="380" height="300" class="lanes" rx="6"/>
+  <text x="254" y="74" class="node">Scan pipeline (one request-scoped budget)</text>
+
+  <rect x="258" y="86" width="344" height="40" class="box" rx="4"/>
+  <text x="270" y="103" class="small">precheck (size / sniff / DTD guard) → parse (XML·HL7·JSON, capped)</text>
+  <text x="270" y="117" class="small">binary path: PE/ELF·archives(ZIP/TAR/GZ/7z)·VBA·PDF — RAR rejected</text>
+
+  <rect x="258" y="138" width="164" height="58" class="box" rx="4"/>
+  <text x="270" y="156" class="node">L1 rules</text>
+  <text x="270" y="171" class="small">YARA (hot-reload, timeout)</text>
+  <text x="270" y="184" class="small">IOC hashes</text>
+
+  <rect x="438" y="138" width="164" height="58" class="box" rx="4"/>
+  <text x="450" y="156" class="node">L1.5 heuristics</text>
+  <text x="450" y="171" class="small">entropy·structure</text>
+  <text x="450" y="184" class="small">declared-attachment exempt</text>
+
+  <rect x="258" y="206" width="164" height="58" class="box" rx="4"/>
+  <text x="270" y="224" class="node">Decode views</text>
+  <text x="270" y="239" class="small">base64·hex·%, nested</text>
+  <text x="270" y="252" class="small">→ full detector stack re-scan</text>
+
+  <rect x="438" y="206" width="164" height="58" class="box" rx="4"/>
+  <text x="450" y="224" class="node">L2 ONNX model</text>
+  <text x="450" y="239" class="small">512B windows, max-prob</text>
+  <text x="450" y="252" class="small">coverage-truncated honest</text>
+
+  <rect x="258" y="274" width="344" height="58" class="box" rx="4"/>
+  <text x="270" y="291" class="node">L3 (optional) — LLM (prompt-injection defences) · sandbox</text>
+  <text x="270" y="306" class="small">async tasks carry it; sync path stays ms-fast</text>
+  <text x="270" y="320" class="small">untrusted content delimited + tripwired</text>
+
+  <!-- verdict -->
+  <rect x="660" y="86" width="200" height="120" class="box" rx="6"/>
+  <text x="674" y="108" class="node">Verdict fusion</text>
+  <text x="674" y="126" class="small">prob-OR, deduped evidence</text>
+  <text x="674" y="140" class="small">exceptions · shadow mode</text>
+  <text x="674" y="154" class="small">stage-error escalation →</text>
+  <text x="674" y="168" class="small">Error/block (default on)</text>
+  <text x="674" y="188" class="small">clean→allow · susp→monitor · mal→block/quar</text>
+
+  <!-- CDR -->
+  <rect x="660" y="226" width="200" height="66" class="box" rx="6"/>
+  <text x="674" y="248" class="node">CDR (optional)</text>
+  <text x="674" y="264" class="small">disarm &amp; rebuild, delivered only</text>
+  <text x="674" y="278" class="small">after a clean full re-scan</text>
+
+  <!-- distribution lane -->
+  <rect x="20" y="200" width="180" height="152" class="box" rx="6"/>
+  <text x="34" y="222" class="node">Fleet trust</text>
+  <text x="34" y="242" class="small">signed rule bundles</text>
+  <text x="34" y="256" class="small">signed model bundles</text>
+  <text x="34" y="270" class="small">HMAC + SHA-256 + persisted</text>
+  <text x="34" y="284" class="small">replay watermark</text>
+  <text x="34" y="298" class="small">compile = manifest list only</text>
+  <text x="34" y="318" class="small">cache keys rotate on every</text>
+  <text x="34" y="332" class="small">policy generation bump</text>
+
+  <!-- ops lane -->
+  <rect x="240" y="372" width="620" height="70" class="lanes" rx="6"/>
+  <text x="254" y="392" class="node">Operations</text>
+  <text x="254" y="408" class="small">tenant-scoped policy (every path) · CSPRNG async tasks · allowlisted callbacks (off by default)</text>
+  <text x="254" y="422" class="small">Prometheus metrics · SLO alerting · CEF/LEEF/Syslog SIEM · live reload (never half-applies)</text>
+
+  <!-- flows -->
+  <path class="flow" d="M200,112 H240"/>
+  <path class="flow" d="M620,146 H660 V146"/>
+  <path class="flow" d="M620,235 C640,235 640,146 660,146"/>
+  <path class="dash" d="M760,206 V226"/>
+  <path class="dash" d="M200,276 C220,276 220,300 240,300"/>
+</svg>
