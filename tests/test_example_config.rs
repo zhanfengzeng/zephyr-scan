@@ -317,7 +317,7 @@ fn main_example_config_loads_on_its_own() {
     // Settings::load validates internally, so loading successfully IS the
     // validity assertion — there is no separate public validate to call.
     let settings = Settings::load(Some(&main)).expect("the shipped example must load and validate");
-    assert_eq!(settings.server.http_addr, "0.0.0.0:8080");
+    assert_eq!(settings.server.http_addr, "127.0.0.1:8080");
     assert!(settings.scan.rules_enabled);
 }
 

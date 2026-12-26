@@ -139,10 +139,15 @@ for f in conf/*.toml.example; do cp "$f" "${f%.example}"; done
 ./target/release/zephyr-scan --config conf/zephyrscan.toml
 ```
 
+The example config listens on `127.0.0.1` with **no authentication and no
+TLS** — safe on a loopback. Before any network-reachable use, configure
+ACL/API keys (`conf/acl.toml.example`) and TLS (`conf/tls.toml.example`);
+ICAP is plaintext by design, terminate TLS for it in a sidecar.
+
 ```bash
 curl -X POST http://localhost:8080/api/v1/scan \
   -H 'Content-Type: application/xml' \
-  --data-binary @sample.xml
+  --data-binary @tests/test_samples/malicious/xxe_passwd.xml
 ```
 
 ```json

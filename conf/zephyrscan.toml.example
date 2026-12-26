@@ -87,12 +87,12 @@ include = []
 # HTTP scan + management API bind address
 #   Type:    String
 #   Format:  "IP:PORT"
-#   Default: "0.0.0.0:8080"
+#   Default: "127.0.0.1:8080"
 #   Examples:
-#     All interfaces:  "0.0.0.0:8080"
-#     Localhost only:  "127.0.0.1:8080"
+#     Localhost only:  "127.0.0.1:8080"  (the default — no auth, no TLS)
+#     All interfaces:  "0.0.0.0:8080"    (requires ACL + TLS first)
 #     Specific NIC:    "192.168.1.100:8080"
-http_addr = "0.0.0.0:8080"
+http_addr = "127.0.0.1:8080"
 
 # ICAP listener bind address
 #   Type:    String
@@ -102,7 +102,8 @@ http_addr = "0.0.0.0:8080"
 #   Examples:
 #     All interfaces:  "0.0.0.0:1344"
 #     Localhost only:  "127.0.0.1:1344"
-icap_addr = "0.0.0.0:1344"
+# Default loopback like the HTTP listener; open only behind a TLS sidecar.
+icap_addr = "127.0.0.1:1344"
 
 # Maximum concurrent in-flight scans
 #   Type:    Integer

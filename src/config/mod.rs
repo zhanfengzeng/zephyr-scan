@@ -95,8 +95,12 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            http_addr: "0.0.0.0:8080".into(),
-            icap_addr: "0.0.0.0:1344".into(),
+            // Loopback by default: the engine ships without authentication
+            // or TLS, and a scanner that silently binds all interfaces on a
+            // fresh clone is an open relay for scans. Operators opt into
+            // wider binds together with ACL + TLS.
+            http_addr: "127.0.0.1:8080".into(),
+            icap_addr: "127.0.0.1:1344".into(),
             max_concurrency: 256,
             shutdown_drain_delay_ms: 5000,
             shutdown_grace_ms: 30_000,

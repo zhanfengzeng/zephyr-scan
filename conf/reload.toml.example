@@ -114,16 +114,8 @@ watch = true
 #   Ignored when watch = false.
 interval_secs = 5
 
-# Log the fully resolved configuration after each successful reload
-#   Type:    Boolean
-#   Default: false
-#   WARNING: The resolved configuration contains API keys and the
-#            rule-distribution signing key. Turning this on writes them to the
-#            log, which violates this project's "no secrets in logs" invariant.
-#            The normal reload line already names which sections changed, which
-#            is what you actually need. Leave this off unless you are debugging
-#            a configuration in an environment where the log itself is safe.
-log_resolved = false
+# (log_resolved was removed: the resolved config contains secrets
+# and the field was never read; see git history.)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

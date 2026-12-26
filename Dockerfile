@@ -26,7 +26,10 @@ WORKDIR /app
 
 COPY --from=builder /build/target/release/zephyr-scan /usr/local/bin/zephyr-scan
 COPY conf/zephyrscan.toml.example /app/conf/zephyrscan.toml
-COPY rules /app/rules
+# Rules are NOT baked in: the default rules_dir points at the separate
+# zephyr-scan-signatures repository (mount it at /app/zephyr-scan-signatures
+# to enable the full YARA set); without it the engine runs its built-in
+# rules and logs the fallback — never a silent no-rules pass.
 
 USER zephyr
 

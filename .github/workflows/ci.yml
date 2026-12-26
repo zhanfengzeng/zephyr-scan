@@ -53,7 +53,8 @@ jobs:
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sbom
+          # v4 forbids duplicate artifact names across matrix legs.
+          name: sbom-${{ matrix.os }}
           path: sbom.cdx.json
           if-no-files-found: error
 
@@ -120,7 +121,8 @@ jobs:
           path: |
             benchmark-ci.md
             benchmark-ci.json
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Upload corpus evaluation results
         if: always()
@@ -130,7 +132,8 @@ jobs:
           path: |
             corpus-eval-ci.md
             corpus-eval-ci.json
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Upload server log on failure
         if: failure()

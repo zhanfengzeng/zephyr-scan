@@ -5,8 +5,10 @@ services:
     container_name: zephyr-scan
     restart: unless-stopped
     ports:
-      - "8080:8080"   # HTTP 扫描 + 管理 API
-      - "1344:1344"   # ICAP
+      # Host-side loopback binding: the container has no authentication
+      # configured. Publish wider only after ACL + TLS are set up.
+      - "127.0.0.1:8080:8080"   # HTTP 扫描 + 管理 API
+      - "127.0.0.1:1344:1344"   # ICAP（明文，生产置于 TLS sidecar 之后）
     environment:
       ZEPHYR_LOGGING__FORMAT: json
       ZEPHYR_LOGGING__LEVEL: info
