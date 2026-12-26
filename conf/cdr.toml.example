@@ -40,6 +40,13 @@ enabled = false
 #   Meaning: Larger payloads are declined rather than processed, so a disarm
 #            attempt cannot become a resource-exhaustion vector. Should not
 #            exceed scan.max_body_bytes.
+# The action ladder's middle tier (V5): when structural reconstruction
+# declines, deliver the extracted PLAIN TEXT (structure and every
+# active-content vector dropped) through the same mandatory re-scan gate.
+#   Type:    Boolean
+#   Default: false (decline is final, the original binary behaviour)
+text_fallback = false
+
 max_bytes = 16777216
 
 # Maximum archive entries considered when rebuilding a ZIP

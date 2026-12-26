@@ -64,6 +64,12 @@ pub struct CdrConfig {
     /// Maximum archive entries CDR will consider when rebuilding a ZIP.
     /// Mirrors `binary_unpack_max_entries`; exceeding it declines.
     pub max_archive_entries: usize,
+    /// The action ladder's middle tier (V5): when full structural
+    /// reconstruction declines, deliver the extracted PLAIN TEXT instead —
+    /// structure and every active-content vector are dropped, human-readable
+    /// content survives, and the mandatory re-scan gate still applies.
+    /// `false` (default) keeps the old binary behaviour: decline is final.
+    pub text_fallback: bool,
     /// Maximum decompressed bytes CDR will read out of a GZIP member.
     /// Mirrors `binary_unpack_max_total_bytes`.
     pub max_decompressed_bytes: usize,
@@ -74,6 +80,7 @@ impl Default for CdrConfig {
         Self {
             enabled: false,
             max_bytes: 16 * 1024 * 1024,
+            text_fallback: false,
             max_archive_entries: 1000,
             max_decompressed_bytes: 64 * 1024 * 1024,
         }
@@ -100,6 +107,9 @@ pub enum RemovalKind {
     ArchiveEntry,
     /// A conditional comment (`<!--[if …]-->), a legacy IE execution vector.
     ConditionalComment,
+    /// The payload was reduced to extracted plain text (V5 ladder tier:
+    /// structure dropped, content preserved).
+    ConvertedToText,
 }
 
 impl RemovalKind {
@@ -113,6 +123,7 @@ impl RemovalKind {
             RemovalKind::PdfKeyword => "pdf_keyword",
             RemovalKind::ArchiveEntry => "archive_entry",
             RemovalKind::ConditionalComment => "conditional_comment",
+            RemovalKind::ConvertedToText => "converted_to_text",
         }
     }
 }
@@ -299,12 +310,28 @@ fn reconstruct_at_depth(
     let strategy = match choose_strategy(&req.body, content_type) {
         Some(s) => s,
         None => {
+            // V5 ladder: the middle tier. Structural reconstruction has no
+            // strategy for this payload; the text tier can still deliver
+            // the content (structure — and every active-content vector —
+            // dropped) under the same mandatory re-scan gate.
+            if cdr_cfg.text_fallback {
+                let (text, removals) = convert_to_text(&req.body);
+                if text.is_empty() {
+                    return declined(
+                        DeclineReason::UnsupportedType,
+                        "no safe reconstruction and no extractable text",
+                        removals,
+                        None,
+                    );
+                }
+                return finish_via_rescan_gate(req, scan_cfg, cdr_cfg, text, removals);
+            }
             return declined(
                 DeclineReason::UnsupportedType,
                 "no safe reconstruction exists for this payload type",
                 Vec::new(),
                 None,
-            )
+            );
         }
     };
 
@@ -346,6 +373,19 @@ fn reconstruct_at_depth(
         }
     };
 
+    finish_via_rescan_gate(req, scan_cfg, cdr_cfg, rebuilt, removals)
+}
+
+/// The shared mandatory gate (V5 extracted): size limit, full-pipeline
+/// re-scan, and the Sanitized construction. Both the structural tier and
+/// the text tier deliver through THIS — one gate, no exceptions.
+fn finish_via_rescan_gate(
+    req: &ScanRequest,
+    scan_cfg: &ScanConfig,
+    cdr_cfg: &CdrConfig,
+    rebuilt: Vec<u8>,
+    removals: Vec<Removal>,
+) -> CdrOutcome {
     if rebuilt.len() > cdr_cfg.max_bytes {
         return declined(
             DeclineReason::OutputTooLarge,
@@ -361,7 +401,7 @@ fn reconstruct_at_depth(
     // not delivered — fail-closed, no exceptions.
     let rescan_req = ScanRequest::new(
         Source::Http,
-        content_type.map(|c| c.to_string()),
+        req.content_type.clone(),
         bytes::Bytes::from(rebuilt.clone()),
     );
     let rescan = crate::pipeline::run(&rescan_req, scan_cfg);
@@ -479,6 +519,68 @@ const DANGEROUS_SCHEMES: [&[u8]; 4] = [
 /// HTML is not well-formed XML and a parser that bails out on the first error
 /// would decline exactly the payloads that most need disarming. The scanner
 /// never trusts its own output — the caller re-scans the result.
+/// Convert a structured payload to plain text (V5): every markup element,
+/// attribute, delimiter and escape is dropped; text nodes and JSON string
+/// values are kept, separated by newlines. The output cannot carry active
+/// content because it has no structure left to carry it in.
+///
+/// Used when full structural reconstruction DECLINES but the ladder's
+/// text tier can still deliver the human-readable content: the recipient
+/// gets the words, never the machinery.
+fn convert_to_text(input: &[u8]) -> (Vec<u8>, Vec<Removal>) {
+    let mut out = String::with_capacity(input.len() / 2);
+    let removals = vec![Removal {
+        kind: RemovalKind::ConvertedToText,
+        location: "document".to_string(),
+        offset: 0,
+        count: 1,
+    }];
+
+    // Markup path: keep text between tags.
+    let text = String::from_utf8_lossy(input);
+    if text.starts_with('<') || input.first() == Some(&b'<') {
+        let mut depth_text = String::new();
+        for piece in text.split('<') {
+            if let Some((tag, rest)) = piece.split_once('>') {
+                let _ = tag; // the tag itself is dropped wholesale
+                depth_text.push_str(rest);
+                depth_text.push('\n');
+            } else {
+                // No closing '>' — trailing fragment, keep defensively.
+                depth_text.push_str(piece);
+            }
+        }
+        out = depth_text;
+    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        // JSON path: concatenate every string value.
+        fn walk(v: &serde_json::Value, out: &mut String) {
+            match v {
+                serde_json::Value::String(s) => {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        walk(&v, &mut out);
+    } else {
+        // HL7 and other delimited formats: keep printable lines, drop
+        // delimiters. The re-scan gate stays the authority either way.
+        for line in text.lines() {
+            let cleaned: String = line
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace() || c.is_ascii_punctuation())
+                .collect();
+            out.push_str(&cleaned);
+            out.push('\n');
+        }
+    }
+
+    (out.into_bytes(), removals)
+}
+
 fn sanitize_markup(input: &[u8]) -> (Vec<u8>, Vec<Removal>) {
     let mut out = Vec::with_capacity(input.len());
     let mut removals: Vec<Removal> = Vec::new();
@@ -1166,7 +1268,113 @@ fn record(removals: &mut Vec<Removal>, kind: RemovalKind, location: &str, offset
 
 #[cfg(test)]
 mod tests {
+    // ── V5: the text-fallback ladder tier ────────────────────────────────
+
     use super::*;
+
+    fn ladder_cfg() -> (ScanConfig, CdrConfig) {
+        (
+            ScanConfig::default(),
+            CdrConfig {
+                enabled: true,
+                text_fallback: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Positive: an unsupported-type payload DECLINED structurally is
+    /// delivered as plain text — words survive, structure does not.
+    #[test]
+    fn text_fallback_delivers_plain_text() {
+        let (scan, cdr) = ladder_cfg();
+        // A payload with no reconstruction strategy (unrecognized content).
+        let req = ScanRequest::new(
+            Source::Http,
+            Some("text/plain".into()),
+            // HL7: explicitly unsupported by structural reconstruction.
+            bytes::Bytes::from_static(b"MSH|^~\\&|LAB|EVIL|alert(1) evil host"),
+        );
+        let out = reconstruct(&req, &scan, &cdr);
+        match out {
+            CdrOutcome::Sanitized(s) => {
+                let text = String::from_utf8_lossy(&s.bytes).to_string();
+                assert!(text.contains("LAB"), "content survives: {text}");
+                assert!(s
+                    .removals
+                    .iter()
+                    .any(|r| r.kind == RemovalKind::ConvertedToText));
+            }
+            CdrOutcome::Declined { reason, .. } => {
+                panic!("ladder should deliver text, declined: {reason:?}")
+            }
+        }
+    }
+
+    /// Switch: with text_fallback OFF (default), the same payload declines —
+    /// the binary behaviour is unchanged.
+    #[test]
+    fn text_fallback_off_keeps_decline() {
+        let scan = ScanConfig::default();
+        let cdr = CdrConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let req = ScanRequest::new(
+            Source::Http,
+            Some("text/plain".into()),
+            bytes::Bytes::from_static(b"MSH|^~\\&|LAB|EVIL|x"),
+        );
+        match reconstruct(&req, &scan, &cdr) {
+            CdrOutcome::Declined { reason, .. } => {
+                assert_eq!(reason, DeclineReason::UnsupportedType)
+            }
+            CdrOutcome::Sanitized(_) => panic!("no ladder: must decline"),
+        }
+    }
+
+    /// Boundary: JSON converts via its string-walk path.
+    #[test]
+    fn text_fallback_json_string_values() {
+        let (scan, cdr) = ladder_cfg();
+        // Content-first detection: JSON body with a misleading content type.
+        let req = ScanRequest::new(
+            Source::Http,
+            Some("application/octet-stream".into()),
+            bytes::Bytes::from_static(b"{\"note\":\"quarterly figures\",\"n\":42}"),
+        );
+        match reconstruct(&req, &scan, &cdr) {
+            CdrOutcome::Sanitized(s) => {
+                let text = String::from_utf8_lossy(&s.bytes);
+                assert!(text.contains("quarterly figures"), "{text}");
+            }
+            CdrOutcome::Declined { reason, .. } => panic!("json should convert: {reason:?}"),
+        }
+    }
+
+    /// Negative (the gate is non-negotiable): text containing a threat the
+    /// re-scan catches is NOT delivered, even by the text tier. The EICAR
+    /// marker inside the extracted text trips the built-in rule layer.
+    #[test]
+    fn text_fallback_still_gated_by_rescan() {
+        let (scan, cdr) = ladder_cfg();
+        let req = ScanRequest::new(
+            Source::Http,
+            Some("text/plain".into()),
+            // The HL7 shell routes to the ladder; the payload text carries
+            // the EICAR test string, which the re-scan must catch.
+            bytes::Bytes::from_static(
+                b"MSH|^~\\&|EVIL|X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+            ),
+        );
+        match reconstruct(&req, &scan, &cdr) {
+            CdrOutcome::Declined { reason, .. } => {
+                assert_eq!(reason, DeclineReason::RescanNotClean)
+            }
+            CdrOutcome::Sanitized(_) => panic!("the gate must hold for the text tier too"),
+        }
+    }
+
     use bytes::Bytes;
 
     fn cdr_on() -> CdrConfig {

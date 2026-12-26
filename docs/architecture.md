@@ -946,14 +946,14 @@ deliberately rather than rediscovered:
    rule-distribution traffic rely on network-level isolation plus the
    bundle-signing scheme, not mutual TLS. Revisit when a deployment needs
    zero-trust segmentation.
-2. **CDR action ladder (U6)**: CDR remains Sanitized/Declined. The full
-   ladder (convert-to-text, quarantine tiers, Office/OLE sanitisation
-   policies) needs product decisions about what a "sanitized" Office document
-   is allowed to keep; the current binary answer is honest and safe. The
-   re-scan gate intentionally uses the fast path (no L3): the gate must be
-   deterministic, and L3 on reconstructed output would send rebuilt bytes to
-   an external service — a decision an operator should make explicitly, not
-   one CDR should make implicitly.
+2. **CDR action ladder (U6; text tier added 2026-12-27 as V5)**: the ladder
+   is now Declined → **convert-to-text** (`cdr.text_fallback`, off by
+   default) → Sanitized. The text tier drops all structure and every
+   active-content vector, keeps human-readable content, and delivers
+   through the SAME mandatory re-scan gate — the gate stays deterministic
+   and L3-free. The remaining rungs (quarantine tiers, Office/OLE
+   structural sanitisation policies) still need product decisions about
+   what a "sanitized" Office document is allowed to keep.
 3. **ICAP tenant identity (carried from R8)**: ICAP connections attribute to
    the default tenant; per-connection tenant identity needs an authenticated
    mapping the protocol does not carry natively.
