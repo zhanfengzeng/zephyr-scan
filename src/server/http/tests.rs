@@ -665,7 +665,7 @@ async fn early_verdict_scan_carries_the_declared_content_type() {
 
     // A payload that sniffs as a binary (PNG magic) but is declared XML.
     let mut payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    payload.extend(std::iter::repeat(b'x').take(4096));
+    payload.extend(std::iter::repeat_n(b'x', 4096));
 
     let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
         payload.clone(),

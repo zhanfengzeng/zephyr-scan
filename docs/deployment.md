@@ -19,7 +19,7 @@ curl -sS http://localhost:8080/api/v1/status | jq
 
 ### Requirements
 
-- Rust 1.80+ (MSVC toolchain on Windows, default toolchain elsewhere)
+- Rust 1.89+ (MSVC toolchain on Windows, default toolchain elsewhere)
 - Redis 6+ (optional — only required when `cache.enabled = true`)
 
 ### Build

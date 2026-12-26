@@ -8,7 +8,7 @@ ZephyrScan is a content-security scanning engine for **gateways**: it speaks ICA
 
 ## Tech Stack
 
-- **Language**: Rust (edition 2021, MSRV 1.80)
+- **Language**: Rust (edition 2021, MSRV 1.89)
 - **Async**: tokio
 - **HTTP**: axum 0.8
 - **Rule Engine**: yara-x 1.25

@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.80"]
+        toolchain: ["1.89"]
 
   test:
     name: test (${{ matrix.os }})

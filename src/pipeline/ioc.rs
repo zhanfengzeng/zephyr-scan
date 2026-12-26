@@ -64,6 +64,17 @@ static BLOCKLIST: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 /// directory is absent, transiently unmounted), the previously loaded set
 /// stays — reloading into an empty blocklist would silently drop every
 /// known-bad digest, which is a detection-disablement event, not a reload.
+/// Hex-encode a digest (RustCrypto 0.11 dropped LowerHex on Output).
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
 pub fn load_global(dir: &Path) -> usize {
     let set = load_dir(dir);
     if set.is_empty() {
@@ -168,8 +179,8 @@ fn digests(body: &[u8]) -> [(HashAlgo, String); 3] {
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
 
-    let sha256 = format!("{:x}", Sha256::digest(body));
-    let sha1 = format!("{:x}", Sha1::digest(body));
+    let sha256 = hex_lower(&Sha256::digest(body));
+    let sha1 = hex_lower(&Sha1::digest(body));
     let md5 = format!("{:x}", md5::compute(body));
     [
         (HashAlgo::Md5, md5),

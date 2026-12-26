@@ -906,17 +906,20 @@ mod tests {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert_pem = ca_cert.pem();
 
+        // rcgen 0.14: signing moved to an explicit Issuer (params + key).
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
         let leaf_params = CertificateParams::new(vec![name.to_string()]).unwrap();
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
 
         let cert_path = dir.join("leaf.crt");
         let key_path = dir.join("leaf.key");
         let ca_path = dir.join("ca.crt");
         std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
         std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
-        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&ca_path, ca_cert_pem).unwrap();
 
         (cert_path, key_path, ca_path)
     }

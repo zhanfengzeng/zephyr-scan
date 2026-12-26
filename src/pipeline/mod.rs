@@ -992,7 +992,7 @@ pub async fn run_deep(
         if llm_cfg.analyze_binary
             && parsed_opt
                 .as_ref()
-                .map_or(true, |p| p.text.is_empty() && p.format == parser::Format::Unknown)
+                .is_none_or(|p| p.text.is_empty() && p.format == parser::Format::Unknown)
         {
             let text = binary_text_view(&req.body);
             if text.is_empty() {
@@ -1166,7 +1166,7 @@ fn extract_rtf_objdata(body: &[u8]) -> Vec<(usize, Vec<u8>)> {
 fn hex_decode_bytes(hex: &[u8]) -> Option<Vec<u8>> {
     let even = hex.len() - (hex.len() % 2);
     let mut out = Vec::with_capacity(even / 2);
-    for pair in hex[..even].chunks_exact(2) {
+    for pair in hex[..even].as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push((hi * 16 + lo) as u8);

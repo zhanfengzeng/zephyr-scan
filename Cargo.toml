@@ -2,7 +2,7 @@
 name = "zephyr-scan"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "Content-security scanning engine for gateways: ICAP/HTTP, layered detection (YARA, heuristics, ONNX, LLM), CDR"
 license = "Apache-2.0"
 repository = "https://github.com/zhanfengzeng/zephyr-scan"
@@ -69,7 +69,7 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 toml = "0.8"
 
 # --- parsing ---
-quick-xml = "0.41"
+quick-xml = "0.43"
 
 # --- rule engine (L1) ---
 yara-x = { version = "1.25", features = ["pe-module", "elf-module", "macho-module"] }
@@ -78,22 +78,22 @@ yara-x = { version = "1.25", features = ["pe-module", "elf-module", "macho-modul
 ort = "2.0.0-rc.15"
 
 # --- LLM analysis (L3, optional) ---
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart"] }
 
 # --- file type identification ---
-infer = "0.19"
+infer = "0.22"
 
 # --- binary analysis ---
 zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "aes-crypto"] }
 tar = "0.4"
-goblin = "0.9"
+goblin = "0.10"
 sevenz-rust2 = "0.30"
 
 # --- caching ---
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
-sha2 = "0.10"
-md5 = "0.7"
-sha1 = "0.10"
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+sha2 = "0.11"
+md5 = "0.8"
+sha1 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "any", "chrono", "json"] }
@@ -107,7 +107,7 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"]
 flate2 = "1"
 
 # --- CSPRNG for unguessable task/correlation ids (async scan API) ---
-getrandom = "0.3"
+getrandom = "0.4"
 # URL parsing for the async-callback allowlist checks (already compiled in
 # via reqwest; naming it directly adds no new code).
 url = "2"
@@ -123,7 +123,7 @@ hyper = "1"
 # Self-signed certificates for the TLS integration tests. Only ever used to
 # generate throwaway material inside a temp dir at test time — never at runtime,
 # so the binary carries no certificate-generation code.
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [package.metadata.docs.rs]
 all-features = true

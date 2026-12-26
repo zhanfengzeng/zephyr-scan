@@ -450,7 +450,7 @@ fn ioc_blocklisted_payload_is_caught() {
     let payload = "zephyr-scan-ioc-e2e-payload";
     // 计算 sha256（小写 hex），与 ioc 模块一致。
     use sha2::{Digest, Sha256};
-    let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let sha256 = zephyr_scan::pipeline::ioc::hex_lower(&Sha256::digest(payload.as_bytes()));
     std::fs::write(dir.join("sha256.txt"), format!("{sha256}\n")).unwrap();
 
     // 加载到进程全局（本测试进程内唯一加载者）。

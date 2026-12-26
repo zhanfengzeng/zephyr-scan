@@ -58,6 +58,8 @@ impl TestPki {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        // rcgen 0.14: signing goes through an explicit Issuer.
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
 
         // The server certificate must be valid for the address the tests
         // connect to, or verification fails for a reason unrelated to what is
@@ -65,15 +67,11 @@ impl TestPki {
         let server_params =
             CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
         let server_key = KeyPair::generate().unwrap();
-        let server_cert = server_params
-            .signed_by(&server_key, &ca_cert, &ca_key)
-            .unwrap();
+        let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
         let client_params = CertificateParams::new(vec!["scan-producer".to_string()]).unwrap();
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
-            .unwrap();
+        let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
         let paths = TestPki {
             server_cert: p.join("server.crt"),
@@ -100,13 +98,14 @@ impl TestPki {
         let mut ca_params = CertificateParams::new(vec!["Some Other CA".to_string()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let rogue_ca_key = KeyPair::generate().unwrap();
-        let rogue_ca_cert = ca_params.self_signed(&rogue_ca_key).unwrap();
+        // The rogue CA cert itself is not written out: only the impostor client
+        // cert matters to the test.
+        let _rogue_ca_cert = ca_params.self_signed(&rogue_ca_key).unwrap();
+        let rogue_issuer = rcgen::Issuer::new(ca_params, rogue_ca_key);
 
         let params = CertificateParams::new(vec!["impostor".to_string()]).unwrap();
         let key = KeyPair::generate().unwrap();
-        let cert = params
-            .signed_by(&key, &rogue_ca_cert, &rogue_ca_key)
-            .unwrap();
+        let cert = params.signed_by(&key, &rogue_issuer).unwrap();
 
         let cert_path = p.join("untrusted-client.crt");
         let key_path = p.join("untrusted-client.key");

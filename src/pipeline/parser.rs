@@ -227,13 +227,15 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 if depth > MAX_DEPTH {
                     return Err(Error::Parse(format!("nesting depth exceeds {MAX_DEPTH}")));
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                // quick-xml 0.43: names are &str (string-based API).
+                let name = e.name().as_ref().to_string();
                 check_element(&name, &mut findings);
                 fields.push(name.clone());
                 stack.push(name);
             }
             Event::Empty(ref e) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                // quick-xml 0.43: names are &str (string-based API).
+                let name = e.name().as_ref().to_string();
                 check_element(&name, &mut findings);
                 fields.push(name.clone());
                 // Self-closing elements have no text but their presence is
@@ -250,9 +252,11 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 stack.pop();
             }
             Event::Text(ref e) => {
-                // quick-xml 0.38 renamed `unescape()` to `decode()` (same
-                // semantics: unescape entity references to text).
-                let content = e.decode().unwrap_or_default();
+                // quick-xml 0.43: BytesText derefs to the raw (escaped)
+                // content; entities are decoded via xml::decode.
+                let content = quick_xml::escape::unescape(e.as_ref())
+                    .unwrap_or_default()
+                    .into_owned();
                 let content = content.trim();
                 if !content.is_empty() {
                     append_text(&mut extracted, content);
@@ -266,7 +270,8 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
                 }
             }
             Event::CData(ref e) => {
-                let content = String::from_utf8_lossy(e.as_ref()).trim().to_owned();
+                // CData is already unescaped source text (&str in 0.43).
+                let content = e.as_ref().trim().to_owned();
                 if !content.is_empty() {
                     append_text(&mut extracted, &content);
                     if let Some(name) = stack.last() {
@@ -281,7 +286,7 @@ fn parse_xml(body: &[u8]) -> Result<Parsed, Error> {
             Event::DocType(ref e) => {
                 // DOCTYPE is not inherently malicious, but it is the vehicle
                 // for XXE and entity-expansion attacks, so always report it.
-                let raw = String::from_utf8_lossy(e.as_ref()).to_ascii_lowercase();
+                let raw = e.as_ref().to_ascii_lowercase();
                 let severity = if raw.contains("system") || raw.contains("public") {
                     Severity::Critical
                 } else {

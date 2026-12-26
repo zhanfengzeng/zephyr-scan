@@ -256,7 +256,7 @@ fn decode_hex_runs(input: &[u8], min_run: usize) -> Vec<Vec<u8>> {
         .filter(|run| run.len() >= min_run && run.len() % 2 == 0)
         .filter_map(|run| {
             let mut out = Vec::with_capacity(run.len() / 2);
-            for pair in run.chunks_exact(2) {
+            for pair in run.as_chunks::<2>().0 {
                 let hi = (pair[0] as char).to_digit(16)?;
                 let lo = (pair[1] as char).to_digit(16)?;
                 out.push((hi * 16 + lo) as u8);

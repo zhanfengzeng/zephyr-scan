@@ -307,6 +307,17 @@ pub struct RuleDistStats {
 static STATS: OnceLock<RuleDistStats> = OnceLock::new();
 
 /// Process-global distribution counters.
+/// Hex-encode a digest (RustCrypto 0.11 dropped LowerHex on Output).
+fn hex_lower(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
 pub fn stats() -> &'static RuleDistStats {
     STATS.get_or_init(RuleDistStats::default)
 }
@@ -488,7 +499,7 @@ fn is_safe_file_name(name: &str) -> bool {
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    format!("{:x}", hasher.finalize())
+    hex_lower(&hasher.finalize())
 }
 
 /// HMAC-SHA256, lowercase hex. Implemented on top of `sha2` so no new
@@ -521,7 +532,7 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
-    format!("{:x}", outer.finalize())
+    hex_lower(&outer.finalize())
 }
 
 // ---------------------------------------------------------------------------

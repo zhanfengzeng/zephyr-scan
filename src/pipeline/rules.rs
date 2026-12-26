@@ -27,6 +27,17 @@ pub const DEFAULT_SCAN_TIMEOUT_MS: u64 = 1000;
 /// Convert a millisecond config value into an optional timeout.
 ///
 /// `0` disables the timeout.
+/// Hex-encode a digest (RustCrypto 0.11 dropped LowerHex on Output).
+fn hex_lower(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
 pub fn timeout_from_ms(ms: u64) -> Option<Duration> {
     if ms == 0 {
         None
@@ -142,7 +153,7 @@ impl RuleEngine {
         let rules = compiler.build();
         let rule_count = rules.iter().count();
         // Short content-derived version: first 16 hex chars of the SHA-256.
-        let version = format!("{:x}", hasher.finalize());
+        let version = hex_lower(&hasher.finalize());
         let version = version[..16].to_string();
 
         Ok(Self {

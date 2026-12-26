@@ -240,10 +240,21 @@ impl CacheManager {
 }
 
 /// Compute SHA-256 of the payload, hex-encoded.
+/// Hex-encode a digest (RustCrypto 0.11 dropped LowerHex on Output).
+fn hex_lower(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
 pub fn hash_payload(body: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body);
-    format!("{:x}", hasher.finalize())
+    hex_lower(&hasher.finalize())
 }
 
 /// Build a cache key for a payload.
