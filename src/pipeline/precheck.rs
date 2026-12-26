@@ -183,15 +183,41 @@ fn looks_like_xml(body: &[u8]) -> bool {
 /// runs first and short-circuits, so the full-size lowercase copy is only
 /// built for payloads that actually declare one.
 fn has_dtd_entity(body: &[u8]) -> bool {
-    // Cheap pre-check on the head for the marker before paying for the
-    // full copy — absence anywhere still requires the full scan, so do it
-    // in one pass on the lowercased body.
-    let lower: Vec<u8> = body.iter().map(|b| b.to_ascii_lowercase()).collect();
-    contains(&lower, b"<!doctype") && contains(&lower, b"<!entity")
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack.windows(needle.len()).any(|w| w == needle)
+    // V3: one allocation-free pass. The old shape lowercased the WHOLE
+    // body into a second Vec (a 10 MB payload paid a 10 MB allocation plus
+    // two full scans before this guard could say "no DOCTYPE present").
+    // Case-insensitive substring search in a single sweep: whenever '<'
+    // appears, try to match "<!doctype" / "<!entity" ignoring case.
+    fn matches_ci(hay: &[u8], at: usize, needle: &[u8]) -> bool {
+        hay.len() >= at + needle.len()
+            && hay[at..at + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    }
+    for (i, &b) in body.iter().enumerate() {
+        if b == b'<' {
+            if matches_ci(body, i, b"<!doctype") {
+                // Only meaningful when an ENTITY declaration also exists.
+                for (j, &c) in body[i..].iter().enumerate() {
+                    if c == b'<' && matches_ci(body, i + j, b"<!entity") {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if matches_ci(body, i, b"<!entity") {
+                // Entity without doctype can still be the tail of one.
+                for (j, &c) in body.iter().enumerate() {
+                    if c == b'<' && matches_ci(body, j, b"<!doctype") {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

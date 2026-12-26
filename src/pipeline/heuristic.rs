@@ -44,11 +44,21 @@ pub fn analyze(parsed: &Parsed, cfg: &ScanConfig) -> Vec<Finding> {
     check_depth(parsed, cfg, &mut findings);
     check_node_count(parsed, cfg, &mut findings);
 
+    // V3: the declared-attachment exemption is computed ONCE per document.
+    // It used to be re-derived inside three separate checks, each scanning
+    // every field's siblings — O(checks × values²) string comparisons,
+    // which dominated the heuristic pass on large documents.
+    let declared: Vec<bool> = parsed
+        .values
+        .iter()
+        .map(|f| is_declared_encoding(f, &parsed.values))
+        .collect();
+
     // ─── Content heuristics ─────────────────────────────────────────────
-    check_field_entropy(parsed, cfg, &mut findings);
-    check_field_length(parsed, cfg, &mut findings);
+    check_field_entropy(parsed, cfg, &declared, &mut findings);
+    check_field_length(parsed, cfg, &declared, &mut findings);
     check_control_chars(parsed, &mut findings);
-    check_encoded_content(parsed, &mut findings);
+    check_encoded_content(parsed, &declared, &mut findings);
 
     findings
 }
@@ -197,12 +207,17 @@ fn is_pure_base64(value: &str) -> bool {
 /// obfuscated payloads. Fields whose carrier structure declares an encoding
 /// (HL7 ED attachments, JSON `Attachment.data`) are exempt — see
 /// [`is_declared_encoding`].
-fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
-    for field in &parsed.values {
+fn check_field_entropy(
+    parsed: &Parsed,
+    cfg: &ScanConfig,
+    declared: &[bool],
+    findings: &mut Vec<Finding>,
+) {
+    for (i, field) in parsed.values.iter().enumerate() {
         if field.value.len() < 32 {
             continue; // Skip short fields
         }
-        if is_declared_encoding(field, &parsed.values) {
+        if declared[i] {
             continue; // Declared attachment channel, not an anomaly
         }
         let entropy = shannon_entropy(field.value.as_bytes());
@@ -222,9 +237,14 @@ fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Fin
 }
 
 /// Detect oversized field values.
-fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
-    for field in &parsed.values {
-        if is_declared_encoding(field, &parsed.values) {
+fn check_field_length(
+    parsed: &Parsed,
+    cfg: &ScanConfig,
+    declared: &[bool],
+    findings: &mut Vec<Finding>,
+) {
+    for (i, field) in parsed.values.iter().enumerate() {
+        if declared[i] {
             continue; // A declared attachment may legitimately be large
         }
         if field.value.len() > cfg.heuristic_max_field_len {
@@ -275,14 +295,14 @@ fn check_control_chars(parsed: &Parsed, findings: &mut Vec<Finding>) {
 /// Fields whose carrier declares the encoding (HL7 ED attachments, JSON
 /// `Attachment.data`) are exempt — see [`is_declared_encoding`]. Undeclared
 /// encoded runs keep the signal.
-fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
+fn check_encoded_content(parsed: &Parsed, declared: &[bool], findings: &mut Vec<Finding>) {
     const ENCODED_THRESHOLD: usize = 200;
 
-    for field in &parsed.values {
+    for (i, field) in parsed.values.iter().enumerate() {
         if field.value.len() < ENCODED_THRESHOLD {
             continue;
         }
-        if is_declared_encoding(field, &parsed.values) {
+        if declared[i] {
             continue; // Declared attachment channel, not hidden content
         }
 
