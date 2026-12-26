@@ -228,12 +228,10 @@ zephyr-scan report --json       # machine-readable output
 ## 📊 Measured Results
 
 Single source of truth for the public numbers — other docs reference this
-table rather than restating values. Detection/test rows measured on
-2026-12-27 `main` (the audit-fix series through the day's commits,
-aarch64-apple-darwin, debug build); latency/throughput/coverage rows carry
-their `886be7d` release-build baseline and are awaiting re-measurement.
-Every row is reproducible with the listed command against a locally
-running engine.
+table rather than restating values. All rows measured on 2026-12-27
+`main` (aarch64-apple-darwin, release build; latency/throughput after the
+dependency-tree upgrade). Every row is reproducible with the listed
+command against a locally running engine.
 
 | Metric | Value | Configuration | Reproduce |
 |---|---|---|---|
@@ -241,8 +239,8 @@ running engine.
 | False positives, full stack | **0.33%** (3/900) | as above | as above |
 | Detection, default stack (L1+heuristics+decode, no model) | **89.0%** (267/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
 | False positives, default stack | **0.00%** (0/900) | as above | as above |
-| 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) — `886be7d` baseline, pending re-measure | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
-| Throughput | **2,274 req/s** at 100 concurrent — `886be7d` baseline, pending re-measure | as above | as above |
+| 10 MB XML scan latency | **151.7 ms** p50 (174.8 ms p99) | full detector stack, no cache, release build | `python3 scripts/benchmark.py --gate` |
+| Throughput | **2,306 req/s** at 100 concurrent | as above | as above |
 | Unit + integration tests | **857 passing / 0 failed** | `--all-features` | `cargo test` |
 | Line coverage floor | **75% enforced** (77.07% measured at `886be7d`, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 

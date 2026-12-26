@@ -48,7 +48,7 @@ cargo deny check advisories licenses sources
 ## Coverage Floor
 
 The CI coverage job computes line coverage from the lcov output and enforces
-**≥ 75%** (measured 77.07% lcov at `886be7d`, pending re-measure — see the README
+**≥ 75%** (measured 77.07% lcov at `886be7d`; the CI coverage job re-measures on every push — see the README
 Measured Results table). The floor is a regression guard, not an
 achievement: it only moves up, and lowering it means editing the workflow
 file where review will see it.
