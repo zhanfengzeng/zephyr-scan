@@ -7,6 +7,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: {} # manual validation without cutting a tag
 
 permissions:
   contents: write
@@ -52,7 +53,7 @@ jobs:
           python3 scripts/evaluate_corpus.py \
             --url http://127.0.0.1:8080 \
             --corpus data-release/test \
-            --out corpus-eval-release.md --json corpus-eval-release.json --gate
+            --out corpus-eval-release.md --json-out corpus-eval-release.json --gate
 
       - name: Create release with evidence assets
         uses: softprops/action-gh-release@v2

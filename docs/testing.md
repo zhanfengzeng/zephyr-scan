@@ -70,7 +70,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Current totals: 678 tests passing / 0 failed** (lib + integration,
+**Current totals: 677 tests passing / 0 failed** (lib + integration,
 `--all-features`, commit `886be7d`). This is the number the README's
 Measured Results table carries; per-file counts below stay for navigation.
 Batch history moved to the appendix at the end of this file.

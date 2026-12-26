@@ -13,7 +13,7 @@ ZephyrScan is a content-security scanning engine for **gateways**: it speaks ICA
 - **HTTP**: axum 0.8
 - **Rule Engine**: yara-x 1.25
 - **AI Inference**: ort 2.0 (ONNX Runtime)
-- **Databases**: sqlx 0.8 (PostgreSQL/MySQL) + mongodb 3 + redis 0.27
+- **Databases**: sqlx 0.9 (PostgreSQL/MySQL) + mongodb 3 + redis 0.27
 - **Config**: config 0.15 (TOML + env vars)
 
 ## Architecture

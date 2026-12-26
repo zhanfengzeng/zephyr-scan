@@ -169,7 +169,7 @@ python scripts/evaluate_corpus.py --gate        # against a running engine
 | Corpus size floor | ≥ 30 malicious, ≥ 100 benign |
 
 **Measured baseline (default config, no AI model, held-out test bank):
-88.0% detection, 0.11% false positives (1/900, borderline decode-layer hit).** All core families at 100%;
+88.0% detection, ≤0.1% false positives (0–1/900, one borderline decode-layer sample — README Measured Results).** All core families at 100%;
 variant families between 47% and 82% — the gap the L2 model closes. **With
 the trained model installed (`scan.ai_enabled = true`): 99.7% detection,
 0.33% false positives (3/900)** — the AI layer's contribution lands almost

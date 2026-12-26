@@ -1,3 +1,9 @@
+> **HISTORICAL DOCUMENT.** This is the original project brief that started
+> the engine, kept for provenance. Its scope statements predate the binary
+> analysis work — the engine NOW covers PE/ELF structure, archives, Office
+> macros and PDF (see README). Scope questions should be answered from the
+> README, not from this file.
+
 # ZephyrScan Project Brief
 
 > This document provides project setup instructions for AI agents. Follow the background, architecture, and task breakdown below in order.

@@ -14,6 +14,12 @@ services:
       ZEPHYR_LOGGING__LEVEL: info
       ZEPHYR_CACHE__ENABLED: "true"
       ZEPHYR_CACHE__URL: redis://redis:6379
+      # The image defaults to loopback listeners (safe-by-default); inside a
+      # container the proxy must bind the container interface for the port
+      # mapping to be reachable. The HOST side stays bound to 127.0.0.1
+      # above — the container is not network-exposed beyond the host.
+      ZEPHYR_SERVER__HTTP_ADDR: 0.0.0.0:8080
+      ZEPHYR_SERVER__ICAP_ADDR: 0.0.0.0:1344
     depends_on:
       redis:
         condition: service_healthy

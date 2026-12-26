@@ -35,7 +35,7 @@ engine-level false positives before it was fixed).
 
 | Configuration | Detection | False positives |
 |---|---|---|
-| L1 + decode + heuristics (no model, shipped default) | 87.7% (263/300) | **0.00%** (0/900) |
+| L1 + decode + heuristics (no model, shipped default) | 88.0% (264/300) | **≤0.1%** (0–1/900) |
 | Full stack with this model (`scan.ai_enabled = true`, threshold 0.05) | **99.7% (299/300)** | 0.33% (3/900) |
 
 The AI layer's entire contribution is on the held-out payload variants —

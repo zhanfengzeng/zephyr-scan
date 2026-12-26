@@ -86,7 +86,8 @@ Engine status and configuration summary.
   "ioc_enabled": false,
   "ioc_loaded": 0,
   "max_body_bytes": 33554432,
-  "cache_enabled": false
+  "cache_enabled": false,
+  "cdr_enabled": false
 }
 ```
 
@@ -134,14 +135,16 @@ rehearsal.
   "score": 1.0,
   "findings": [
     {
-      "engine": "rule",
-      "rule_id": "active.script_tag",
+      "engine": "decoder",
+      "rule_id": "decoder.active.script_tag",
       "severity": "critical",
-      "message": "script element in payload"
+      "message": "script element in payload [via decode raw -> base64]"
     }
   ],
   "elapsed_ms": 2,
-  "cached": false
+  "cached": false,
+  "action": "block",
+  "shadowed": false
 }
 ```
 

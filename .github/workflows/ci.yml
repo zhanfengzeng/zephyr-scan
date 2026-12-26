@@ -176,10 +176,10 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Generate coverage and enforce the floor
-        # The floor starts just under the measured baseline (78.27% line
-        # coverage, aarch64-apple-darwin, 2026-12-26) to absorb runner
-        # variance, and only ever moves up: lowering it requires editing this
-        # file, where review will see it.
+        # The floor starts just under the measured baseline (77.07% line
+        # coverage, lcov, commit 886be7d — the README Measured Results
+        # figure) to absorb runner variance, and only ever moves up:
+        # lowering it requires editing this file, where review will see it.
         run: |
           cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
           python3 - <<'EOF'

@@ -45,3 +45,33 @@
 - AI 层已禁用；加载模型后 L2 推理会增加每次扫描的开销。
 - 检测能力基于 `tests/test_samples/` 中的样本语料测量。
   这是一个小语料库 —— 比率仅供参考，不具备统计显著性。
+
+## Case Study: The Streaming Early-Verdict O(n²) Regression
+
+The headline numbers above hide a regression class worth naming, because it
+is invisible to the benchmark that produced them.
+
+**The bug.** The streaming early-verdict attempt re-ran the FULL pipeline on
+the accumulated buffer on every chunk once the window filled. The comment
+said "attempt once"; the code had no state. A body arriving as one chunk —
+which is exactly what a benchmark client sends — executes the loop once and
+cannot show it. A body arriving as many network-sized chunks pays
+O(n²/chunk): each attempt rescans everything that arrived before it.
+
+**Measured.** 10 MiB payload, p50 end-to-end: **1905 ms** before the fix,
+**187 ms** after (~10.2×). The per-push performance gate stayed green the
+whole time — its 2000 ms threshold had been calibrated around the
+regression it was supposed to catch.
+
+**The fix, in two steps.** (1) ONE attempt per request, when the first
+window fills — the documented semantics; anything it misses is caught by
+the authoritative final scan. An intermediate per-window cadence was
+measured and still quadratic over the growing buffer. (2) The attempt scans
+at most `scan.stream_early_max_bytes` (default 1 MiB) of the arrived head —
+a body that arrives in one piece would otherwise pay a second full scan
+here.
+
+**The lesson.** A single-shot benchmark client and a chunked production
+upload exercise different code paths. Latency gates need a chunked-upload
+case, or they certify a path nobody uses. The regression test
+(`early_verdict_attempts_once`, `src/server/http.rs`) pins the cadence.

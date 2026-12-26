@@ -137,7 +137,7 @@ Payloads whose probability exceeds `scan.ai_threshold` produce a `critical` find
 
 **Model-missing behaviour:** when `ai_enabled = true` but no model is installed (or loading fails), the pipeline emits an `ai.model_missing` **Warn** finding instead of silently passing the payload. The model is loaded once at startup and shared immutably. If loading fails, the scanner logs a warning and runs in degraded mode; it does not refuse to start. `GET /api/v1/status` reports `ai_model_loaded`, `ai_model_version`, and `ai_fast_mode`.
 
-**Inference timeout and degradation.** A single inference call is bounded by `scan.ai_inference_timeout_ms` (default 2000; `0` disables the budget). The deadline is checked between windows, so a pathological payload cannot multiply into unbounded work. On expiry the analyzer **degrades rather than blocks**: it returns an `ai.inference_timeout` **Warn** finding and lets the other engines decide the verdict. This satisfies both halves of the fail-closed contract — a slow model can neither hang a request nor silently pass a payload, because the remaining layers still run and the degradation itself is recorded as a finding.
+**Inference timeout and degradation.** A single inference call is bounded by `scan.ai_inference_timeout_ms` (default 2000; `0` disables the budget). The deadline is checked between windows, so a pathological payload cannot multiply into unbounded work. On expiry the analyzer returns an `ai.inference_timeout` **Warn** finding and the other engines still run — a slow model can neither hang a request nor degrade silently. Whether that finding then *blocks* is policy: with `scan.fail_closed_on_stage_error = true` (the default) the scan escalates to `Verdict::Error`/block, because the engine did not finish judging; with the switch off it lands in Monitor. See *Fail-closed escalation* under the scan pipeline.
 
 **Drift monitoring.** Every inference probability is folded into a lock-free running mean (`DRIFT` counters: sample count, scaled score sum, flagged count). Once at least `DRIFT_MIN_SAMPLES` (20) inferences have been observed, `observe_score()` compares the running mean against `scan.ai_threshold`; a deviation larger than `scan.ai_drift_threshold_delta` (default 0.25; `0.0` disables monitoring) increments the `zephyrscan_ai_drift_events_total` metric and fires an **edge-triggered** warning log (rising edge into drift, info on recovery). Drift is **observability only** and is deliberately not a per-scan finding: it describes the fleet baseline, not the payload. Attaching it to individual scans previously flagged every benign file after a run of malicious traffic dragged the running mean up — measured at 27–62% benign false positives on the corpus gate from that mechanism alone. Current values are exposed through `observed_mean_score()`, `observed_count()`, and `observed_flagged()`.
 
@@ -380,8 +380,11 @@ with a listed prefix are downgraded to `info`, so a known false positive cannot
 escalate the verdict. This closes the false-positive loop without editing rules.
 
 The response layer decides whether to reject from `report.should_block()`
-(block/quarantine only) — so shadow mode never blocks even though the verdict is
-still reported as `malicious`.
+(block/quarantine only) — so shadow mode never blocks a policy verdict, and
+the verdict is still reported as `malicious`. One deliberate exception:
+stage-error escalation (`scan.fail_closed_on_stage_error`, default on)
+blocks even in shadow mode — an engine that could not finish judging is a
+fact about the engine, not a policy outcome being rehearsed.
 
 ### 4.6 Binary Analysis (L1.5)
 

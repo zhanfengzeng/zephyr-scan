@@ -1,3 +1,7 @@
+> **ARCHIVED 2026-12-26 — executed (S0, S2–S7 in commits c48a17f…ae47099;
+> S1 deferred to the maintainer: the repo stays private until the user
+> flips visibility). Successor: `docs/post-release-tasks.md`.**
+
 # ZephyrScan 开源发布计划
 
 > **目标函数**：开源 + 提升个人知名度（用户明确，2026-12-26）。不是产品采用率、不是商业化、不是替代 ClamAV/OPSWAT。

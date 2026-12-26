@@ -139,6 +139,13 @@ for f in conf/*.toml.example; do cp "$f" "${f%.example}"; done
 ./target/release/zephyr-scan --config conf/zephyrscan.toml
 ```
 
+The copied section files are **not loaded until you list them** — set
+`include = ["scan.toml", "acl.toml", ...]` in `conf/zephyrscan.toml` to
+activate them. Everything runs sensibly without any include: built-in rules
+apply, ACL is open on loopback, CDR/L3 stay off. Full YARA coverage needs
+the [zephyrscan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)
+repo cloned beside this one (`scan.rules_dir` already points at it).
+
 A 30-second transcript (clean vs blocked) is in [docs/demo.md](docs/demo.md).
 The example config listens on `127.0.0.1` with **no authentication and no
 TLS** — safe on a loopback. Before any network-reachable use, configure
@@ -153,13 +160,23 @@ curl -X POST http://localhost:8080/api/v1/scan \
 
 ```json
 {
-  "verdict": "malicious",
+  "verdict": "error",
   "score": 1.0,
   "findings": [
-    {"engine": "rule", "rule_id": "active.script_tag", "severity": "critical"}
-  ]
+    {
+      "engine": "precheck",
+      "rule_id": "pipeline.error",
+      "severity": "critical",
+      "message": "precheck rejected input: XML document declares DTD entities (possible entity expansion attack)"
+    }
+  ],
+  "action": "block"
 }
 ```
+
+`verdict: "error"` + `action: "block"` is the fail-closed contract — a payload
+the engine refuses to vouch for is not delivered (see
+[docs/demo.md](docs/demo.md) for a clean-vs-blocked pair).
 
 ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdict` from the JSON body.
 
@@ -216,7 +233,7 @@ listed command against a locally running engine.
 | False positives, default stack | **≤0.1%** (0–1/900; one borderline decode-layer sample) | as above | as above |
 | 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
 | Throughput | **2,274 req/s** at 100 concurrent | as above | as above |
-| Unit + integration tests | **675 passing / 0 failed** | `--all-features` | `cargo test` |
+| Unit + integration tests | **677 passing / 0 failed** | `--all-features` | `cargo test` |
 | Line coverage floor | **75% enforced** (77.07% measured, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these
@@ -314,7 +331,7 @@ Runs ZephyrScan (HTTP `:8080`, ICAP `:1344`) with a Redis cache, health-checked 
 
 ## 📌 Latest CI Evidence
 
-Each [release](../../releases) carries the benchmark, corpus-evaluation and
+Each [release](https://github.com/zhanfengzeng/zephyr-scan/releases) carries the benchmark, corpus-evaluation and
 SBOM artifacts generated from the tagged commit — fixed links, same gates
 CI enforces per push. The table above states the numbers; the releases
 prove them.
