@@ -312,6 +312,13 @@ docker compose up -d
 
 Runs ZephyrScan (HTTP `:8080`, ICAP `:1344`) with a Redis cache, health-checked and restarted automatically.
 
+## 📌 Latest CI Evidence
+
+Each [release](../../releases) carries the benchmark, corpus-evaluation and
+SBOM artifacts generated from the tagged commit — fixed links, same gates
+CI enforces per push. The table above states the numbers; the releases
+prove them.
+
 ## 📖 Documentation
 
 | | |
