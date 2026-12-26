@@ -25,7 +25,7 @@ jobs:
       matrix:
         target: [scan_payload, unpack_archives]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install nightly Rust
         uses: dtolnay/rust-toolchain@nightly
