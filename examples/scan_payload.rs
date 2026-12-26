@@ -6,7 +6,8 @@ use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A minimal XXE-shaped payload; swap in any bytes.
-    let payload = br#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>"#;
+    let payload =
+        br#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>"#;
 
     // In-process: no server needed — this is the same entry point the
     // ICAP/HTTP frontends call.

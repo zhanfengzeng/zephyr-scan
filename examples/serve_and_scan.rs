@@ -13,7 +13,9 @@ use serde_json::json;
 async fn main() {
     let app = Router::new().route("/scan", post(scan));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8799").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8799")
+        .await
+        .unwrap();
     println!("listening on http://127.0.0.1:8799/scan");
     axum::serve(listener, app).await.unwrap();
 }
