@@ -464,16 +464,32 @@ pub fn export(event: &SiemEvent, cfg: &SiemConfig) {
 /// The task owns the socket and drains the queue. UDP keeps one socket; TCP
 /// reconnects per failure rather than giving up, so a collector restart does
 /// not permanently disable export.
-pub fn start(cfg: SiemConfig) {
+pub fn start(cfg: SiemConfig) -> Option<tokio::task::JoinHandle<()>> {
+    start_with_shutdown(
+        cfg,
+        std::future::pending::<()>(), // never fires; the task lives forever
+    )
+}
+
+/// [`start`] with a shutdown signal (P3-5/D14).
+///
+/// On shutdown the export loop STOPS RECEIVING and drains whatever is
+/// already queued (bounded by a short deadline) before finishing — the
+/// old task was dropped with the process and silently lost up to
+/// `queue_capacity` events on every restart.
+pub fn start_with_shutdown(
+    cfg: SiemConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !cfg.enabled {
-        return;
+        return None;
     }
 
     let capacity = cfg.queue_capacity.max(1);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(capacity);
     install(tx);
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         tracing::info!(
             addr = %cfg.addr,
             format = cfg.format.as_str(),
@@ -482,6 +498,21 @@ pub fn start(cfg: SiemConfig) {
             "SIEM export started"
         );
 
+        let mut shutdown = std::pin::pin!(shutdown);
+        /// One UDP send with stats (shared by loop and drain).
+        async fn send_udp(socket: &tokio::net::UdpSocket, line: &str, addr: &str) {
+            match socket.send_to(line.as_bytes(), addr).await {
+                Ok(_) => {
+                    stats().sent.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    let failed = stats().failed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if failed % 100 == 1 {
+                        tracing::warn!(error = %err, "SIEM export send failed");
+                    }
+                }
+            }
+        }
         match cfg.transport {
             SiemTransport::Udp => {
                 let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
@@ -491,24 +522,38 @@ pub fn start(cfg: SiemConfig) {
                         return;
                     }
                 };
-                while let Some(line) = rx.recv().await {
-                    match socket.send_to(line.as_bytes(), &cfg.addr).await {
-                        Ok(_) => {
-                            stats().sent.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(err) => {
-                            let failed = stats().failed.fetch_add(1, Ordering::Relaxed) + 1;
-                            if failed % 100 == 1 {
-                                tracing::warn!(error = %err, "SIEM export send failed");
-                            }
-                        }
+                loop {
+                    let line = tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        line = rx.recv() => match line {
+                            Some(l) => l,
+                            None => break,
+                        },
+                    };
+                    send_udp(&socket, &line, &cfg.addr).await;
+                }
+                // P3-5: drain what is still queued, deadline-bounded.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    match rx.try_recv() {
+                        Ok(line) => send_udp(&socket, &line, &cfg.addr).await,
+                        Err(_) => break,
                     }
                 }
             }
             SiemTransport::Tcp => {
                 use tokio::io::AsyncWriteExt;
                 let mut stream: Option<tokio::net::TcpStream> = None;
-                while let Some(line) = rx.recv().await {
+                loop {
+                    let line = tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        line = rx.recv() => match line {
+                            Some(l) => l,
+                            None => break,
+                        },
+                    };
                     // Append a newline so a stream collector can frame records.
                     let mut payload = line.into_bytes();
                     payload.push(b'\n');
@@ -533,9 +578,33 @@ pub fn start(cfg: SiemConfig) {
                         }
                     }
                 }
+                // P3-5: bounded drain for TCP as well.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    let Ok(line) = rx.try_recv() else { break };
+                    if stream.is_none() {
+                        stream = tokio::net::TcpStream::connect(&cfg.addr).await.ok();
+                    }
+                    let Some(s) = stream.as_mut() else {
+                        stats().failed.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    };
+                    let mut payload = line.into_bytes();
+                    payload.push(b'\n');
+                    if s.write_all(&payload).await.is_err() {
+                        stats().failed.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    stats().sent.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
-    });
+        tracing::info!(
+            sent = stats().sent.load(Ordering::Relaxed),
+            failed = stats().failed.load(Ordering::Relaxed),
+            "SIEM export drained and stopped"
+        );
+    }))
 }
 
 #[cfg(test)]

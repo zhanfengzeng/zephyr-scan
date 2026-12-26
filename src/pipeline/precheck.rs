@@ -146,17 +146,11 @@ pub fn handle_error(err: Error, cfg: &ScanConfig) -> Result<(), Error> {
 
 /// Infer format from payload content. Returns `"xml"`, `"hl7"`, `"json"`, or `None`.
 fn detect_format(req: &ScanRequest) -> Option<&'static str> {
-    // Prefer content-type header.
+    // Prefer the shared Content-Type map (P3-2) — this copy had drifted
+    // from the parser's (no `x-hl7` alias, different precedence).
     if let Some(ct) = &req.content_type {
-        let ct_lower = ct.to_ascii_lowercase();
-        if ct_lower.contains("xml") {
-            return Some("xml");
-        }
-        if ct_lower.contains("hl7") {
-            return Some("hl7");
-        }
-        if ct_lower.contains("json") {
-            return Some("json");
+        if let Some(format) = crate::pipeline::parser::structured_kind_from_content_type(ct) {
+            return Some(format.as_str());
         }
     }
 

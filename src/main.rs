@@ -306,7 +306,13 @@ async fn main() -> Result<()> {
     // SIEM export. The background task owns the socket and drains a bounded
     // queue; a slow or unreachable collector drops events rather than
     // stalling the scan path. No-op unless siem.enabled = true.
-    zephyr_scan::util::siem::start(settings.siem.clone());
+    // P3-5: the exporter gets a shutdown signal; the drain (queued events,
+    // deadline-bounded) is awaited in the shutdown sequence below.
+    let (siem_shutdown_tx, siem_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let siem_task =
+        zephyr_scan::util::siem::start_with_shutdown(settings.siem.clone(), async move {
+            let _ = siem_shutdown_rx.await;
+        });
 
     if settings.slo.enabled {
         tracing::info!(
@@ -583,6 +589,17 @@ async fn main() -> Result<()> {
         Err(_) => tracing::warn!("ICAP listener did not stop within the grace period"),
     }
 
+    // 5. Drain the SIEM queue (P3-5): queued export events get their send
+    // before the process exits — bounded, so an unreachable collector
+    // cannot hang the shutdown.
+    let _ = siem_shutdown_tx.send(());
+    if let Some(task) = siem_task {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), task).await {
+            Ok(_) => tracing::info!("SIEM export drained"),
+            Err(_) => tracing::warn!("SIEM export drain exceeded its deadline; exiting"),
+        }
+    }
+
     lifecycle.mark_stopped();
     tracing::info!("zephyr-scan stopped");
     Ok(())
@@ -593,14 +610,16 @@ async fn main() -> Result<()> {
 /// Monitors the rules directory for changes and reloads rules when needed.
 /// On compilation failure the old engine is preserved unchanged.
 async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_secs: u64) {
-    let mut last_modified = get_latest_modified(&rules_dir);
+    // P3-5: the full fingerprint (count + bytes + mtime) — deletions and
+    // in-place shrinks change it, where max-mtime alone never dropped.
+    let mut last_fp = rules_fingerprint(&rules_dir);
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
 
     loop {
         interval.tick().await;
 
-        let current_modified = get_latest_modified(&rules_dir);
-        if current_modified > last_modified {
+        let current_fp = rules_fingerprint(&rules_dir);
+        if current_fp != last_fp {
             tracing::info!(
                 dir = %rules_dir.display(),
                 "YARA rules changed, reloading"
@@ -608,7 +627,7 @@ async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_se
             match zephyr_scan::pipeline::rules::reload_global(&rules_dir, &ioc_dir) {
                 Ok(count) => {
                     tracing::info!(rules = count, "YARA rules hot-reloaded");
-                    last_modified = current_modified;
+                    last_fp = current_fp;
                 }
                 Err(err) => {
                     tracing::error!(
@@ -622,19 +641,30 @@ async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_se
 }
 
 /// Get the latest modification time of .yar files in a directory.
-fn get_latest_modified(dir: &PathBuf) -> std::time::SystemTime {
+/// Fingerprint of a rules directory: (file count, total bytes, latest
+/// mtime). P3-5: the old max-mtime-only signal could not see DELETIONS —
+/// removing a rule file never lowered the maximum, so the engine kept the
+/// deleted rule until some other file changed. Count and size both drop
+/// when files go away.
+fn rules_fingerprint(dir: &PathBuf) -> (usize, u64, std::time::SystemTime) {
+    let mut count = 0usize;
+    let mut total = 0u64;
     let mut latest = std::time::SystemTime::UNIX_EPOCH;
 
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                let dir_latest = get_latest_modified(&path);
-                if dir_latest > latest {
-                    latest = dir_latest;
+                let (c, t, l) = rules_fingerprint(&path);
+                count += c;
+                total += t;
+                if l > latest {
+                    latest = l;
                 }
             } else if path.extension().is_some_and(|ext| ext == "yar") {
                 if let Ok(metadata) = path.metadata() {
+                    count += 1;
+                    total += metadata.len();
                     if let Ok(modified) = metadata.modified() {
                         if modified > latest {
                             latest = modified;
@@ -645,7 +675,7 @@ fn get_latest_modified(dir: &PathBuf) -> std::time::SystemTime {
         }
     }
 
-    latest
+    (count, total, latest)
 }
 
 /// Report mode — CLI scan statistics.

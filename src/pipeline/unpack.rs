@@ -543,9 +543,12 @@ pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
     let reader = std::io::Cursor::new(data);
     let mut entry_count = 0usize;
 
+    // P3-6: the destination path is never written to (the extract fn
+    // captures every byte in memory); NUL keeps that honest on every
+    // platform instead of depending on a POSIX-only path.
     let result = sevenz_rust2::decompress_with_extract_fn(
         reader,
-        std::path::Path::new("/dev/null"),
+        std::path::Path::new(""),
         |entry, reader, _dest| {
             let path = entry.name().to_string();
 

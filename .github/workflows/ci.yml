@@ -11,6 +11,27 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  msrv:
+    name: MSRV (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+      # The declared MSRV (Cargo.toml rust-version) must keep compiling:
+      # dependencies move and break old compilers silently otherwise.
+      # `--locked` also proves Cargo.lock covers the build exactly.
+      - name: Check with the declared MSRV
+        run: cargo check --locked
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.80"]
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -63,7 +84,7 @@ jobs:
         run: cargo clippy --all-targets --all-features
 
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
 
       - name: Test
         run: cargo test --all-targets
@@ -348,3 +369,24 @@ jobs:
           tags: zephyrscan/zephyr-scan:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # P3-4: the supply-chain job covers Rust dependencies only — the
+      # runtime image layers (debian packages, curl) were never scanned.
+      # Trivy runs on the just-built image; the report is uploaded and
+      # CRITICAL findings in the image itself fail the job.
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: zephyrscan/zephyr-scan:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+          scanners: vuln
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-report
+          path: trx-*.txt

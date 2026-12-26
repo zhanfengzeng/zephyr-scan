@@ -361,6 +361,12 @@ pub enum ScanMode {
     Deep,
 }
 
+/// Shared HTTP client for async-scan callbacks (P3-6).
+fn callback_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
+
 /// Scan a single payload, consulting the cache first so identical payloads are
 /// not re-scanned.
 ///
@@ -544,7 +550,9 @@ async fn fire_callback(url: &str, report: &ScanReport, state: &AppState) {
         }
     };
 
-    let mut request = reqwest::Client::new()
+    // P3-6: one shared client (connection pooling, TLS session reuse) —
+    // a fresh client per callback re-handshooked every time.
+    let mut request = callback_client()
         .post(parsed.as_str())
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::CONTENT_TYPE, "application/json");

@@ -1,0 +1,22 @@
+# P3-4: dependency updates get an automated channel instead of manual
+# drift. Rust weekly (Cargo.lock refreshes), Actions weekly (action
+# versions), docker weekly (base image tags).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Security-relevant runtime: keep lockfile-only updates quiet.
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels: [ci]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    labels: [dependencies]

@@ -387,6 +387,9 @@ model_path = "models/zephyrscan-v1.onnx"
 # on its validation split. Installing that model without aligning this
 # threshold changes behaviour away from the measured 99.7%/0.33% — set
 # ai_threshold to the value in the model's metrics file.
+# NOTE: the shipped model (models/zephyrscan-v1.onnx) was trained and
+# calibrated with a threshold of 0.05 — see models/README.md and the
+# metrics file. 0.5 is the placeholder for an operator-supplied model.
 ai_threshold = 0.5
 
 # AI fast mode

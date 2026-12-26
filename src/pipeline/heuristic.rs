@@ -103,7 +103,10 @@ const ATTACHMENT_FIELD_HINTS: [&str; 4] = ["data", "photo", "attachment", "conte
 /// *shape*. What the exemption removes is a Warn on every legitimate
 /// clinical attachment — the false positives a healthcare gateway cannot
 /// ship with.
-fn is_declared_encoding(field: &crate::pipeline::FieldValue, all: &[crate::pipeline::FieldValue]) -> bool {
+fn is_declared_encoding(
+    field: &crate::pipeline::FieldValue,
+    all: &[crate::pipeline::FieldValue],
+) -> bool {
     let lower = field.value.to_ascii_lowercase();
     if lower.contains("^base64^") || lower.contains("^ba^") {
         return true;
@@ -140,11 +143,7 @@ fn declares_content_type(name: &str, value: &str) -> bool {
     // Compare the local segment: production parsers populate `name` with
     // the last path segment, but flattened/test views may carry the whole
     // dotted path — both shapes must work.
-    let n = name
-        .rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
+    let n = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
     let type_named = matches!(
         n.as_str(),
         "type" | "contenttype" | "content_type" | "mimetype" | "mediatype"
@@ -156,7 +155,8 @@ fn declares_content_type(name: &str, value: &str) -> bool {
     // MIME shape: `type "/" subtype`, optionally with parameters.
     let mime_shaped = v.len() <= 127
         && v.split('/').count() == 2
-        && v.chars().all(|c| c.is_ascii_alphanumeric() || " .+-/_;=".contains(c));
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || " .+-/_;=".contains(c));
     mime_shaped || v.to_ascii_lowercase().contains("base64")
 }
 
@@ -574,7 +574,9 @@ mod tests {
         let parsed = make_parsed(vec![("content", b64)]);
         let findings = analyze(&parsed, &cfg);
         assert!(
-            findings.iter().any(|f| f.rule_id == "heuristic.high_entropy"),
+            findings
+                .iter()
+                .any(|f| f.rule_id == "heuristic.high_entropy"),
             "a smuggled blob in a field merely NAMED content must stay checked"
         );
     }

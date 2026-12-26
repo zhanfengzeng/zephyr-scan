@@ -579,6 +579,12 @@ impl Default for ScanConfig {
 pub struct LlmConfig {
     /// Enable L3 analysis. Off by default.
     pub enabled: bool,
+    /// L3 over non-structured payloads (P3-3): when true, binary and
+    /// unknown-format payloads are reduced to an extracted printable-string
+    /// view and sent for LLM analysis too. OFF by default — sending
+    /// binary-derived content to an external service is an explicit
+    /// operator decision, not a default.
+    pub analyze_binary: bool,
     /// OpenAI-compatible chat-completions endpoint.
     pub endpoint: String,
     /// API key. Prefer reading from `ZEPHYR_LLM__API_KEY`.
@@ -647,6 +653,7 @@ impl Default for LlmConfig {
             prompt_template: "document".into(),
             prompt_file: String::new(),
             prompt_additions: String::new(),
+            analyze_binary: false,
         }
     }
 }
@@ -1148,6 +1155,21 @@ impl Settings {
         }
         if raw.get_table("reload").is_err() {
             self.reload = ReloadConfig::default();
+        }
+        // P3-5: the list had drifted from Settings — sandbox, model_dist
+        // and async_tasks sections were missing, so a partial config that
+        // omitted one of them kept the derived Default from the serde
+        // blanket default rather than this explicit path. Both produce the
+        // same values today, but the drift was invisible until they
+        // disagree.
+        if raw.get_table("sandbox").is_err() {
+            self.sandbox = crate::pipeline::sandbox::SandboxConfig::default();
+        }
+        if raw.get_table("model_dist").is_err() {
+            self.model_dist = crate::pipeline::model_dist::ModelDistConfig::default();
+        }
+        if raw.get_table("async_tasks").is_err() {
+            self.async_tasks = AsyncTasksConfig::default();
         }
     }
 }

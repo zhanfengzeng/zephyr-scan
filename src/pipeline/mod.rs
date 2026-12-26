@@ -827,6 +827,33 @@ fn prefix_findings(findings: &mut [Finding], path: &str) {
     }
 }
 
+/// A printable-string view of a binary payload for the L3 opt-in path
+/// (P3-3): runs of >= 5 printable characters, space-joined, capped — enough
+/// for an LLM to judge strings, URLs and markers a binary carries, without
+/// shipping raw binary bytes anywhere.
+fn binary_text_view(body: &[u8]) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for &b in body {
+        if (0x20..0x7f).contains(&b) && b != b'\r' && b != b'\n' {
+            run.push(b as char);
+        } else {
+            if run.len() >= 5 {
+                out.push_str(&run);
+                out.push(' ');
+            }
+            run.clear();
+        }
+        if out.len() >= 8192 {
+            break;
+        }
+    }
+    if run.len() >= 5 && out.len() < 8192 {
+        out.push_str(&run);
+    }
+    out
+}
+
 /// Pipeline run with L3 LLM analysis enabled.
 ///
 /// Runs the fast path (L1 + L2) first, then — if `llm.enabled` — asks the
@@ -888,8 +915,22 @@ pub async fn run_deep(
 
     // Re-parse to get extracted text. The fast path already parsed once,
     // but Parsed is not retained in the report.
-    let Ok(parsed) = parser::parse(req) else {
-        return report;
+    let parsed = parser::parse(req).ok();
+
+    // P3-3: binaries and unknown formats used to end L3 here (`Parsed::
+    // empty` → empty text → no analysis). With the explicit opt-in, they
+    // are reduced to a printable-string view and judged like any other
+    // content. OFF by default: see llm.analyze_binary.
+    let parsed = match parsed {
+        Some(p) => p,
+        None if llm_cfg.analyze_binary => {
+            let text = binary_text_view(&req.body);
+            if text.is_empty() {
+                return report;
+            }
+            parser::Parsed::from_text(text)
+        }
+        None => return report,
     };
 
     let analyzer = match llm::LlmAnalyzer::new(llm_cfg) {

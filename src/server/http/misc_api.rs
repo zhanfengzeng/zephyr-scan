@@ -1,0 +1,128 @@
+//! Probes and status: /health, /ready, /metrics, /api/v1/status.
+
+use super::*;
+
+pub(crate) async fn health() -> impl IntoResponse {
+    // Liveness only. This answers "the process is alive" and deliberately
+    // keeps answering yes while draining — restarting a draining instance
+    // would turn a clean rolling upgrade into dropped requests.
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "lifecycle": crate::util::lifecycle::global().state().as_str(),
+        })),
+    )
+}
+
+/// Decide readiness from the lifecycle state and the rule-corpus condition.
+///
+/// Split out from the handler so the decision can be tested exhaustively
+/// without touching the process-global lifecycle, which parallel tests share.
+///
+/// Running on the built-in rule set is a legitimate configuration, so the rule
+/// corpus only affects readiness when `readiness_require_rules` is set.
+pub(crate) fn readiness_decision(
+    lc_state: crate::util::lifecycle::LifecycleState,
+    rules_loaded: bool,
+    require_rules: bool,
+) -> (bool, &'static str) {
+    use crate::util::lifecycle::LifecycleState;
+
+    if require_rules && !rules_loaded {
+        return (false, "rule corpus not loaded");
+    }
+    match lc_state {
+        LifecycleState::Ready => (true, "ready"),
+        LifecycleState::Starting => (false, "still starting"),
+        LifecycleState::Draining => (false, "draining for shutdown"),
+        LifecycleState::Stopped => (false, "stopped"),
+    }
+}
+
+/// Readiness probe — should this instance receive traffic?
+///
+/// Returns `200` only in the `ready` state and `503` while starting, draining
+/// or stopped, so a load balancer removes the instance during a rolling
+/// upgrade while it is still serving its in-flight requests.
+///
+/// Kept separate from `/health` on purpose: conflating the two is what makes
+/// orchestrators route traffic to a terminating pod.
+pub(crate) async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    let lifecycle = crate::util::lifecycle::global();
+    let lc_state = lifecycle.state();
+    let rules_loaded = pipeline::rules::backend() == "yara-x";
+
+    let (is_ready, reason) = readiness_decision(
+        lc_state,
+        rules_loaded,
+        state.settings().server.readiness_require_rules,
+    );
+
+    let status = if is_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status,
+        Json(json!({
+            "ready": is_ready,
+            "lifecycle": lc_state.as_str(),
+            "reason": reason,
+            "in_flight": lifecycle.in_flight(),
+            "rules_loaded": rules_loaded,
+        })),
+    )
+}
+
+/// Prometheus metrics endpoint (text exposition format).
+///
+/// Exposes scan counts by verdict/action, cache hits, and a latency histogram.
+/// Intended to be scraped by Prometheus (or any compatible collector).
+pub(crate) async fn metrics() -> impl IntoResponse {
+    let mut body = crate::util::metrics::global().render_prometheus();
+    body.push_str(&crate::util::metrics::render_export_and_slo());
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
+    let settings = state.settings();
+    let scan = &settings.scan;
+    let (reloads_applied, reloads_rejected) = crate::util::lifecycle::global().reload_counts();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "policy_version": scan.policy_version,
+        "policy_generation": crate::cache::policy_generation(),
+        "rules_enabled": scan.rules_enabled,
+        "ai_enabled": scan.ai_enabled,
+        "ai_model_version": pipeline::analyzer::MODEL_VERSION,
+        "ai_model_loaded": pipeline::analyzer::global().is_some(),
+        "ai_fast_mode": scan.ai_fast_mode,
+        "rules_loaded": pipeline::rules::rule_count(),
+        "rules_backend": pipeline::rules::backend(),
+        "rules_version": pipeline::rules::global_version(),
+        "rules_history": pipeline::rules::history_len(),
+        "ioc_enabled": scan.ioc_enabled,
+        "ioc_loaded": pipeline::ioc::loaded_count(),
+        "max_body_bytes": scan.max_body_bytes,
+        "cache_enabled": settings.cache.enabled,
+        "cdr_enabled": settings.cdr.enabled,
+        // Config hot-reload. The two counters are separate so that "nothing has
+        // changed" and "your edit was refused" are distinguishable without
+        // reading logs — a rejected policy edit is otherwise invisible from
+        // outside, and an operator has no way to tell whether the threshold
+        // they just set is in force.
+        "config_reload_enabled": settings.reload.enabled,
+        "config_reloads_applied": reloads_applied,
+        "config_reloads_rejected": reloads_rejected,
+    }))
+}

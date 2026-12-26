@@ -413,13 +413,17 @@ async fn dispatch_request(
 
 /// OPTIONS — capability advertisement.
 async fn handle_options(reader: &mut BufReader<TcpStream>, state: &AppState) -> crate::Result<()> {
+    // P3-6: advertise the ACTUAL concurrency cap, not a hardcoded 256 —
+    // a client throttling to the advertised number was lied to whenever
+    // server.max_concurrency differed.
+    let max_conn = state.settings().server.max_concurrency.max(1);
     let headers = format!(
         "Methods: RESPMOD, REQMOD\r\n\
          Allow: 204\r\n\
          Preview: {}\r\n\
          Service: ZephyrScan\r\n\
          ISTag: \"{}\"\r\n\
-         Max-Connections: 256\r\n\
+         Max-Connections: {max_conn}\r\n\
          Options-TTL: 3600\r\n",
         state.settings().scan.icap_preview_bytes,
         escape_header_value(&istag(state)),
@@ -600,8 +604,14 @@ async fn handle_preview(
             "ICAP preview hit, early block"
         );
 
-        // Drain remaining data (skip up to 64KB to avoid blocking).
+        // Drain remaining data (up to 64KB). P3-6: after a preview hit the
+        // rest of the body is discarded — the connection is half-closed
+        // rather than reused, because whatever survives the drain cap
+        // would desynchronise the next request's framing on keep-alive.
+        // The keep-alive loop then sees EOF on its next read and exits.
         let _ = drain_remaining(reader, 64 * 1024).await;
+        use tokio::io::AsyncWriteExt;
+        let _ = reader.get_mut().shutdown().await;
 
         state
             .record_scan(
@@ -949,6 +959,17 @@ fn istag(state: &AppState) -> String {
     )
 }
 
+/// Lowercase verdict name for protocol headers, matching the JSON API
+/// (the Debug form printed `Malicious` where the API says `malicious`).
+fn verdict_str(v: &pipeline::Verdict) -> &'static str {
+    match v {
+        pipeline::Verdict::Clean => "clean",
+        pipeline::Verdict::Suspicious => "suspicious",
+        pipeline::Verdict::Malicious => "malicious",
+        pipeline::Verdict::Error => "error",
+    }
+}
+
 /// Escape a value for safe inclusion inside a quoted ICAP header.
 ///
 /// ICAP header values are CRLF-delimited; a raw `"` would terminate the quoted
@@ -1071,10 +1092,10 @@ async fn write_no_modification_response(
 ) -> crate::Result<()> {
     let headers = format!(
         "ISTag: \"{}\"\r\n\
-         X-Scan-Verdict: {:?}\r\n\
+         X-Scan-Verdict: {}\r\n\
          Encapsulated: null-body=0\r\n",
         escape_header_value(&istag(state)),
-        report.verdict
+        verdict_str(&report.verdict)
     );
     stream
         .write_all(format!("ICAP/1.0 204 No Content\r\n{headers}\r\n").as_bytes())
@@ -1166,12 +1187,12 @@ async fn write_blocked_response(
 
     let headers = format!(
         "ISTag: \"{}\"\r\n\
-         X-Scan-Verdict: {:?}\r\n\
+         X-Scan-Verdict: {}\r\n\
          X-Infection-Found: Type=0; Resolution=2; Threat={}\r\n\
          Encapsulated: {}\r\n\
          Transfer-Encoding: chunked\r\n",
         escape_header_value(&istag(state)),
-        report.verdict,
+        verdict_str(&report.verdict),
         escape_header_value(&threat_name),
         encapsulated_header,
     );
@@ -1647,7 +1668,7 @@ mod tests {
             "monitor verdict still 204: {resp}"
         );
         assert!(
-            resp.contains("X-Scan-Verdict: Suspicious"),
+            resp.contains("X-Scan-Verdict: suspicious"),
             "the res-hdr content type (application/json) must reach the scan: {resp}"
         );
     }

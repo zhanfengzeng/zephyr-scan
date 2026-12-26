@@ -22,6 +22,18 @@ pub enum Format {
     Unknown,
 }
 
+impl Format {
+    /// Stable lowercase name (P3-2, shared with the precheck type map).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Format::Xml => "xml",
+            Format::Hl7 => "hl7",
+            Format::Json => "json",
+            Format::Unknown => "unknown",
+        }
+    }
+}
+
 /// A single extracted field: its path in the document and its text value.
 ///
 /// Paths are dot-separated and format-specific:
@@ -72,6 +84,21 @@ impl Parsed {
             values: Vec::new(),
         }
     }
+
+    /// A Parsed carrying only text — the binary opt-in path for L3 (P3-3).
+    /// No structural fields: the heuristic layer is skipped for it, the
+    /// LLM layer judges the text.
+    pub fn from_text(text: String) -> Self {
+        Self {
+            format: Format::Unknown,
+            fields: Vec::new(),
+            node_count: 0,
+            max_depth: 0,
+            findings: Vec::new(),
+            text,
+            values: Vec::new(),
+        }
+    }
 }
 
 /// Hard cap on visited nodes, independent of byte size. Protects against
@@ -101,17 +128,26 @@ pub fn parse(req: &ScanRequest) -> Result<Parsed, Error> {
 }
 
 /// Determine format from the declared content-type, falling back to sniffing.
+/// Declared structured kind from a Content-Type value (P3-2: ONE map,
+/// used by the parser and the precheck type-consistency check — the two
+/// had drifted on aliases like `x-hl7`).
+pub(crate) fn structured_kind_from_content_type(ct: &str) -> Option<Format> {
+    let ct = ct.to_ascii_lowercase();
+    if ct.contains("hl7") || ct.contains("x-hl7") {
+        Some(Format::Hl7)
+    } else if ct.contains("xml") {
+        Some(Format::Xml)
+    } else if ct.contains("json") {
+        Some(Format::Json)
+    } else {
+        None
+    }
+}
+
 fn detect_format(req: &ScanRequest) -> Format {
     if let Some(ct) = &req.content_type {
-        let ct = ct.to_ascii_lowercase();
-        if ct.contains("hl7") || ct.contains("x-hl7") {
-            return Format::Hl7;
-        }
-        if ct.contains("xml") {
-            return Format::Xml;
-        }
-        if ct.contains("json") {
-            return Format::Json;
+        if let Some(format) = structured_kind_from_content_type(ct) {
+            return format;
         }
     }
 

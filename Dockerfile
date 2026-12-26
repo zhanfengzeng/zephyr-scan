@@ -1,4 +1,7 @@
 # --- 构建阶段 ---------------------------------------------------------
+# Base images are tag-pinned; repinning by digest is a deliberate release
+# step (see docs/supply-chain.md) — CI scans the built image with Trivy so
+# a vulnerable base surfaces there rather than in production.
 FROM rust:1.83-slim AS builder
 
 WORKDIR /build
