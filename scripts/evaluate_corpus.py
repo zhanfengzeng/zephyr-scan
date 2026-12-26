@@ -83,6 +83,19 @@ GATE = {
     "min_clean_samples": 100,
 }
 
+# Gate values when the engine runs WITH the L2 model installed
+# (`--with-model`): the AI layer's whole job is held-out variant coverage,
+# so the floors rise to the brief's targets. Baseline: 99.7% / 0.33%
+# (models/README.md, commit 886be7d).
+GATE_WITH_MODEL = {
+    "min_detection_rate": 0.85,      # project brief: variant detection >= 85%
+    "min_core_family_rate": 0.95,
+    "min_variant_family_rate": 0.80,
+    "max_fp_rate": 0.03,
+    "min_malicious_samples": 30,
+    "min_clean_samples": 100,
+}
+
 CONTENT_TYPES = {
     ".xml": "application/xml",
     ".hl7": "application/hl7-v2",
@@ -255,19 +268,20 @@ def render_markdown(result: dict, corpus: Path, gated: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def gate_failures(result: dict) -> list[str]:
+def gate_failures(result: dict, with_model: bool = False) -> list[str]:
+    gate = GATE_WITH_MODEL if with_model else GATE
     m, c = result["malicious"], result["clean"]
     failures = []
-    if m["n"] < GATE["min_malicious_samples"]:
-        failures.append(f"corpus too small: {m['n']} malicious samples (min {GATE['min_malicious_samples']})")
-    if c["n"] < GATE["min_clean_samples"]:
-        failures.append(f"corpus too small: {c['n']} benign samples (min {GATE['min_clean_samples']})")
+    if m["n"] < gate["min_malicious_samples"]:
+        failures.append(f"corpus too small: {m['n']} malicious samples (min {gate['min_malicious_samples']})")
+    if c["n"] < gate["min_clean_samples"]:
+        failures.append(f"corpus too small: {c['n']} benign samples (min {gate['min_clean_samples']})")
     det = m["detected"] / m["n"] if m["n"] else 0.0
-    if det < GATE["min_detection_rate"]:
-        failures.append(f"detection {det:.1%} < {GATE['min_detection_rate']:.0%}")
+    if det < gate["min_detection_rate"]:
+        failures.append(f"detection {det:.1%} < {gate['min_detection_rate']:.0%}")
     fp = c["flagged"] / c["n"] if c["n"] else 1.0
-    if fp > GATE["max_fp_rate"]:
-        failures.append(f"false-positive rate {fp:.2%} > {GATE['max_fp_rate']:.0%}")
+    if fp > gate["max_fp_rate"]:
+        failures.append(f"false-positive rate {fp:.2%} > {gate['max_fp_rate']:.0%}")
     # Aggregate per base family (families are stored with their obfuscation
     # layer suffix — "sqli+b64" etc. — and each family×layer slice is too
     # small to gate on its own).
@@ -281,8 +295,8 @@ def gate_failures(result: dict) -> list[str]:
         if s["n"] < 10:  # families below this count are reported, not gated
             continue
         floor = (
-            GATE["min_core_family_rate"] if base in CORE_FAMILIES
-            else GATE["min_variant_family_rate"]  # variant tier, incl. unknown families
+            gate["min_core_family_rate"] if base in CORE_FAMILIES
+            else gate["min_variant_family_rate"]  # variant tier, incl. unknown families
         )
         rate = s["detected"] / s["n"]
         if rate < floor:
@@ -299,6 +313,14 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None, help="markdown report path")
     ap.add_argument("--json-out", type=Path, default=None, help="json results path")
     ap.add_argument("--gate", action="store_true", help="exit non-zero on gate failure")
+    ap.add_argument(
+        "--with-model",
+        action="store_true",
+        help="gate against the WITH-model floors (GATE_WITH_MODEL): use this "
+        "against an engine running scan.ai_enabled = true with the trained "
+        "model installed. The no-model floors stay the default so the gate "
+        "never silently certifies a stack it did not measure.",
+    )
     args = ap.parse_args()
 
     result = evaluate(args.url, args.corpus)
@@ -322,7 +344,7 @@ def main() -> None:
         print(f"wrote {args.json_out}")
 
     if args.gate:
-        failures = gate_failures(result)
+        failures = gate_failures(result, with_model=args.with_model)
         if failures:
             print("\ngate FAILURES:", file=sys.stderr)
             for f in failures:

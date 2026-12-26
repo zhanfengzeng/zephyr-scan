@@ -47,7 +47,7 @@ jobs:
             --url http://127.0.0.1:8080 \
             --out benchmark-release.md --json benchmark-release.json --gate
 
-      - name: Corpus evaluation with gates
+      - name: Corpus evaluation with gates (default stack)
         run: |
           python3 scripts/build_dataset.py --preset ci --out data-release
           python3 scripts/evaluate_corpus.py \

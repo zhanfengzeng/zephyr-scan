@@ -161,6 +161,97 @@ jobs:
         # see that file before adding to it.
         run: cargo deny check advisories licenses sources
 
+  model-eval:
+    # L2 evidence path (N7): the no-model corpus gate covers the default
+    # stack; this job measures the WITH-model floors only when the model
+    # artifact is present. The model is reproducible from the committed
+    # recipe (build_dataset -> train_model), so the job builds it rather
+    # than trusting a binary.
+    name: corpus evaluation with the L2 model
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: model-eval
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install torch (CPU)
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Build corpus and train the model
+        run: |
+          python3 scripts/build_dataset.py --out data
+          python3 scripts/train_model.py
+
+      - name: Start scanner with the model enabled
+        run: |
+          cp conf/scan.toml.example conf/local_scan.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("conf/local_scan.toml")
+          t = p.read_text()
+          t = t.replace("ai_enabled = false", "ai_enabled = true", 1)
+          t = t.replace("ai_threshold = 0.5", "ai_threshold = 0.05", 1)
+          p.write_text(t)
+          PY
+          cp conf/zephyrscan.toml.example conf/local_main.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("conf/local_main.toml")
+          t = p.read_text()
+          t = t.replace("http_addr = \"127.0.0.1:8080\"", "http_addr = \"127.0.0.1:8082\"", 1)
+          t = t.replace('include = []', 'include = ["local_scan.toml"]', 1)
+          p.write_text(t)
+          PY
+          ./target/release/zephyr-scan --config conf/local_main.toml > server-model.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8082/health > /dev/null 2>&1 && echo ready && exit 0
+            sleep 1
+          done
+          echo "::error::model scanner did not become ready"; cat server-model.log; exit 1
+
+      - name: Enforce WITH-model detection floors
+        run: |
+          python3 scripts/evaluate_corpus.py \
+            --url http://127.0.0.1:8082 \
+            --corpus data/test \
+            --out corpus-eval-model-ci.md \
+            --json-out corpus-eval-model-ci.json \
+            --gate --with-model
+
+      - name: Upload model evaluation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-eval-model
+          path: |
+            corpus-eval-model-ci.md
+            corpus-eval-model-ci.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-server-log
+          path: server-model.log
+          if-no-files-found: ignore
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest
