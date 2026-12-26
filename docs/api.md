@@ -186,6 +186,34 @@ curl -sS -X POST http://localhost:8080/api/v1/scan \
   --data-binary @sample.xml | jq
 ```
 
+
+#### The `explain` section
+
+Every scan response carries an `explain` object (null on fail-closed stub
+reports) — the verdict's evidence chain:
+
+```json
+{
+  "explain": {
+    "contributing": [
+      { "engine": "rule", "rule_id": "xml.xxe.doctype", "severity": "critical",
+        "weight": 1.0, "occurrences": 2 }
+    ],
+    "suppressed": [],
+    "fusion": { "score": 1.0, "suspect_threshold": 0.3, "block_threshold": 0.8,
+                "critical_short_circuit": true, "raw_findings": 2, "distinct_evidence": 1 },
+    "layers": [
+      { "layer": "rules", "status": { "kind": "ran_hit", "findings": 2 } },
+      { "layer": "ai",   "status": { "kind": "off", "flag": "scan.ai_enabled" } }
+    ],
+    "action": { "verdict": "malicious", "action": "block", "shadowed": false }
+  }
+}
+```
+
+`contributing` lists the deduplicated evidence with fusion weights;
+`layers` tells you which detection layers actually ran — a "clean" verdict
+always says who looked.
 ### `POST /api/v1/scan/async`
 
 Submit a payload for **asynchronous** scanning. Returns `202 Accepted` with a
@@ -576,6 +604,30 @@ A fresh reload clears the redo stack, since it forks history.
 | Code | Meaning |
 |---|---|
 | `409 Conflict` | No rolled-back rule set is available to redo |
+
+## Finding Rule-ID Catalog
+
+Every finding carries a stable `rule_id`. The families:
+
+| Prefix | Layer | Severity | Meaning |
+|---|---|---|---|
+| `xml.*`, `hl7.*`, `json.*` | Parser / heuristics | Warn–Critical | Structural threats: XXE, entity bombs, injection |
+| `heuristic.*` | L1.5 | Warn | Entropy, encoded content, field anomalies, VBA/PDF heuristics |
+| `rule.*` (YARA identifiers) | L1 | per rule meta | Signature matches (severity from the rule's `meta.severity`) |
+| `ioc.hash_match` | L1 | Critical | Payload digest matches the blocklist |
+| `ioc.url_match`, `ioc.domain_match`, `ioc.ip_match` | L1 | Critical | Content references a known-bad URL/domain/IP |
+| `decoder.<original_id>` | Decoder | per original | A threat matched only in a decoded view (base64/hex/QP) |
+| `ai.classifier`, `ai.fast_*` | L2 | Critical/Warn | Model verdict |
+| `llm.*` | L3 | Warn | LLM analysis findings and stage errors |
+| `sandbox.*` | L3 | Warn–Critical | Sandbox verdicts and stage errors |
+| `pipeline.error`, `pipeline.request_budget_exceeded` | Core | Critical | Fail-closed: the engine could not finish judging |
+| `binary.*` | Precheck/unpack | Critical | Rejected types, bomb guards, budget ceilings, SFX archives |
+| `rtf.embedded_object` | Precheck | Warn | RTF carries an embedded OLE object |
+| `vba.decompress_timeout` | L1.5 | Warn | VBA container scan exceeded its time budget (stage error) |
+
+Stage errors (`rules.scan_timeout`, `ai.inference_error`, `llm.request_error`,
+`sandbox.submit_error`, …) escalate the whole scan to `verdict: error` /
+`action: block` under the default `scan.fail_closed_on_stage_error = true`.
 
 ## Authentication, Roles and Tenancy
 

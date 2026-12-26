@@ -287,6 +287,57 @@ Operational notes:
   `slo` log target, and set `min_samples` high enough that a restart does not
   page anyone.
 
+## Detection Extras
+
+### The imported rule library (V1)
+
+The signature repository ships ~6,000 community YARA rules (APT, crime,
+exploit families) in `yara/imported/`. They are compiled **only** under the
+explicit opt-in, because they carry a real scan cost:
+
+```toml
+# conf/scan.toml
+[scan]
+rules_imported_enabled = true
+```
+
+Measured on the reference hardware: 10 MB XML p50 151.7 → ~209 ms (+38%)
+with 5,345 rules active versus 24. Incompatible upstream files are skipped
+individually and counted in the load log (`imported_compiled` /
+`imported_skipped`) — the engine always starts. Measure on your own traffic
+before enabling fleet-wide.
+
+### String IOCs (V4)
+
+Beside the digest blocklists, drop URL / domain / IP indicators into the
+IOC directory — matched against extracted document text on every scan:
+
+```
+conf point (scan.ioc_dir)/
+├── md5.txt, sha1.txt, sha256.txt   # digest blocklists (existing)
+├── urls.txt                        # http(s)://… one per line
+├── domains.txt                     # evil.example.com
+└── ips.txt                         # 10.0.0.1
+```
+
+`#` comments allowed; malformed lines are rejected at load (they would
+silently match nothing). Hits are **Critical** findings
+(`ioc.url_match` / `ioc.domain_match` / `ioc.ip_match`).
+
+### CDR text fallback (V5)
+
+```toml
+# conf/cdr.toml
+[cdr]
+text_fallback = true
+```
+
+When structural reconstruction declines (unsupported type), the engine can
+still deliver the extracted **plain text** — structure and every
+active-content vector dropped, human-readable content preserved — through
+the same mandatory re-scan gate. Off by default: the decline-is-final
+behaviour is the conservative default.
+
 ## Multi-Tenant Deployment
 
 Two independent switches, both off by default. See `conf/rbac.toml.example` and

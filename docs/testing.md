@@ -1,4 +1,4 @@
-# Testing Documentation
+| `cache/mod.rs` | 15 || `sandbox.rs` | 30 || `ioc.rs` | 14 || `cdr.rs` | 25 || `analyzer.rs` | 43 || `unpack.rs` | 7 || `rules.rs` | 25 || `pdf.rs` | 29 |# Testing Documentation
 
 ## Test Structure
 

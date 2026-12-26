@@ -545,6 +545,49 @@ The rebuilt copy is deliverable **only if the re-scan comes back `Clean`**. A su
 
 **Resource bounds.** Reconstruction is bounded by `cdr.max_bytes`, `cdr.max_archive_entries`, `cdr.max_decompressed_bytes` and `scan.binary_unpack_max_depth`, so a disarm attempt cannot become a decompression-bomb or unbounded-recursion vector. Archive entries that are oversized, unreadable, or that do not themselves scan clean are dropped; an archive exceeding the entry limit is declined outright rather than partially rebuilt.
 
+## Verdict Explainability (C2/V2)
+
+Every `ScanReport` carries an `explain` section derived from the same data
+`verdict::decide` computes, so the explanation cannot disagree with the
+verdict:
+
+| Section | Content |
+|---|---|
+| `contributing` | Deduplicated evidence that drove the score, each with its fusion weight (0.1/0.4/1.0) and how many raw findings (decoded views) it collapsed |
+| `suppressed` | What the exception prefixes pardoned, naming the matching prefix |
+| `fusion` | Score, both thresholds, Critical short-circuit flag, raw vs distinct evidence counts |
+| `layers` | Per-layer outcome: `ran_hit{n}` / `ran_no_hit` / `off{flag}` — a "clean" verdict says which layers actually looked |
+| `action` | Verdict → action mapping and shadow handling |
+
+The fail-closed stub (`ScanReport::failed`) carries no explanation — its
+single `pipeline.error` finding IS the explanation. Reports from before
+the field existed deserialize with `explain: null` (cache back-compat).
+
+The explanation closes into every consumer: the HTTP response body, the
+SIEM digest (`explain=` in CEF/LEEF/syslog: layer statuses + top-4
+evidence + weights), and the report database (`explain` JSON column).
+
+## Capability Declaration (C1)
+
+`GET /api/v1/capabilities` returns the engine's shape as machine-readable
+JSON, **generated from the same tables the pipeline dispatches on** (format
+detection, reject decisions, stage switches) — never a hand-written second
+truth. Reloads are reflected on the next request:
+
+- `formats` — structured / heuristic / unpack / reject / expand per format
+- `stages` — live switches (`loaded`, `builtin_fallback`, `off{flag}`, …)
+- `limits` — the resource ceilings (`max_body_bytes`, `MAX_NODES`, …)
+- `egress` — the posture of every outbound-capable layer (`opt_in` until enabled)
+
+## String IOC Matching (V4)
+
+Stage 4.6: URL/domain/IP indicators from `urls.txt` / `domains.txt` /
+`ips.txt` (beside the digest blocklists) matched against the parser's
+extracted text and field values — never raw binary noise. Word-boundary
+matching throughout: `notevil.example.com` does not match
+`evil.example.com`; an IP inside a longer token (a digest) does not match.
+Hits are Critical `ioc.{url,domain,ip}_match` findings.
+
 ## Fail-Closed
 
 The engine **never fails open**:
