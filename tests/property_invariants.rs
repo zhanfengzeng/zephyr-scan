@@ -88,8 +88,8 @@ proptest! {
 
         let merged = zephyr_scan::config::reload::merge(&current, candidate);
         for name in zephyr_scan::config::reload::restart_required_names() {
-            let a = zephyr_scan::config::reload::setting_json(&merged, name);
-            let c = zephyr_scan::config::reload::setting_json(&current, name);
+            let a = zephyr_scan::config::reload::setting_json(&merged, name.as_str());
+            let c = zephyr_scan::config::reload::setting_json(&current, name.as_str());
             if a != c {
                 return Err(proptest::test_runner::TestCaseError::fail(format!(
                     "merge leaked restart-required field {name}: merged {a:?} vs running {c:?}"

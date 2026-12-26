@@ -19,9 +19,24 @@ limitations), or **open**.
 | Direction (2026-12-27) | A1–A3 | Facts generator, anchor ban, audit-doc consolidation | fixed | this commit |
 | Direction | C1 | Capability declaration endpoint | fixed | this commit |
 | Direction | B1 | Invariant property tests | fixed | this commit |
-| Direction | B2 | Config metadata derivation (macro-generated reload tables) | open — next structural change, after the property baseline stabilizes | — |
-| Direction | C2, C3 | Verdict explain field; miss-transparency gate metric | open — next | — |
+| Direction | C2 | Verdict explain field | fixed | `a2b494f` |
+| Direction | C3 | Miss-transparency gate metric | fixed | this commit |
+| Direction | B2 | Config metadata derivation | fixed — policy table, not macros (see below) | this commit |
 
 Verification carried per round: full `cargo test`, clippy clean, and the
 corpus gate re-run (detection/FP) whenever a change touched detection or
 fusion — the loop documented in `docs/testing.md`.
+
+## B2 note (implementation shape)
+
+The macros sketched in the direction doc became a plain policy table:
+`SECTION_POLICIES` in `src/config/reload.rs` is the single declaration —
+RELOADABLE_SECTIONS, RESTART_REQUIRED, RESTART_REASONS, FIELD_RELOADABLE,
+the section diff and the merge freeze all derive from it, and
+`every_section_has_a_policy` fails when a Settings section has no row.
+Object-valued frozen fields expand to `section.field.*` wildcards; scalars
+to exact names; whole-frozen sections to `section.*` (server is now
+reported as `server.*` rather than five exact names — same behaviour,
+coarser report). The merge itself stays hand-written field assignments,
+guarded by the `prop_merge_freezes_every_restart_required_field` property
+over the DERIVED name list.

@@ -81,6 +81,10 @@ GATE = {
     "max_fp_rate": 0.03,             # benign test docs
     "min_malicious_samples": 30,
     "min_clean_samples": 100,
+    # C3 (miss transparency): a family where the engine detects NOTHING is a
+    # blind spot, not a rate problem — it fails the gate regardless of the
+    # per-family floors.
+    "allow_blind_families": False,
 }
 
 # Gate values when the engine runs WITH the L2 model installed
@@ -94,6 +98,7 @@ GATE_WITH_MODEL = {
     "max_fp_rate": 0.03,
     "min_malicious_samples": 30,
     "min_clean_samples": 100,
+    "allow_blind_families": False,
 }
 
 CONTENT_TYPES = {
@@ -248,6 +253,21 @@ def render_markdown(result: dict, corpus: Path, gated: bool) -> str:
         if len(result["flagged_clean"]) > 20:
             lines.append(f"- ... {len(result['flagged_clean']) - 20} more")
 
+    # C3: miss transparency — per-family visibility, blind families named.
+    agg3: dict[str, dict[str, int]] = {}
+    for fam, st in result["families"].items():
+        base = fam.split("+")[0]
+        slot = agg3.setdefault(base, {"n": 0, "detected": 0})
+        slot["n"] += st["n"]
+        slot["detected"] += st["detected"]
+    lines += [
+        "",
+        "## Miss transparency (C3)",
+        "",
+        f"- families visible (>=1 detection): **{sum(1 for st in agg3.values() if st['detected'] > 0)}/{len(agg3)}**",
+        f"- blind families (0 detections): **{', '.join(sorted(b for b, st in agg3.items() if st['detected'] == 0)) or 'none'}**",
+        f"- partial families: {sum(1 for st in agg3.values() if 0 < st['detected'] < st['n'])}",
+    ]
     missed_total = [fam for fam, s in result["families"].items() if s["missed"]]
     if missed_total:
         lines += ["", "## Missed samples", ""]
@@ -294,6 +314,11 @@ def gate_failures(result: dict, with_model: bool = False) -> list[str]:
     for base, s in sorted(agg.items()):
         if s["n"] < 10:  # families below this count are reported, not gated
             continue
+        if not gate.get("allow_blind_families", False) and s["detected"] == 0:
+            failures.append(
+                f"blind family: {base} has 0/{s['n']} detections — the engine "
+                "cannot see this attack class at all (miss-transparency gate, C3)"
+            )
         floor = (
             gate["min_core_family_rate"] if base in CORE_FAMILIES
             else gate["min_variant_family_rate"]  # variant tier, incl. unknown families
@@ -327,6 +352,19 @@ def main() -> None:
     m, c = result["malicious"], result["clean"]
     det = m["detected"] / m["n"] if m["n"] else 0.0
     fp = c["flagged"] / c["n"] if c["n"] else 0.0
+    blind = [b for b, s in {
+        fam.split("+")[0]: None for fam in result["families"]
+    }.items()]
+    agg2: dict[str, dict[str, int]] = {}
+    for fam, st in result["families"].items():
+        base = fam.split("+")[0]
+        slot = agg2.setdefault(base, {"n": 0, "detected": 0})
+        slot["n"] += st["n"]
+        slot["detected"] += st["detected"]
+    blind = sorted(b for b, st in agg2.items() if st["n"] >= 10 and st["detected"] == 0)
+    partial = sorted(b for b, st in agg2.items() if st["n"] >= 10 and 0 < st["detected"] < st["n"])
+    print(f"miss transparency: {len(agg2) - len(blind)}/{len(agg2)} families visible, "
+          f"{len(blind)} blind, {len(partial)} partial{': ' + ', '.join(blind) if blind else ''}")
     print(f"detection: {m['detected']}/{m['n']} ({det:.1%})")
     print(f"false positives: {c['flagged']}/{c['n']} ({fp:.2%})")
 

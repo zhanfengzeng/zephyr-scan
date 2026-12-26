@@ -66,136 +66,240 @@ use std::time::SystemTime;
 use crate::config::Settings;
 
 /// The restart-required settings, in the order they are reported.
-const RESTART_REQUIRED: &[&str] = &[
-    "server.http_addr",
-    "server.icap_addr",
-    "server.max_concurrency",
-    "server.shutdown_drain_delay_ms",
-    "server.shutdown_grace_ms",
-    // (server.readiness_require_rules moved to FIELD_RELOADABLE — /ready
-    // reads it per request; the old "listener resolves it at startup"
-    // reason described a frozen field that was actually live. H3.)
-    // H3: routes are registered at router build time — reloading this
-    // reported Applied while the /api/v1/report/* endpoints stayed 404.
-    "report.api_enabled",
-    // H3: the export channel and its queue are constructed once, at
-    // startup; enabling siem on reload left the sender uninstalled while
-    // the log said Applied.
-    "siem.enabled",
-    "siem.queue_capacity",
-    // M1: consumed by tasks constructed at startup; a reloaded value would
-    // sit in Settings with no reader.
-    "rules_dist.*",
-    "model_dist.*",
-    // P0-3: the request-deadline wrapper is fixed when the router is built.
-    // (`scan.max_body_bytes` stays reloadable by design: the scan handlers
-    // enforce it from the live settings while streaming — the router-level
-    // DefaultBodyLimit is only a hard ceiling frozen at startup, so a
-    // reload can tighten the limit live and loosen it up to that ceiling.)
-    "scan.request_deadline_ms",
-    "tls.*",
-    "logging.*",
-    "cache.enabled",
-    "cache.redis.*",
-    "cache.persistence.*",
-    "reload.*",
-    "siem.addr",
-    "siem.transport",
-    "siem.format",
-    "sandbox.endpoint",
-    "slo.window",
+/// A frozen field inside a live section (B2): its restart reason.
+struct FrozenField {
+    field: &'static str,
+    reason: &'static str,
+}
+
+/// One section's reload semantics (B2).
+///
+/// THE single table: RELOADABLE_SECTIONS, RESTART_REQUIRED,
+/// RESTART_REASONS, FIELD_RELOADABLE, the section diff and the merge
+/// freeze are all DERIVED from it. A field whose value is a serde object
+/// expands to a `section.field.*` restart entry; scalars expand to the
+/// exact name. Adding a config field inherits its section's policy (live
+/// by default); adding a SECTION requires a row here or
+/// `every_section_has_a_policy` fails.
+enum Policy {
+    /// Live section; the listed fields need a restart.
+    FrozenFields(&'static [FrozenField]),
+    /// Whole section is frozen; the listed fields are live exceptions.
+    FrozenSection {
+        reason: &'static str,
+        live: &'static [&'static str],
+    },
+}
+
+const SECTION_POLICIES: &[(&str, Policy)] = &[
+    (
+        "scan",
+        Policy::FrozenFields(&[FrozenField {
+            field: "request_deadline_ms",
+            reason: "the request deadline wrapper is fixed when the router is built",
+        }]),
+    ),
+    ("llm", Policy::FrozenFields(&[])),
+    (
+        "sandbox",
+        Policy::FrozenFields(&[FrozenField {
+            field: "endpoint",
+            reason: "the sandbox client is built once, at startup",
+        }]),
+    ),
+    ("cdr", Policy::FrozenFields(&[])),
+    ("acl", Policy::FrozenFields(&[])),
+    ("rbac", Policy::FrozenFields(&[])),
+    ("tenancy", Policy::FrozenFields(&[])),
+    (
+        "siem",
+        Policy::FrozenFields(&[
+            FrozenField {
+                field: "enabled",
+                reason: "the export channel and its sender are installed once, at startup",
+            },
+            FrozenField {
+                field: "queue_capacity",
+                reason: "the bounded export queue is constructed once, at startup",
+            },
+            FrozenField {
+                field: "addr",
+                reason: "the SIEM exporter binds its transport once, at startup",
+            },
+            FrozenField {
+                field: "transport",
+                reason: "the SIEM exporter binds its transport once, at startup",
+            },
+            FrozenField {
+                field: "format",
+                reason: "the export format is fixed at startup",
+            },
+        ]),
+    ),
+    (
+        "slo",
+        Policy::FrozenFields(&[FrozenField {
+            field: "window",
+            reason: "the sliding window is built once, at startup",
+        }]),
+    ),
+    (
+        "report",
+        Policy::FrozenFields(&[FrozenField {
+            field: "api_enabled",
+            reason: "report routes are registered when the router is built",
+        }]),
+    ),
+    (
+        "cache",
+        Policy::FrozenFields(&[
+            FrozenField {
+                field: "enabled",
+                reason: "the cache connection is made once, at startup",
+            },
+            FrozenField {
+                field: "redis",
+                reason: "the Redis connection is made once, at startup",
+            },
+            FrozenField {
+                field: "persistence",
+                reason: "the persistence connection is made once, at startup",
+            },
+        ]),
+    ),
+    ("async_tasks", Policy::FrozenFields(&[])),
+    (
+        "server",
+        Policy::FrozenSection {
+            reason: "the listeners, limits and drain sequence are captured at startup",
+            live: &["rate_limit_per_min", "readiness_require_rules"],
+        },
+    ),
+    (
+        "tls",
+        Policy::FrozenSection {
+            reason: "certificate material is loaded once, at startup",
+            live: &[],
+        },
+    ),
+    (
+        "logging",
+        Policy::FrozenSection {
+            reason: "the log subscriber is installed once",
+            live: &[],
+        },
+    ),
+    (
+        "reload",
+        Policy::FrozenSection {
+            reason: "the reload watcher is built once, at startup",
+            live: &[],
+        },
+    ),
+    (
+        "rules_dist",
+        Policy::FrozenSection {
+            reason: "the distribution task is constructed once, at startup",
+            live: &[],
+        },
+    ),
+    (
+        "model_dist",
+        Policy::FrozenSection {
+            reason: "the model-distribution task is constructed once, at startup",
+            live: &[],
+        },
+    ),
 ];
 
-/// Why each restart-required setting cannot be applied live.
-///
-/// Used verbatim in the reload log line, so the answer to "why did my edit not
-/// take effect?" is the same sentence whether an operator reads the source or
-/// the log. A name that appears in [`RESTART_REQUIRED`] but not here is a bug,
-/// and `every_restart_required_setting_has_a_reason` fails if that happens.
-const RESTART_REASONS: &[(&str, &str)] = &[
-    ("server.http_addr", "the HTTP socket is already bound"),
-    ("server.icap_addr", "the ICAP socket is already bound"),
-    (
-        "server.max_concurrency",
-        "the concurrency limit is captured by the router at startup",
-    ),
-    (
-        "server.shutdown_drain_delay_ms",
-        "the drain sequence is armed at startup",
-    ),
-    (
-        "server.shutdown_grace_ms",
-        "the drain sequence is armed at startup",
-    ),
-    (
-        "report.api_enabled",
-        "report routes are registered when the router is built",
-    ),
-    (
-        "siem.enabled",
-        "the export channel and its sender are installed once, at startup",
-    ),
-    (
-        "siem.queue_capacity",
-        "the bounded export queue is constructed once, at startup",
-    ),
-    (
-        "rules_dist.*",
-        "the distribution task is constructed once, at startup",
-    ),
-    (
-        "model_dist.*",
-        "the model-distribution task is constructed once, at startup",
-    ),
-    (
-        "scan.request_deadline_ms",
-        "the request deadline wrapper is fixed when the router is built",
-    ),
-    ("tls.*", "certificate material is loaded once, at startup"),
-    ("logging.*", "the log subscriber is installed once"),
-    (
-        "siem.addr",
-        "the SIEM exporter binds its transport once, at startup",
-    ),
-    (
-        "siem.transport",
-        "the SIEM exporter's transport is fixed when built, at startup",
-    ),
-    (
-        "siem.format",
-        "the SIEM exporter's record format is fixed when built, at startup",
-    ),
-    (
-        "sandbox.endpoint",
-        "the sandbox HTTP client is built once, at startup",
-    ),
-    (
-        "slo.window",
-        "the SLO sliding window is allocated once, at startup",
-    ),
-    (
-        "cache.enabled",
-        "cache connections are established at startup and owned by the cache manager",
-    ),
-    (
-        "cache.redis.*",
-        "the Redis connection is established at startup",
-    ),
-    (
-        "cache.persistence.*",
-        "the persistence connection is established at startup",
-    ),
-    (
-        "reload.*",
-        "the reload task's own schedule is set when it starts",
-    ),
-];
+fn policy_of(section: &str) -> Option<&'static Policy> {
+    SECTION_POLICIES
+        .iter()
+        .find(|(n, _)| *n == section)
+        .map(|(_, p)| p)
+}
+
+/// Sections that participate in live reload: everything except the
+/// whole-frozen ones.
+fn derived_reloadable_sections() -> Vec<&'static str> {
+    SECTION_POLICIES
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::FrozenFields(_)))
+        .map(|(n, _)| *n)
+        .collect()
+}
+
+/// The restart-required setting names, expanded from the policy table.
+/// Object-valued frozen fields become `section.field.*` wildcards; scalars
+/// become exact names; whole-frozen sections become `section.*`.
+fn derived_restart_required(sample: &Settings) -> Vec<String> {
+    let sample_json = serde_json::to_value(sample).unwrap_or(serde_json::Value::Null);
+    let mut out = Vec::new();
+    for (section, policy) in SECTION_POLICIES {
+        match policy {
+            Policy::FrozenFields(fields) => {
+                for f in *fields {
+                    let is_object = sample_json
+                        .get(*section)
+                        .and_then(|s| s.get(f.field))
+                        .is_some_and(|v| v.is_object());
+                    out.push(if is_object {
+                        format!("{section}.{}.*", f.field)
+                    } else {
+                        format!("{section}.{}", f.field)
+                    });
+                }
+            }
+            Policy::FrozenSection { .. } => out.push(format!("{section}.*")),
+        }
+    }
+    out
+}
+
+/// The live-field names inside whole-frozen sections.
+fn derived_field_reloadable() -> Vec<String> {
+    SECTION_POLICIES
+        .iter()
+        .filter_map(|(n, p)| match p {
+            Policy::FrozenSection { live, .. } => {
+                Some(live.iter().map(|f| format!("{n}.{f}")).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The restart reason for a derived setting name (exact or wildcard).
+fn derived_reason(name: &str) -> Option<&'static str> {
+    let (section, field) = name.split_once('.')?;
+    match policy_of(section)? {
+        Policy::FrozenSection { reason, .. } if field == "*" => Some(reason),
+        Policy::FrozenFields(fields) => fields
+            .iter()
+            .find(|f| field == f.field || field.starts_with(&format!("{}.", f.field)))
+            .map(|f| f.reason)
+            .or_else(|| {
+                // Wildcard on a nested object field (cache.redis.*).
+                let base = field.trim_end_matches(".*");
+                fields.iter().find(|f| f.field == base).map(|f| f.reason)
+            }),
+        _ => None,
+    }
+}
+
+/// The RESTART_REQUIRED surface used by plan/attempt. Static sample =
+/// Default::default() only decides object-vs-scalar shapes, which are
+/// stable per field.
+fn restart_required_static() -> Vec<String> {
+    derived_restart_required(&Settings::default())
+}
 
 /// The reason a setting cannot be reloaded, if it is one of them.
 /// The restart-required setting names (test/property surface, B1).
 #[doc(hidden)]
-pub fn restart_required_names() -> &'static [&'static str] {
-    RESTART_REQUIRED
+pub fn restart_required_names() -> Vec<String> {
+    restart_required_static()
 }
 
 /// The JSON value of a setting addressed by a RESTART_REQUIRED name
@@ -223,10 +327,7 @@ pub fn setting_json(settings: &Settings, name: &str) -> serde_json::Value {
 }
 
 pub fn restart_reason(name: &str) -> Option<&'static str> {
-    RESTART_REASONS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, reason)| *reason)
+    derived_reason(name)
 }
 
 /// Outcome of one reload attempt.
@@ -243,7 +344,7 @@ pub enum ReloadOutcome {
         /// Dotted names of the sections whose values changed, e.g. `scan`,
         /// `rbac`. Section-level rather than key-level so the log line stays
         /// readable, and so it never contains a value.
-        changed: Vec<&'static str>,
+        changed: Vec<String>,
         /// Settings that were edited but need a restart to take effect.
         ignored: Vec<String>,
     },
@@ -324,93 +425,31 @@ fn section_changed(a: &Settings, b: &Settings, section: &'static str) -> bool {
     }
 }
 
-/// The reloadable sections, in the order they are reported.
-const RELOADABLE_SECTIONS: &[&str] = &[
-    "scan",
-    "llm",
-    "sandbox",
-    "cdr",
-    "acl",
-    "rbac",
-    "tenancy",
-    "siem",
-    "slo",
-    "report",
-    "cache",
-    // H3/M1: the async/batch endpoints read these live per request; the
-    // section used to be in NO table, so an edit alone reported Unchanged
-    // (never applied) while an edit alongside a scan change DID apply —
-    // the outcome depended on what else was in the same file.
-    "async_tasks",
-];
-
-/// Individual FIELDS inside otherwise-frozen sections that ARE live (H3).
-/// Reported by exact key so an operator sees which field took effect.
-const FIELD_RELOADABLE: &[&str] = &[
-    // Read from the live settings on every request by the rate limiter —
-    // but the rest of `server` is startup-frozen, so the section cannot be
-    // listed wholesale.
-    "server.rate_limit_per_min",
-    // /ready consults this per request (misc_api); it was wrongly parked in
-    // RESTART_REQUIRED with a "listener resolves it" reason that no longer
-    // matches the code.
-    "server.readiness_require_rules",
-];
-
 fn field_reloadable_changed(a: &Settings, b: &Settings, name: &str) -> bool {
-    match name {
-        "server.rate_limit_per_min" => a.server.rate_limit_per_min != b.server.rate_limit_per_min,
-        "server.readiness_require_rules" => {
-            a.server.readiness_require_rules != b.server.readiness_require_rules
+    let (section, field) = match name.split_once('.') {
+        Some(x) => x,
+        None => return false,
+    };
+    match policy_of(section) {
+        Some(Policy::FrozenSection { live, .. }) => {
+            live.contains(&field) && setting_json(a, name) != setting_json(b, name)
         }
         _ => false,
     }
 }
 
 /// Whether one restart-required setting differs between two configurations.
-///
-/// One arm per entry in [`RESTART_REQUIRED`]. `plan` iterates that list and
-/// calls this, so a name cannot be declared as needing a restart without also
-/// being compared — the previous shape had a hand-written chain of `note(...)`
-/// calls next to a separate list, and the two could silently disagree.
+/// B2: uniform JSON comparison over the derived names — the per-name hand
+/// match arms are gone, so a new policy row cannot be forgotten here.
 fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
-    fn diff<T: serde::Serialize>(x: &T, y: &T) -> bool {
-        match (serde_json::to_value(x), serde_json::to_value(y)) {
-            (Ok(x), Ok(y)) => x != y,
-            _ => true,
-        }
-    }
-    match name {
-        "server.http_addr" => a.server.http_addr != b.server.http_addr,
-        "server.icap_addr" => a.server.icap_addr != b.server.icap_addr,
-        "server.max_concurrency" => a.server.max_concurrency != b.server.max_concurrency,
-        "server.shutdown_drain_delay_ms" => {
-            a.server.shutdown_drain_delay_ms != b.server.shutdown_drain_delay_ms
-        }
-        "server.shutdown_grace_ms" => a.server.shutdown_grace_ms != b.server.shutdown_grace_ms,
-        "scan.request_deadline_ms" => a.scan.request_deadline_ms != b.scan.request_deadline_ms,
-        "report.api_enabled" => a.report.api_enabled != b.report.api_enabled,
-        "siem.enabled" => a.siem.enabled != b.siem.enabled,
-        "siem.queue_capacity" => a.siem.queue_capacity != b.siem.queue_capacity,
-        "rules_dist.*" => diff(&a.rules_dist, &b.rules_dist),
-        "model_dist.*" => diff(&a.model_dist, &b.model_dist),
-        "reload.*" => diff(&a.reload, &b.reload),
-        "tls.*" => diff(&a.tls, &b.tls),
-        "logging.*" => diff(&a.logging, &b.logging),
-        "cache.enabled" => a.cache.enabled != b.cache.enabled,
-        "cache.redis.*" => diff(&a.cache.redis, &b.cache.redis),
-        "cache.persistence.*" => diff(&a.cache.persistence, &b.cache.persistence),
-        "siem.addr" => a.siem.addr != b.siem.addr,
-        "siem.transport" => a.siem.transport != b.siem.transport,
-        "siem.format" => a.siem.format != b.siem.format,
-        "sandbox.endpoint" => a.sandbox.endpoint != b.sandbox.endpoint,
-        "slo.window" => a.slo.window != b.slo.window,
-        // An unknown name is treated as changed, so a typo in the list surfaces
-        // as a spurious "needs a restart" line rather than as silence.
-        _ => true,
-    }
+    setting_json(a, name) != setting_json(b, name)
 }
 
+/// A section of the configuration that can be swapped at runtime.
+///
+/// Used only to report *what* changed. B2: the comparison is policy-driven —
+/// a section's serialized form with its frozen keys removed, so the diff and
+/// the freeze cannot disagree.
 /// Decide what a reload would change, without applying it.
 ///
 /// Split out from the apply step so the decision can be tested exhaustively
@@ -423,28 +462,27 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
 /// so adding a setting to one without the other is a test failure rather than a
 /// silently dropped edit.
 pub fn plan(current: &Settings, candidate: &Settings) -> ReloadOutcome {
-    let mut changed: Vec<&'static str> = RELOADABLE_SECTIONS
-        .iter()
-        .copied()
-        .filter(|s| section_changed(current, candidate, s))
+    // B2: sections and live fields derived from SECTION_POLICIES.
+    let mut changed: Vec<String> = derived_reloadable_sections()
+        .into_iter()
+        .filter(|sec| section_changed(current, candidate, sec))
+        .map(|s| s.to_string())
         .collect();
-    // H3: live fields frozen sections — reported by exact key so the log
-    // names what actually took effect.
+    // Live fields inside whole-frozen sections — reported by exact key so
+    // the log names what actually took effect.
     changed.extend(
-        FIELD_RELOADABLE
-            .iter()
-            .copied()
+        derived_field_reloadable()
+            .into_iter()
             .filter(|name| field_reloadable_changed(current, candidate, name)),
     );
-    let changed = changed;
 
     // Settings that need a restart. Driven by the declared list rather than a
     // parallel chain of comparisons, so "what cannot be reloaded" is stated
     // once. Named by the actual key the operator edited, not by section.
-    let ignored: Vec<String> = RESTART_REQUIRED
-        .iter()
+    // B2: the list is derived from SECTION_POLICIES.
+    let ignored: Vec<String> = restart_required_static()
+        .into_iter()
         .filter(|name| restart_setting_changed(current, candidate, name))
-        .map(|name| name.to_string())
         .collect();
 
     // Frozen fields inside partially-live sections are EXCLUDED from the
@@ -902,9 +940,9 @@ mod tests {
 
         match plan(&current, &candidate) {
             ReloadOutcome::Applied { changed, .. } => {
-                assert!(changed.contains(&"scan"), "{changed:?}");
-                assert!(changed.contains(&"acl"), "{changed:?}");
-                assert!(changed.contains(&"cdr"), "{changed:?}");
+                assert!(changed.contains(&"scan".to_string()), "{changed:?}");
+                assert!(changed.contains(&"acl".to_string()), "{changed:?}");
+                assert!(changed.contains(&"cdr".to_string()), "{changed:?}");
             }
             other => panic!("expected Applied, got {other:?}"),
         }
@@ -930,7 +968,7 @@ mod tests {
         match plan(&current, &candidate) {
             ReloadOutcome::Applied { changed, ignored } => {
                 assert!(changed.is_empty(), "the server section is not reloadable");
-                assert_eq!(ignored, vec!["server.http_addr"]);
+                assert_eq!(ignored, vec!["server.*".to_string()]);
             }
             other => panic!("expected Applied with an ignored setting, got {other:?}"),
         }
@@ -1279,24 +1317,34 @@ mod tests {
     /// rather than assumed.
     #[test]
     fn every_restart_required_setting_has_a_reason() {
-        for name in RESTART_REQUIRED {
-            let reason = restart_reason(name)
-                .unwrap_or_else(|| panic!("{name} is declared restart-required with no reason"));
-            assert!(
-                reason.len() > 10,
-                "{name} has a reason too short to be useful: {reason}"
-            );
+        for name in restart_required_static() {
+            let reason = derived_reason(&name)
+                .unwrap_or_else(|| panic!("{name} is derived restart-required with no reason"));
+            assert!(reason.len() > 10, "{name} reason too short: {reason}");
         }
-        assert_eq!(
-            RESTART_REQUIRED.len(),
-            RESTART_REASONS.len(),
-            "the restart-required list and the reasons table have diverged"
-        );
-        for (name, _) in RESTART_REASONS {
-            assert!(
-                RESTART_REQUIRED.contains(name),
-                "{name} has a reason but is not declared restart-required"
-            );
+        // And the reverse: every frozen field/reason pair in the policy
+        // table actually surfaces as a restart-required name.
+        let names = restart_required_static();
+        for (section, policy) in SECTION_POLICIES {
+            match policy {
+                Policy::FrozenFields(fields) => {
+                    for f in *fields {
+                        let exact = format!("{section}.{}", f.field);
+                        let wildcard = format!("{section}.{}.*", f.field);
+                        assert!(
+                            names.contains(&exact) || names.contains(&wildcard),
+                            "{section}.{} is frozen in the policy but no restart name was derived",
+                            f.field
+                        );
+                    }
+                }
+                Policy::FrozenSection { .. } => {
+                    assert!(
+                        names.contains(&format!("{section}.*")),
+                        "{section} is frozen but no wildcard name was derived"
+                    );
+                }
+            }
         }
     }
 
@@ -1325,19 +1373,19 @@ mod tests {
     /// it, or the reverse — being silently ignored with nothing said.
     #[test]
     fn plan_reports_exactly_the_declared_settings() {
-        for name in RESTART_REQUIRED {
+        for name in restart_required_static() {
             let current = settings();
             let mut candidate = current.clone();
-            match *name {
-                "server.http_addr" => candidate.server.http_addr = "127.0.0.1:9999".into(),
-                "server.icap_addr" => candidate.server.icap_addr = "127.0.0.1:9998".into(),
-                "server.max_concurrency" => candidate.server.max_concurrency += 1,
-                "server.shutdown_drain_delay_ms" => candidate.server.shutdown_drain_delay_ms += 1,
-                "server.shutdown_grace_ms" => candidate.server.shutdown_grace_ms += 1,
-                "server.readiness_require_rules" => {
-                    candidate.server.readiness_require_rules =
-                        !candidate.server.readiness_require_rules
+            match name.as_str() {
+                "server.*" => candidate.server.http_addr = "127.0.0.1:9999".into(),
+                // Object-valued frozen fields expand to exact names when the
+                // sample value is None (serialized null); both shapes gate
+                // the same way through the uniform JSON comparison.
+                "cache.redis" => candidate.cache.redis.url = "redis://elsewhere:6379".into(),
+                "cache.persistence" => {
+                    candidate.cache.persistence = Some(crate::config::PersistenceConfig::default())
                 }
+                "cache.redis.*" => candidate.cache.redis.url = "redis://elsewhere:6379".into(),
                 "scan.request_deadline_ms" => candidate.scan.request_deadline_ms += 1,
                 "report.api_enabled" => {
                     candidate.report.api_enabled = !candidate.report.api_enabled
@@ -1347,12 +1395,9 @@ mod tests {
                 "rules_dist.*" => candidate.rules_dist.interval_secs += 1,
                 "model_dist.*" => candidate.model_dist.interval_secs += 1,
                 "tls.*" => candidate.tls.handshake_timeout_ms += 1,
+
                 "logging.*" => candidate.logging.level = "trace".into(),
                 "cache.enabled" => candidate.cache.enabled = !candidate.cache.enabled,
-                "cache.redis.*" => candidate.cache.redis.url = "redis://elsewhere:6379".into(),
-                "cache.persistence.*" => {
-                    candidate.cache.persistence = Some(crate::config::PersistenceConfig::default())
-                }
                 "reload.*" => candidate.reload.interval_secs += 1,
                 "siem.addr" => candidate.siem.addr = "elsewhere.internal:514".into(),
                 "siem.transport" => {
@@ -1371,7 +1416,7 @@ mod tests {
                     // and a missing one means the edit is silently applied.
                     assert_eq!(
                         ignored,
-                        &[name.to_string()],
+                        std::slice::from_ref(&name),
                         "changing {name} must report exactly itself as restart-required"
                     );
                     assert!(
@@ -1383,7 +1428,7 @@ mod tests {
                     // already covered by merge_restores_the_startup_fixed_-
                     // fields).
                     let merged = merge(&current, candidate);
-                    let still_current = match *name {
+                    let still_current = match name.as_str() {
                         "server.http_addr" => merged.server.http_addr == current.server.http_addr,
                         "server.icap_addr" => merged.server.icap_addr == current.server.icap_addr,
                         "server.max_concurrency" => {
@@ -1467,7 +1512,7 @@ mod tests {
     #[test]
     fn every_reloadable_section_is_compared() {
         let current = settings();
-        for section in RELOADABLE_SECTIONS {
+        for section in derived_reloadable_sections() {
             assert!(
                 !section_changed(&current, &current.clone(), section),
                 "an identical config must not report {section} as changed"
@@ -1528,7 +1573,7 @@ mod tests {
                 }),
             ),
         ]);
-        for section in RELOADABLE_SECTIONS {
+        for section in derived_reloadable_sections() {
             let mut candidate = settings();
             let edit_fn = edit.get(section).unwrap_or_else(|| {
                 panic!("no known live-field edit for listed section {section} — add one")
@@ -1539,6 +1584,29 @@ mod tests {
                 "{section} is in RELOADABLE_SECTIONS but a live-field edit does not report it — the match arm is missing (R1)"
             );
         }
+    }
+
+    /// B2 completeness: every SECTION in Settings has a policy row, and
+    /// every policy row names a real section. Adding a config section
+    /// without registering its reload semantics fails HERE — the exact
+    /// mistake class that hid the async_tasks arm for two audit rounds.
+    #[test]
+    fn every_section_has_a_policy() {
+        let json = serde_json::to_value(Settings::default()).expect("settings serialize");
+        let keys: std::collections::BTreeSet<String> = json
+            .as_object()
+            .expect("settings map")
+            .keys()
+            .cloned()
+            .collect();
+        let policy_names: std::collections::BTreeSet<String> = SECTION_POLICIES
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        assert_eq!(
+            keys, policy_names,
+            "Settings sections and SECTION_POLICIES rows must match exactly"
+        );
     }
 
     /// Boundary: an unknown section name is not reported as changed, rather

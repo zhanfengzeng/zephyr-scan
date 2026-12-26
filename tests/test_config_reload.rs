@@ -397,7 +397,7 @@ async fn a_restart_required_change_is_reported_and_not_applied() {
     let (next, outcome) = reload::attempt(Some(&path), &state.settings());
     match outcome {
         reload::ReloadOutcome::Applied { ignored, .. } => assert!(
-            ignored.iter().any(|i| i == "server.http_addr"),
+            ignored.iter().any(|i| i == "server.*"),
             "the address change must be named, got {ignored:?}"
         ),
         other => panic!("expected the edit to be reported, got {other:?}"),
