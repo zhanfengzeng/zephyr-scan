@@ -90,7 +90,7 @@ goblin = "0.9"
 sevenz-rust2 = "0.30"
 
 # --- caching ---
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 sha2 = "0.10"
 md5 = "0.7"
 sha1 = "0.10"
