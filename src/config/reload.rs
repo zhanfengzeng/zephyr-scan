@@ -13,7 +13,12 @@
 //!
 //! | Section | Why it is safe |
 //! |---|---|
-//! | `scan.*` | thresholds, size limits, engine switches — read per request |
+//! | `scan.*` | thresholds, engine switches — read per request. EXCEPTION:
+//!            `scan.request_deadline_ms` is frozen into router middleware at
+//!            startup and requires a restart (`scan.max_body_bytes` IS live:
+//!            handlers enforce it while streaming; the router-level body
+//!            limit is only a startup hard ceiling, so reloads can tighten
+//!            live and loosen up to that ceiling) |
 //! | `acl.*` | checked per connection/request |
 //! | `rbac.*` | checked per request |
 //! | `tenancy.*` | resolved per request, and applied to a copy |
@@ -66,6 +71,12 @@ const RESTART_REQUIRED: &[&str] = &[
     "server.shutdown_drain_delay_ms",
     "server.shutdown_grace_ms",
     "server.readiness_require_rules",
+    // P0-3: the request-deadline wrapper is fixed when the router is built.
+    // (`scan.max_body_bytes` stays reloadable by design: the scan handlers
+    // enforce it from the live settings while streaming — the router-level
+    // DefaultBodyLimit is only a hard ceiling frozen at startup, so a
+    // reload can tighten the limit live and loosen it up to that ceiling.)
+    "scan.request_deadline_ms",
     "tls.*",
     "logging.*",
     "cache.enabled",
@@ -103,6 +114,10 @@ const RESTART_REASONS: &[(&str, &str)] = &[
     (
         "server.readiness_require_rules",
         "readiness gating is resolved by the listener at startup",
+    ),
+    (
+        "scan.request_deadline_ms",
+        "the request deadline wrapper is fixed when the router is built",
     ),
     ("tls.*", "certificate material is loaded once, at startup"),
     ("logging.*", "the log subscriber is installed once"),
@@ -239,6 +254,7 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
         "server.readiness_require_rules" => {
             a.server.readiness_require_rules != b.server.readiness_require_rules
         }
+        "scan.request_deadline_ms" => a.scan.request_deadline_ms != b.scan.request_deadline_ms,
         "tls.*" => diff(&a.tls, &b.tls),
         "logging.*" => diff(&a.logging, &b.logging),
         "cache.enabled" => a.cache.enabled != b.cache.enabled,
@@ -423,6 +439,12 @@ pub fn attempt(config_path: Option<&Path>, current: &Settings) -> (Settings, Rel
 /// against a value the process is not actually using.
 pub fn merge(current: &Settings, mut candidate: Settings) -> Settings {
     candidate.server = current.server.clone();
+    // The request-deadline middleware is built once at startup; carrying a
+    // reloaded value into the live settings would make /api/v1/status
+    // report a deadline the process is not enforcing (P0-3). The body
+    // limit is NOT merged back: handlers enforce it from the live
+    // settings while streaming, so a reloaded value is the real one.
+    candidate.scan.request_deadline_ms = current.scan.request_deadline_ms;
     candidate.tls = current.tls.clone();
     candidate.logging = current.logging.clone();
     candidate.reload = current.reload.clone();
@@ -1155,6 +1177,7 @@ mod tests {
                     candidate.server.readiness_require_rules =
                         !candidate.server.readiness_require_rules
                 }
+                "scan.request_deadline_ms" => candidate.scan.request_deadline_ms += 1,
                 "tls.*" => candidate.tls.handshake_timeout_ms += 1,
                 "logging.*" => candidate.logging.level = "trace".into(),
                 "cache.enabled" => candidate.cache.enabled = !candidate.cache.enabled,

@@ -27,6 +27,8 @@ use crate::{Error, Result};
 /// MongoDB-backed persistence store.
 pub struct MongoStore {
     collection: Collection<Document>,
+    /// Configured entry TTL in seconds; 0 = never expire (P1-5).
+    ttl_secs: u64,
 }
 
 impl MongoStore {
@@ -41,12 +43,18 @@ impl MongoStore {
             .unwrap_or_else(|| client.database("zephyr"));
 
         let collection = database.collection::<Document>(&cfg.table);
-        let store = Self { collection };
+        let store = Self {
+            collection,
+            ttl_secs: cfg.ttl_secs,
+        };
         store.ensure_indexes().await?;
         Ok(store)
     }
 
-    /// Create indexes used for time-range queries.
+    /// Create indexes used for time-range queries — and, when a TTL is
+    /// configured, MongoDB's native TTL index on `expires_at` (P1-5): the
+    /// server deletes expired documents on its own background sweep, so
+    /// the collection cannot grow without bound.
     async fn ensure_indexes(&self) -> Result<()> {
         let index = IndexModel::builder()
             .keys(doc! { "created_at": 1 })
@@ -57,6 +65,23 @@ impl MongoStore {
             .create_index(index)
             .await
             .map_err(|e| Error::Cache(format!("mongodb index creation failed: {e}")))?;
+
+        if self.ttl_secs > 0 {
+            // expireAfterSeconds = 0 with a DATE field means "delete when
+            // the stored instant passes" — the expiry we write per entry.
+            let ttl_index = IndexModel::builder()
+                .keys(doc! { "expires_at": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::from_secs(0))
+                        .build(),
+                )
+                .build();
+            self.collection
+                .create_index(ttl_index)
+                .await
+                .map_err(|e| Error::Cache(format!("mongodb TTL index creation failed: {e}")))?;
+        }
 
         Ok(())
     }
@@ -144,9 +169,18 @@ fn document_to_entry(doc: Document) -> Result<CachedEntry> {
 #[async_trait]
 impl CacheStore for MongoStore {
     async fn get(&self, key: &str) -> Result<Option<CachedEntry>> {
+        // Expired documents are invisible even before the server's TTL
+        // sweep removes them (P1-5).
+        let query = doc! {
+            "_id": key,
+            "$or": [
+                { "expires_at": { "$exists": false } },
+                { "expires_at": { "$gt": mongodb::bson::DateTime::now() } },
+            ],
+        };
         let doc = self
             .collection
-            .find_one(doc! { "_id": key })
+            .find_one(query)
             .await
             .map_err(|e| Error::Cache(format!("mongodb get failed: {e}")))?;
 
@@ -160,12 +194,21 @@ impl CacheStore for MongoStore {
         let report_bson = mongodb::bson::to_bson(&entry.report)
             .map_err(|e| Error::Cache(format!("report serialization failed: {e}")))?;
 
-        let doc = doc! {
+        let mut doc = doc! {
             "_id": key,
             "payload_hash": &entry.payload_hash,
             "report": report_bson,
             "created_at": mongodb::bson::DateTime::from_millis(entry.created_at.timestamp_millis()),
         };
+        if self.ttl_secs > 0 {
+            doc.insert(
+                "expires_at",
+                mongodb::bson::DateTime::from_millis(
+                    (entry.created_at + chrono::Duration::seconds(self.ttl_secs as i64))
+                        .timestamp_millis(),
+                ),
+            );
+        }
 
         self.collection
             .replace_one(doc! { "_id": key }, doc)
@@ -178,5 +221,11 @@ impl CacheStore for MongoStore {
 
     fn name(&self) -> &str {
         "mongodb"
+    }
+
+    /// P1-5: delegate to the inherent purge (the TTL index is the primary
+    /// mechanism; this sweep covers entries whose TTL is not configured).
+    async fn purge_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        MongoStore::purge_older_than(self, cutoff).await
     }
 }

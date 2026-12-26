@@ -18,6 +18,33 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+    # Real-backend integration tests (P1-7): redis + postgres service
+    # containers feed the #[ignore]-by-default tests in
+    # tests/test_cache_backends.rs, which are then UN-ignored via env on
+    # linux only (windows runners have no service support).
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: zephyr
+          POSTGRES_PASSWORD: zephyr
+          POSTGRES_DB: zephyrscan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zephyr"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
 
@@ -39,7 +66,13 @@ jobs:
         run: cargo build --verbose
 
       - name: Test
-        run: cargo test --verbose
+        run: cargo test --all-targets
+      - name: Real-backend integration tests (redis + postgres)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ZEPHYRSCAN_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+          ZEPHYRSCAN_TEST_DB_URL: postgres://zephyr:zephyr@127.0.0.1:5432/zephyrscan_test
+        run: cargo test --test test_cache_backends -- --ignored
 
       - name: Robustness regression (fuzz-style no-panic baseline)
         run: cargo test --test test_robustness --verbose

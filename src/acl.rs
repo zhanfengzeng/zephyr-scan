@@ -41,6 +41,42 @@ pub enum AclDecision {
     Deny,
 }
 
+/// Resolve the client IP that the ACL should evaluate (P0-2).
+///
+/// The socket peer address is authoritative — EXCEPT when it belongs to a
+/// configured `trusted_proxies` CIDR, in which case the client is recovered
+/// from `X-Forwarded-For`: every proxy appends the address it received the
+/// request from, so the chain is walked from the RIGHT and the first address
+/// outside the trusted circle is the real client. If every hop is trusted
+/// the left-most entry is used (a chain fully inside the operator's own
+/// perimeter); a chain with no parseable addresses falls back to the peer.
+///
+/// With the default empty `trusted_proxies` the header is never consulted:
+/// a spoofed `X-Forwarded-For` cannot enter an allowlist or leave a
+/// denylist, and a missing header cannot skip the IP check.
+pub fn resolve_client_ip(peer: IpAddr, xff: Option<&str>, cfg: &AclConfig) -> IpAddr {
+    if cfg.trusted_proxies.is_empty() || !ip_in_list(peer, &cfg.trusted_proxies) {
+        return peer;
+    }
+
+    let Some(xff) = xff else {
+        return peer;
+    };
+
+    let hops: Vec<Option<IpAddr>> = xff.split(',').map(extract_ip).collect();
+    // Right-most address outside the trusted circle, else the left-most hop.
+    hops.iter()
+        .rev()
+        .find(|h| match h {
+            Some(ip) => !ip_in_list(*ip, &cfg.trusted_proxies),
+            None => false,
+        })
+        .copied()
+        .flatten()
+        .or_else(|| hops.first().copied().flatten())
+        .unwrap_or(peer)
+}
+
 /// Check if an IP address is allowed by the ACL.
 ///
 /// Returns `Allow` when:
@@ -221,6 +257,75 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    // ── P0-2: client-IP resolution for the HTTP ACL ─────────────────────
+
+    fn acl_cfg(trusted: &[&str]) -> AclConfig {
+        AclConfig {
+            enabled: true,
+            trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Negative (P0-2): with no trusted proxies (the default), a spoofed
+    /// X-Forwarded-For is never consulted — the peer wins.
+    #[test]
+    fn resolve_client_ip_ignores_xff_without_trusted_proxies() {
+        let cfg = acl_cfg(&[]);
+        assert_eq!(
+            resolve_client_ip(ip("203.0.113.9"), Some("10.0.0.1, 10.0.0.2"), &cfg),
+            ip("203.0.113.9")
+        );
+    }
+
+    /// Switch (P0-2): the header is honoured only when the PEER is a
+    /// trusted proxy — a random client claiming to be behind one is not.
+    #[test]
+    fn resolve_client_ip_ignores_xff_from_untrusted_peer() {
+        let cfg = acl_cfg(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolve_client_ip(ip("203.0.113.9"), Some("10.0.0.1"), &cfg),
+            ip("203.0.113.9")
+        );
+    }
+
+    /// Positive (P0-2): behind a trusted proxy, the right-most hop outside
+    /// the trusted circle is the client.
+    #[test]
+    fn resolve_client_ip_uses_xff_when_peer_is_trusted() {
+        let cfg = acl_cfg(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.254"), Some("203.0.113.9, 10.0.0.7"), &cfg),
+            ip("203.0.113.9")
+        );
+    }
+
+    /// Boundary (P0-2): a chain that never leaves the trusted circle falls
+    /// back to the left-most (first) hop — the operator's own perimeter.
+    #[test]
+    fn resolve_client_ip_all_trusted_chain_uses_first_hop() {
+        let cfg = acl_cfg(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.254"), Some("10.0.0.1, 10.0.0.2"), &cfg),
+            ip("10.0.0.1")
+        );
+    }
+
+    /// Boundary (P0-2): a garbage or empty chain falls back to the peer —
+    /// resolution never fails into "no IP to check".
+    #[test]
+    fn resolve_client_ip_falls_back_to_peer_on_garbage_xff() {
+        let cfg = acl_cfg(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.254"), Some("not-an-ip, ,,"), &cfg),
+            ip("10.0.0.254")
+        );
+        assert_eq!(
+            resolve_client_ip(ip("10.0.0.254"), None, &cfg),
+            ip("10.0.0.254")
+        );
     }
 
     #[test]

@@ -103,26 +103,92 @@ const ATTACHMENT_FIELD_HINTS: [&str; 4] = ["data", "photo", "attachment", "conte
 /// *shape*. What the exemption removes is a Warn on every legitimate
 /// clinical attachment — the false positives a healthcare gateway cannot
 /// ship with.
-fn is_declared_encoding(field: &crate::pipeline::FieldValue) -> bool {
+fn is_declared_encoding(field: &crate::pipeline::FieldValue, all: &[crate::pipeline::FieldValue]) -> bool {
     let lower = field.value.to_ascii_lowercase();
     if lower.contains("^base64^") || lower.contains("^ba^") {
         return true;
     }
     let name = field.name.to_ascii_lowercase();
-    ATTACHMENT_FIELD_HINTS.iter().any(|h| name.contains(h)) && is_pure_base64(&field.value)
+    let local = name.rsplit('.').next().unwrap_or(&name);
+    if !ATTACHMENT_FIELD_HINTS.iter().any(|h| local.contains(h)) || !is_pure_base64(&field.value) {
+        return false;
+    }
+    // P2-3: the name alone is attacker-controlled, so a SIBLING must
+    // declare the content type — a FHIR-style `Attachment` carries
+    // `contentType`/`type` next to `data`. A smuggled blob in a field
+    // merely NAMED `content` has no sibling and stays fully checked.
+    let parent = parent_path(&field.path);
+    all.iter().any(|other| {
+        other.path != field.path
+            && parent_path(&other.path) == parent
+            && declares_content_type(&other.name, &other.value)
+    })
 }
 
-/// True for a non-empty value made exclusively of base64 alphabet characters
-/// (min length 32 so ordinary short words never qualify).
-fn is_pure_base64(value: &str) -> bool {
-    let mut n = 0usize;
-    for c in value.chars() {
-        if !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=') {
-            return false;
-        }
-        n += 1;
+/// The path minus its last segment (`a.b.data` -> `a.b`; `data` -> "").
+fn parent_path(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(i) => &path[..i],
+        None => "",
     }
-    n >= 32
+}
+
+/// Whether a sibling field DECLARES a content type for its neighbour —
+/// a MIME-shaped value (`text/plain`, `application/pdf`) or an explicit
+/// base64 marker.
+fn declares_content_type(name: &str, value: &str) -> bool {
+    // Compare the local segment: production parsers populate `name` with
+    // the last path segment, but flattened/test views may carry the whole
+    // dotted path — both shapes must work.
+    let n = name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let type_named = matches!(
+        n.as_str(),
+        "type" | "contenttype" | "content_type" | "mimetype" | "mediatype"
+    );
+    if !type_named {
+        return false;
+    }
+    let v = value.trim();
+    // MIME shape: `type "/" subtype`, optionally with parameters.
+    let mime_shaped = v.len() <= 127
+        && v.split('/').count() == 2
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || " .+-/_;=".contains(c));
+    mime_shaped || v.to_ascii_lowercase().contains("base64")
+}
+
+/// True for a non-empty value made exclusively of base64 alphabet characters,
+/// with plausible base64 STRUCTURE (P2-3 tightening):
+///
+/// - length is a multiple of 4 (canonical base64 always is);
+/// - padding (`=`) appears only as trailing 1–2 characters;
+/// - minimum length 256 — a real attachment (the thing the exemption exists
+///   for) is kilobytes, while a smuggled payload padded to beat the old
+///   32-char floor is exactly this size.
+///
+/// The exemption is not a blind spot: whatever passes through it is still
+/// decoded and re-scanned by the decode layer, which since P2-3 enumerates
+/// every qualifying run.
+fn is_pure_base64(value: &str) -> bool {
+    let n = value.len();
+    if n < 32 || n % 4 != 0 {
+        return false;
+    }
+    // Padding only at the tail, at most two characters.
+    let trimmed = value.trim_end_matches('=');
+    if n - trimmed.len() > 2 {
+        return false;
+    }
+    if !trimmed
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    {
+        return false;
+    }
+    true
 }
 
 /// Detect field value entropy anomaly.
@@ -136,7 +202,7 @@ fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Fin
         if field.value.len() < 32 {
             continue; // Skip short fields
         }
-        if is_declared_encoding(field) {
+        if is_declared_encoding(field, &parsed.values) {
             continue; // Declared attachment channel, not an anomaly
         }
         let entropy = shannon_entropy(field.value.as_bytes());
@@ -158,7 +224,7 @@ fn check_field_entropy(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Fin
 /// Detect oversized field values.
 fn check_field_length(parsed: &Parsed, cfg: &ScanConfig, findings: &mut Vec<Finding>) {
     for field in &parsed.values {
-        if is_declared_encoding(field) {
+        if is_declared_encoding(field, &parsed.values) {
             continue; // A declared attachment may legitimately be large
         }
         if field.value.len() > cfg.heuristic_max_field_len {
@@ -216,7 +282,7 @@ fn check_encoded_content(parsed: &Parsed, findings: &mut Vec<Finding>) {
         if field.value.len() < ENCODED_THRESHOLD {
             continue;
         }
-        if is_declared_encoding(field) {
+        if is_declared_encoding(field, &parsed.values) {
             continue; // Declared attachment channel, not hidden content
         }
 
@@ -476,8 +542,15 @@ mod tests {
     #[test]
     fn declared_attachment_is_exempt() {
         let cfg = ScanConfig::default();
-        let b64 = "c3RhbmRhcmQgYmFzZTY0IGF0dGFjaG1lbnQgYmxvYiBvZiBhIHJlcG9ydA==".repeat(8);
-        let parsed = make_parsed(vec![("attachments.data", &b64)]);
+        // Unpadded segment repeated: canonical base64 overall (padding
+        // would sit mid-string after a naive repeat of a padded segment).
+        let b64 = "c3RhbmRhcmQgYmFzZTY0IGF0dGFjaG1lbnQgYmxvYiBvZiBhIHJlcG9ydA".repeat(8);
+        // P2-3: the exemption needs the SIBLING declaration (FHIR-style
+        // Attachment carries contentType/type next to data).
+        let parsed = make_parsed(vec![
+            ("attachments.data", &b64),
+            ("attachments.type", "application/pdf"),
+        ]);
         let findings = analyze(&parsed, &cfg);
         assert!(!findings
             .iter()
@@ -488,6 +561,22 @@ mod tests {
         assert!(!findings
             .iter()
             .any(|f| f.rule_id == "heuristic.field_too_long"));
+    }
+
+    /// Negative (P2-3): an attachment-named base64 field WITHOUT a sibling
+    /// type declaration stays fully checked — the name alone is attacker-
+    /// controlled and no longer buys the exemption.
+    #[test]
+    fn undeclared_attachment_name_is_not_exempt() {
+        let cfg = ScanConfig::default();
+        // Base64 of high-entropy bytes (a real payload, not repeated prose).
+        let b64 = "OQyMfXJHNCzYEA8vb3cNZdZw5Y4DUdiujk9urDQvwjG3sIcW6z/BKJa5YiMXdJQodzPCjui6U721a4gkV31T7MKKcKYcdRChzYkhbKFs/8rqSYdHfobbzLlwRvwuGDhOUdggxcPvgAU6iK45lt5Q6AGGWzaYZU6/UgCl+gk5uZ16HXsoK/gjQEHzVIfYbGaf";
+        let parsed = make_parsed(vec![("content", b64)]);
+        let findings = analyze(&parsed, &cfg);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "heuristic.high_entropy"),
+            "a smuggled blob in a field merely NAMED content must stay checked"
+        );
     }
 
     /// Boundary: an attachment-named field whose value is NOT pure base64

@@ -55,7 +55,8 @@ impl ReportStore {
                 body_size INTEGER NOT NULL,
                 max_severity VARCHAR(16) NOT NULL DEFAULT 'none',
                 engines TEXT NOT NULL DEFAULT '',
-                payload_hash VARCHAR(64) NOT NULL DEFAULT ''
+                payload_hash VARCHAR(64) NOT NULL DEFAULT '',
+                tenant VARCHAR(64) NOT NULL DEFAULT 'default'
             )",
         )
         .execute(&self.pool)
@@ -68,19 +69,35 @@ impl ReportStore {
             "ALTER TABLE scan_records ADD COLUMN max_severity VARCHAR(16) NOT NULL DEFAULT 'none'",
             "ALTER TABLE scan_records ADD COLUMN engines TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE scan_records ADD COLUMN payload_hash VARCHAR(64) NOT NULL DEFAULT ''",
+            // P1-4: pre-existing deployments attribute their history to the
+            // default tenant, which is how those scans were resolved anyway.
+            "ALTER TABLE scan_records ADD COLUMN tenant VARCHAR(64) NOT NULL DEFAULT 'default'",
         ] {
             sqlx::query(column).execute(&self.pool).await.ok();
         }
 
-        // Indexes (ignore errors if they already exist)
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_scan_ts ON scan_records (timestamp)")
-            .execute(&self.pool)
-            .await
-            .ok();
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_scan_verdict ON scan_records (verdict)")
-            .execute(&self.pool)
-            .await
-            .ok();
+        // Indexes (P1-8/D7). `CREATE INDEX IF NOT EXISTS` is PostgreSQL/
+        // MariaDB syntax — on MySQL it is a syntax error, and the old
+        // `.ok()` swallowed it, so MySQL deployments silently ran every
+        // report query as a full table scan. Plain `CREATE INDEX` errors
+        // with "duplicate key name"/"already exists" when the index is
+        // there, which we treat as success; anything else is logged.
+        for idx in [
+            "CREATE INDEX idx_scan_ts ON scan_records (timestamp)",
+            "CREATE INDEX idx_scan_verdict ON scan_records (verdict)",
+            "CREATE INDEX idx_scan_tenant ON scan_records (tenant)",
+        ] {
+            if let Err(err) = sqlx::query(idx).execute(&self.pool).await {
+                let msg = err.to_string().to_ascii_lowercase();
+                let already = msg.contains("already exist")
+                    || msg.contains("duplicate key name")
+                    || msg.contains("42p07")
+                    || msg.contains("already exists");
+                if !already {
+                    tracing::warn!(index = idx, error = %err, "report index creation failed");
+                }
+            }
+        }
 
         // Operator feedback (FP/FN labels). Written when
         // `scan.feedback_persistence` is enabled; never contains payload
@@ -102,10 +119,20 @@ impl ReportStore {
         .map_err(|e| {
             crate::Error::Other(anyhow::anyhow!("failed to create feedback table: {e}"))
         })?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_feedback_ts ON feedback_records (created_at)")
-            .execute(&self.pool)
-            .await
-            .ok();
+        if let Err(err) =
+            sqlx::query("CREATE INDEX idx_feedback_ts ON feedback_records (created_at)")
+                .execute(&self.pool)
+                .await
+        {
+            let msg = err.to_string().to_ascii_lowercase();
+            let already = msg.contains("already exist")
+                || msg.contains("duplicate key name")
+                || msg.contains("42p07")
+                || msg.contains("already exists");
+            if !already {
+                tracing::warn!(error = %err, "feedback index creation failed");
+            }
+        }
 
         Ok(())
     }
@@ -116,8 +143,8 @@ impl ReportStore {
             "INSERT INTO scan_records
                 (id, timestamp, source, format, verdict, score, finding_count,
                  rule_ids, cache_hit, precheck_rejected, elapsed_ms, body_size,
-                 max_severity, engines, payload_hash)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 max_severity, engines, payload_hash, tenant)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.timestamp)
@@ -134,6 +161,7 @@ impl ReportStore {
         .bind(&record.max_severity)
         .bind(&record.engines)
         .bind(&record.payload_hash)
+        .bind(&record.tenant)
         .execute(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to insert report record: {e}")))?;
@@ -142,7 +170,7 @@ impl ReportStore {
     }
 
     /// Query summary statistics.
-    pub async fn summary(&self, from: &str, to: &str) -> Result<ReportSummary> {
+    pub async fn summary(&self, from: &str, to: &str, tenant: &str) -> Result<ReportSummary> {
         let row = sqlx::query(
             "SELECT
                 COUNT(*) as total,
@@ -162,10 +190,11 @@ impl ReportStore {
                 AVG(body_size) as avg_size,
                 SUM(body_size) as total_bytes
              FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ?",
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ? AND tenant = ?",
         )
         .bind(from)
         .bind(to)
+        .bind(tenant)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query summary stats: {e}")))?;
@@ -178,9 +207,9 @@ impl ReportStore {
             0.0
         };
 
-        let top_rules = self.top_rules(from, to, 10).await?;
-        let engines = self.engine_counts(from, to).await?;
-        let latency = self.latency_stats(from, to).await?;
+        let top_rules = self.top_rules(from, to, tenant, 10).await?;
+        let engines = self.engine_counts(from, to, tenant).await?;
+        let latency = self.latency_stats(from, to, tenant).await?;
 
         Ok(ReportSummary {
             from: from.to_string(),
@@ -210,13 +239,20 @@ impl ReportStore {
     }
 
     /// Query the most-triggered rules.
-    async fn top_rules(&self, from: &str, to: &str, limit: usize) -> Result<Vec<RuleCount>> {
+    async fn top_rules(
+        &self,
+        from: &str,
+        to: &str,
+        tenant: &str,
+        limit: usize,
+    ) -> Result<Vec<RuleCount>> {
         let rows = sqlx::query(
             "SELECT rule_ids FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ? AND rule_ids != ''",
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ? AND rule_ids != ''",
         )
         .bind(from)
         .bind(to)
+        .bind(tenant)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query rule stats: {e}")))?;
@@ -243,13 +279,14 @@ impl ReportStore {
     }
 
     /// Query engine trigger counts.
-    async fn engine_counts(&self, from: &str, to: &str) -> Result<EngineCounts> {
+    async fn engine_counts(&self, from: &str, to: &str, tenant: &str) -> Result<EngineCounts> {
         let rows = sqlx::query(
             "SELECT rule_ids FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ? AND rule_ids != ''",
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ? AND rule_ids != ''",
         )
         .bind(from)
         .bind(to)
+        .bind(tenant)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query engine stats: {e}")))?;
@@ -280,14 +317,15 @@ impl ReportStore {
     }
 
     /// Query latency percentiles.
-    async fn latency_stats(&self, from: &str, to: &str) -> Result<LatencyStats> {
+    async fn latency_stats(&self, from: &str, to: &str, tenant: &str) -> Result<LatencyStats> {
         let rows = sqlx::query(
             "SELECT elapsed_ms FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ?
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ?
              ORDER BY elapsed_ms ASC",
         )
         .bind(from)
         .bind(to)
+        .bind(tenant)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query latency stats: {e}")))?;
@@ -314,7 +352,12 @@ impl ReportStore {
     }
 
     /// Query trend data (hourly).
-    pub async fn hourly_trend(&self, from: &str, to: &str) -> Result<Vec<TrendPoint>> {
+    pub async fn hourly_trend(
+        &self,
+        from: &str,
+        to: &str,
+        tenant: &str,
+    ) -> Result<Vec<TrendPoint>> {
         let rows = sqlx::query(
             "SELECT
                 SUBSTR(timestamp, 1, 13) as bucket,
@@ -323,12 +366,13 @@ impl ReportStore {
                 COALESCE(SUM(CASE WHEN verdict = 'suspicious' THEN 1 ELSE 0 END), 0) as suspicious,
                 COALESCE(SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END), 0) as cache_hits
              FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ?
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ?
              GROUP BY bucket
              ORDER BY bucket",
         )
         .bind(from)
         .bind(to)
+        .bind(tenant)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query trend data: {e}")))?;
@@ -348,18 +392,22 @@ impl ReportStore {
     }
 
     /// Query recent scan records.
-    pub async fn recent_scans(&self, limit: usize) -> Result<Vec<ScanRecord>> {
-        let rows = sqlx::query("SELECT * FROM scan_records ORDER BY timestamp DESC LIMIT ?")
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| {
-                crate::Error::Other(anyhow::anyhow!("failed to query recent records: {e}"))
-            })?;
+    pub async fn recent_scans(&self, limit: usize, tenant: &str) -> Result<Vec<ScanRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM scan_records WHERE tenant = ? ORDER BY timestamp DESC LIMIT ?",
+        )
+        .bind(tenant)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to query recent records: {e}")))?;
 
         let mut records = Vec::new();
         for row in rows {
             records.push(ScanRecord {
+                tenant: row
+                    .try_get::<String, _>("tenant")
+                    .unwrap_or_else(|_| "default".to_string()),
                 id: row.get("id"),
                 timestamp: row.get("timestamp"),
                 source: row.get("source"),

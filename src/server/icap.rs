@@ -43,6 +43,11 @@ use crate::server::AppState;
 /// body limit kicks in.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Maximum length of any single protocol line — request line, header line
+/// or chunk-size line (P0-5). `read_line` grows without bound until `\n`;
+/// this cap makes an endless line a protocol error instead of an OOM.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+
 /// Bind and serve ICAP until the process is asked to stop.
 ///
 /// Equivalent to [`serve_with_shutdown`] with a shutdown signal that never
@@ -119,7 +124,19 @@ where
 
         let state = state.clone();
         let counter = Arc::clone(&in_flight);
-        let permit = concurrency.clone().acquire_owned().await;
+        // P1-1: acquiring a permit races the shutdown signal. A blocking
+        // acquire here (the old form) meant that once slow connections
+        // filled the semaphore, the accept loop never returned to the
+        // select — SIGTERM could not stop it and the drain below was
+        // unreachable until SIGKILL.
+        let permit = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                tracing::info!("ICAP shutdown while waiting for a concurrency permit");
+                break;
+            }
+            permit = concurrency.clone().acquire_owned() => permit,
+        };
         counter.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let _permit = permit;
@@ -186,21 +203,34 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
 
     // Loop to handle multiple requests on the same connection (keep-alive).
     loop {
-        let req = match parse_request(&mut reader).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(()), // Connection closed cleanly
-            Err(err) => {
-                tracing::warn!(error = %err, "ICAP request parse failed");
-                let _ = write_error_response(
-                    reader.get_mut(),
-                    &state,
-                    400,
-                    "Bad Request",
-                    &err.to_string(),
-                )
-                .await;
+        // P1-1: header reading (and, between requests, the keep-alive idle
+        // wait) is bounded. `parse_request` reads from the socket with no
+        // deadline of its own, so a peer that dribbles bytes — or holds a
+        // connection open after one request — used to pin a concurrency
+        // permit forever.
+        const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let req = match tokio::time::timeout(HEADER_READ_TIMEOUT, parse_request(&mut reader)).await
+        {
+            Err(_) => {
+                tracing::debug!("ICAP connection timed out waiting for a request");
                 return Ok(());
             }
+            Ok(parsed) => match parsed {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(()), // Connection closed cleanly
+                Err(err) => {
+                    tracing::warn!(error = %err, "ICAP request parse failed");
+                    let _ = write_error_response(
+                        reader.get_mut(),
+                        &state,
+                        400,
+                        "Bad Request",
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            },
         };
 
         let close = req.close_connection;
@@ -251,11 +281,56 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> crate::Result<
     }
 }
 
+/// Read one CRLF-terminated line with a hard length cap (P0-5).
+///
+/// `read_line` appends without bound until it sees `\n`; a peer that sends
+/// gigabytes without a newline would grow the String without limit. The
+/// cap rejects the line (and the caller drops the connection) instead.
+/// Bytes that are not valid UTF-8 are replaced, as `read_line` would.
+async fn read_line_capped(reader: &mut BufReader<TcpStream>, cap: usize) -> crate::Result<String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(128);
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b).await? {
+            0 => break, // EOF terminates the line, as read_line does.
+            _ => {
+                if b[0] == b'\n' {
+                    buf.push(b'\n');
+                    break;
+                }
+                buf.push(b[0]);
+                if buf.len() > cap {
+                    return Err(crate::Error::Rejected(format!(
+                        "ICAP line exceeds {cap} bytes"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether the `Encapsulated` header declares an actual body (P0-5).
+///
+/// `null-body=0` (or a missing header) means the request carries no chunked
+/// body at all: reading one anyway would consume the NEXT request's request
+/// line on a keep-alive connection and desynchronise the stream.
+fn has_body(encapsulated: Option<&str>) -> bool {
+    let Some(enc) = encapsulated else {
+        return false;
+    };
+    enc.split(',')
+        .filter_map(|part| part.trim().split_once('='))
+        .any(|(name, _)| {
+            let name = name.trim();
+            name.ends_with("-body") && name != "null-body"
+        })
+}
+
 /// Parse the ICAP request line and headers.
 async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Option<IcapRequest>> {
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
+    let request_line = read_line_capped(reader, MAX_LINE_BYTES).await?;
+    if request_line.is_empty() {
         return Ok(None);
     }
 
@@ -270,12 +345,11 @@ async fn parse_request(reader: &mut BufReader<TcpStream>) -> crate::Result<Optio
     let mut header_bytes = request_line.len();
 
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let line = read_line_capped(reader, MAX_LINE_BYTES).await?;
+        if line.is_empty() {
             break;
         }
-        header_bytes += n;
+        header_bytes += line.len();
         if header_bytes > MAX_HEADER_BYTES {
             return Err(crate::Error::Rejected(
                 "ICAP header block exceeds limit".into(),
@@ -361,10 +435,29 @@ async fn handle_scan(
 ) -> crate::Result<()> {
     let started = Instant::now();
 
+    // RFC 3507 requires Encapsulated on every REQMOD/RESPMOD. Without it the
+    // body framing is unknown, and guessing used to desynchronise the
+    // stream: the next pipelined request's request line was consumed as a
+    // chunk-size line (P0-5).
+    if req.encapsulated.is_none() {
+        return Err(crate::Error::Rejected(
+            "ICAP REQMOD/RESPMOD lacks the Encapsulated header".into(),
+        ));
+    }
+
     // Read (and discard) the encapsulated header block, extracting the
     // Content-Type so the precheck type-consistency check behaves identically
     // to the HTTP path.
     let content_type = skip_encapsulated_headers(reader, req).await?;
+
+    // `null-body`: the request carries no chunked body at all. There is no
+    // content to scan, so the verdict is "do not modify" — and crucially we
+    // do NOT enter the chunk reader, which would eat the next request's
+    // request line on a keep-alive connection.
+    if !has_body(req.encapsulated.as_deref()) {
+        tracing::debug!(method = req.method.as_str(), "ICAP null-body request");
+        return write_simple_response(reader.get_mut(), 204, "No Content", "").await;
+    }
 
     // If the caller declared Preview, attempt an early verdict.
     if let Some(preview_size) = req.preview_size {
@@ -373,7 +466,8 @@ async fn handle_scan(
 
     // No Preview — read the complete encapsulated body, then scan.
     let body = read_chunked(reader, state.settings().scan.max_body_bytes).await?;
-    let report = scan_body(&body, content_type.as_deref(), state).await;
+    let body_len = body.len();
+    let (report, payload_hash) = scan_body(Bytes::from(body), content_type.as_deref(), state).await;
 
     tracing::info!(
         id = %report.id,
@@ -381,18 +475,17 @@ async fn handle_scan(
         verdict = ?report.verdict,
         findings = report.findings.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        bytes = body.len(),
+        bytes = body_len,
         "ICAP scan completed"
     );
 
-    let payload_hash = crate::cache::hash_payload(&body);
     state
         .record_scan(
             &report,
             crate::server::ScanContext {
                 source: Source::Icap,
                 content_type: content_type.as_deref(),
-                body_size: body.len(),
+                body_size: body_len,
                 cache_hit: report.cached,
                 payload_hash: &payload_hash,
                 // ICAP connections carry no tenant identity; see docs/architecture.md.
@@ -422,11 +515,17 @@ async fn handle_preview(
     // Read preview-sized chunks of data.
     let mut preview_body = Vec::with_capacity(preview_size);
     let mut remaining = preview_size;
+    // RFC 3507 §4.5: the final preview chunk carries the `ieof` extension —
+    // the client has sent EVERYTHING it has. There is no continuation to
+    // wait for, so the preview body is the whole body (P0-6).
+    let mut saw_ieof = false;
 
     while remaining > 0 {
-        let (chunk, declared) = read_one_chunk(reader, remaining).await?;
+        let (chunk, declared, ieof) = read_one_chunk(reader, remaining).await?;
         if declared == 0 {
-            break; // Stream ended or terminating chunk
+            // Terminating chunk; `0; ieof` marks a complete transfer.
+            saw_ieof = ieof;
+            break;
         }
         // A preview chunk larger than the announced preview is a protocol
         // violation by the client: the preview is a promise about how much
@@ -439,11 +538,56 @@ async fn handle_preview(
         }
         preview_body.extend_from_slice(&chunk);
         remaining = remaining.saturating_sub(chunk.len());
+        if ieof {
+            saw_ieof = true;
+            break;
+        }
     }
 
     // Early verdict: reuse precheck + rule matching. The preview is scanned
     // with the same content type as the full body.
-    let early_report = scan_body(&preview_body, content_type.as_deref(), state).await;
+    let preview_len = preview_body.len();
+    // `Bytes::from(vec)` moves without copying; handing scan_body a clone is
+    // a refcount bump. The original is kept for the miss path below, where
+    // the full body = preview + continuation.
+    let preview_bytes = Bytes::from(std::mem::take(&mut preview_body));
+    let (early_report, early_hash) =
+        scan_body(preview_bytes.clone(), content_type.as_deref(), state).await;
+
+    // The transfer is COMPLETE (ieof seen, or the whole preview arrived
+    // without the client promising more): the early report IS the final
+    // verdict. Answering 100 Continue here used to deadlock the exchange —
+    // the client waits for a final response while we wait for a body that
+    // is never coming, until the request deadline turns a clean 204 into a
+    // 408 (P0-6).
+    if saw_ieof || remaining > 0 {
+        tracing::info!(
+            id = %early_report.id,
+            method = req.method,
+            verdict = ?early_report.verdict,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            preview_bytes = preview_len,
+            ieof = saw_ieof,
+            "ICAP preview complete without continuation; answering directly"
+        );
+
+        state
+            .record_scan(
+                &early_report,
+                crate::server::ScanContext {
+                    source: Source::Icap,
+                    content_type: content_type.as_deref(),
+                    body_size: preview_len,
+                    cache_hit: early_report.cached,
+                    payload_hash: &early_hash,
+                    tenant: "default",
+                    client_ip: req.client_ip.as_deref(),
+                },
+            )
+            .await;
+
+        return write_scan_response(reader.get_mut(), state, &early_report).await;
+    }
 
     if early_report.should_block() {
         // Hit — return directly without reading the rest.
@@ -452,23 +596,22 @@ async fn handle_preview(
             method = %req.method,
             verdict = ?early_report.verdict,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            preview_bytes = preview_body.len(),
+            preview_bytes = preview_len,
             "ICAP preview hit, early block"
         );
 
         // Drain remaining data (skip up to 64KB to avoid blocking).
         let _ = drain_remaining(reader, 64 * 1024).await;
 
-        let payload_hash = crate::cache::hash_payload(&preview_body);
         state
             .record_scan(
                 &early_report,
                 crate::server::ScanContext {
                     source: Source::Icap,
                     content_type: content_type.as_deref(),
-                    body_size: preview_body.len(),
+                    body_size: preview_len,
                     cache_hit: early_report.cached,
-                    payload_hash: &payload_hash,
+                    payload_hash: &early_hash,
                     tenant: "default",
                     client_ip: req.client_ip.as_deref(),
                 },
@@ -481,8 +624,8 @@ async fn handle_preview(
     // Miss — respond with 100 Continue, continue receiving complete content.
     write_continue(reader.get_mut()).await?;
 
-    // Continue reading the complete encapsulated body.
-    let mut full_body = preview_body;
+    // Continue reading the complete encapsulated body: preview + rest.
+    let mut full_body = preview_bytes.to_vec();
     let remaining = state
         .settings()
         .scan
@@ -497,10 +640,12 @@ async fn handle_preview(
         )));
     }
     let rest = read_chunked(reader, remaining).await?;
+    let full_len = full_body.len() + rest.len();
     full_body.extend_from_slice(&rest);
 
-    // Full scan.
-    let report = scan_body(&full_body, content_type.as_deref(), state).await;
+    // Full scan (the hash comes back once, reused for the record below).
+    let (report, payload_hash) =
+        scan_body(Bytes::from(full_body), content_type.as_deref(), state).await;
 
     tracing::info!(
         id = %report.id,
@@ -508,18 +653,17 @@ async fn handle_preview(
         verdict = ?report.verdict,
         findings = report.findings.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        bytes = full_body.len(),
+        bytes = full_len,
         "ICAP full scan completed (preview miss)"
     );
 
-    let payload_hash = crate::cache::hash_payload(&full_body);
     state
         .record_scan(
             &report,
             crate::server::ScanContext {
                 source: Source::Icap,
                 content_type: content_type.as_deref(),
-                body_size: full_body.len(),
+                body_size: full_len,
                 cache_hit: report.cached,
                 payload_hash: &payload_hash,
                 tenant: "default",
@@ -535,47 +679,72 @@ async fn handle_preview(
 ///
 /// Mirrors `http::scan`: cache lookup first, then the deep path when LLM or
 /// sandbox is enabled, then cache write-back. Cache errors are non-fatal.
+///
+/// Takes ownership of the body as `Bytes` (P1-2: the old `copy_from_slice`
+/// duplicated the whole payload) and returns the payload hash it already
+/// computed, so the caller's report record does not hash again — the
+/// request used to run SHA-256 over the body three to four times.
 async fn scan_body(
-    body: &[u8],
+    body: Bytes,
     content_type: Option<&str>,
     state: &AppState,
-) -> pipeline::ScanReport {
+) -> (pipeline::ScanReport, String) {
+    let payload_hash = crate::cache::hash_payload(&body);
+    let key = crate::cache::key_for_hash(&state.settings().cache.key_prefix, &payload_hash);
     let scan_req = ScanRequest::new(
         Source::Icap,
         content_type.map(|c| c.to_owned()),
-        Bytes::copy_from_slice(body),
+        body.clone(),
     );
-
-    let key = crate::cache::key_for(&state.settings().cache.key_prefix, &scan_req.body);
-    let payload_hash = crate::cache::hash_payload(&scan_req.body);
 
     if state.cache.is_enabled() {
         if let Some(mut report) = state.cache.get(&key, &payload_hash).await {
             tracing::debug!(id = %scan_req.id, "ICAP cache hit");
             report.cached = true;
-            return report;
+            return (report, payload_hash);
         }
     }
 
-    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
-        pipeline::run_deep(
-            &scan_req,
-            &state.settings().scan,
-            &state.settings().llm,
-            &state.settings().sandbox,
-            &key,
-        )
-        .await
-    } else {
-        pipeline::run(&scan_req, &state.settings().scan)
+    // Singleflight (P1-6): same get-gate-double-check pattern as the HTTP
+    // path — one scan per key under a burst of identical misses.
+    let report = {
+        let _gate = state.cache.singleflight_gate(&key).await;
+        let second = if state.cache.is_enabled() {
+            state.cache.get(&key, &payload_hash).await
+        } else {
+            None
+        };
+        match second {
+            Some(mut hit) => {
+                hit.cached = true;
+                hit
+            }
+            None => {
+                let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
+                    pipeline::run_deep(
+                        &scan_req,
+                        &state.settings().scan,
+                        &state.settings().llm,
+                        &state.settings().sandbox,
+                        &key,
+                    )
+                    .await
+                } else {
+                    // CPU-bound scan on the blocking pool (P1-2).
+                    pipeline::run_blocking(scan_req.clone(), state.settings().scan.clone()).await
+                };
+
+                if state.cache.is_enabled() {
+                    let entry =
+                        crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
+                    state.cache.set(&key, &entry).await;
+                }
+                report
+            }
+        }
     };
 
-    if state.cache.is_enabled() {
-        let entry = crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
-        state.cache.set(&key, &entry).await;
-    }
-
-    report
+    (report, payload_hash)
 }
 
 /// Read and discard the encapsulated HTTP header block, returning the
@@ -591,6 +760,15 @@ async fn skip_encapsulated_headers(
     let body_offset = parse_body_offset(req.encapsulated.as_deref());
     if body_offset == 0 {
         return Ok(None);
+    }
+
+    // The offset comes straight from the client's `Encapsulated:` header, so
+    // it MUST be bounded before the allocation (P0-5): `res-body=99999999999`
+    // used to allocate ~100 GB before a single byte was read.
+    if body_offset > MAX_HEADER_BYTES {
+        return Err(crate::Error::Rejected(format!(
+            "ICAP Encapsulated body offset {body_offset} exceeds the {MAX_HEADER_BYTES}-byte header limit"
+        )));
     }
 
     // The encapsulated headers are the bytes before the body offset.
@@ -646,32 +824,46 @@ fn parse_body_offset(encapsulated: Option<&str>) -> usize {
     0
 }
 
-/// Read a single chunk. Returns `(data, declared)`: the bytes actually read
-/// (capped at `max_bytes`) and the size the chunk header declared, so the
-/// caller can distinguish "chunk read" from "chunk larger than my remaining
-/// budget" — the old clamp silently truncated mid-chunk and left the stream
-/// framing broken for whoever read next.
+/// Read a single chunk. Returns `(data, declared, ieof)`: the bytes actually
+/// read (capped at `max_bytes`), the size the chunk header declared, and
+/// whether the chunk carried the RFC 3507 `ieof` extension (the client has
+/// sent everything — no continuation follows). `declared == 0` means a
+/// terminating chunk.
+///
+/// Fail-closed parsing (P0-5): a malformed size line or a connection that
+/// closes mid-body is a protocol error, NOT an empty stream — the old code
+/// returned `(empty, 0)` for both, and `read_chunked` then treated a
+/// truncated prefix as a complete body and could hand a 204-clean verdict
+/// for a payload whose threat sat past the cut.
 async fn read_one_chunk(
     reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
-) -> crate::Result<(Vec<u8>, usize)> {
-    let mut size_line = String::new();
-    let n = reader.read_line(&mut size_line).await?;
-    if n == 0 {
-        return Ok((Vec::new(), 0));
+) -> crate::Result<(Vec<u8>, usize, bool)> {
+    let size_line = read_line_capped(reader, MAX_LINE_BYTES).await?;
+    if size_line.is_empty() {
+        return Err(crate::Error::Rejected(
+            "ICAP connection closed before the chunked body ended".into(),
+        ));
     }
 
-    let size_str = size_line.trim();
-    let size_str = size_str.split(';').next().unwrap_or(size_str).trim();
+    let trimmed = size_line.trim();
+    let mut parts = trimmed.split(';');
+    let size_str = parts.next().unwrap_or_default().trim();
+    let ieof = parts.any(|ext| ext.trim().eq_ignore_ascii_case("ieof"));
+
     let Ok(size) = usize::from_str_radix(size_str, 16) else {
-        return Ok((Vec::new(), 0));
+        return Err(crate::Error::Rejected(format!(
+            "ICAP chunk size line is not hexadecimal: {trimmed:?}"
+        )));
     };
 
     if size == 0 {
-        // Terminating chunk
+        // Terminating chunk. RFC 3507 §4.5: a preview's last chunk may be
+        // `0; ieof` — the client is done, the server must answer from what
+        // it has. A plain `0` ends the body in the same way (without ieof).
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf).await;
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, ieof));
     }
 
     let declared = size;
@@ -683,7 +875,7 @@ async fn read_one_chunk(
     let mut crlf = String::new();
     let _ = reader.read_line(&mut crlf).await;
 
-    Ok((chunk, declared))
+    Ok((chunk, declared, ieof))
 }
 
 /// Read all chunks until the terminating chunk.
@@ -695,7 +887,7 @@ async fn read_chunked(
 
     loop {
         let remaining = max_bytes.saturating_sub(body.len());
-        let (chunk, declared) = read_one_chunk(reader, remaining).await?;
+        let (chunk, declared, _ieof) = read_one_chunk(reader, remaining).await?;
         if declared == 0 {
             break;
         }
@@ -719,7 +911,7 @@ async fn read_chunked(
 async fn drain_remaining(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> crate::Result<()> {
     let mut drained = 0;
     while drained < max_bytes {
-        let (chunk, declared) = read_one_chunk(reader, max_bytes - drained).await?;
+        let (chunk, declared, _) = read_one_chunk(reader, max_bytes - drained).await?;
         if declared == 0 {
             break;
         }
@@ -1107,6 +1299,208 @@ mod tests {
          Connection: close\r\n\
          \r\n"
             .to_string()
+    }
+
+    // ── P0-5 / P0-6: fail-closed protocol parsing ────────────────────────
+
+    /// A REQMOD with a body, `Encapsulated: req-body=0`, chunked framing.
+    fn reqmod(body: &str, chunks: &str) -> String {
+        preview_reqmod(body, chunks, None)
+    }
+
+    /// A REQMOD that declares a Preview (so the server takes the preview
+    /// path, where `ieof` matters).
+    fn preview_reqmod(body: &str, chunks: &str, preview: Option<usize>) -> String {
+        let preview_line = match preview {
+            Some(n) => format!("Preview: {n}\r\n"),
+            None => String::new(),
+        };
+        format!(
+            "REQMOD icap://localhost/service ICAP/1.0\r\n\
+             Host: localhost\r\n\
+             Encapsulated: req-body=0\r\n\
+             {preview_line}\
+             Connection: close\r\n\
+             \r\n\
+             {chunks}",
+            chunks = chunks.replace("{{BODY}}", body)
+        )
+    }
+
+    /// Positive (P0-6, the deadlock fix): a body SMALLER than the preview,
+    /// terminated with `0; ieof`. The server must answer with a FINAL
+    /// response immediately — the old code sent 100 Continue and then waited
+    /// for a body that was never coming, failing a clean transaction with a
+    /// 30-second 408.
+    #[tokio::test]
+    async fn preview_ieof_answers_directly_without_continue() {
+        let req = preview_reqmod("hello", "5\r\n{{BODY}}\r\n0; ieof\r\n\r\n", Some(1024));
+        let resp = round_trip(state_with(Settings::default()), &req).await;
+        assert!(
+            !resp.contains("100 Continue"),
+            "ieof must not be answered with 100 Continue, got: {resp}"
+        );
+        assert!(
+            resp.starts_with("ICAP/1.0 204") || resp.starts_with("ICAP/1.0 403"),
+            "expected a final verdict, got: {resp}"
+        );
+    }
+
+    /// Positive (P0-6): the preview data chunk itself may carry `ieof`
+    /// (RFC 3507 §4.5 — the LAST chunk of the preview). Same contract: a
+    /// final response, no continuation wait.
+    #[tokio::test]
+    async fn preview_ieof_on_data_chunk_answers_directly() {
+        let req = preview_reqmod("hi", "2; ieof\r\n{{BODY}}\r\n0\r\n\r\n", Some(1024));
+        let resp = round_trip(state_with(Settings::default()), &req).await;
+        assert!(!resp.contains("100 Continue"), "got: {resp}");
+        assert!(
+            resp.starts_with("ICAP/1.0 204") || resp.starts_with("ICAP/1.0 403"),
+            "got: {resp}"
+        );
+    }
+
+    /// Negative (P0-5): a malformed chunk-size line is a protocol error, not
+    /// an end-of-stream. The old code returned an empty body and the
+    /// truncated prefix was scanned — possibly to a 204.
+    #[tokio::test]
+    async fn malformed_chunk_size_is_rejected_not_treated_as_end() {
+        let req = reqmod("hello", "5\r\n{{BODY}}\r\nzzz-not-hex\r\n");
+        let resp = round_trip(state_with(Settings::default()), &req).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 400") || resp.starts_with("ICAP/1.0 500"),
+            "a bad chunk-size line must be an error response, got: {resp}"
+        );
+        assert!(!resp.contains(" 204"), "must not answer clean, got: {resp}");
+    }
+
+    /// Negative (P0-5): an `Encapsulated` body offset beyond the header
+    /// limit is rejected BEFORE any allocation — `res-body=99999999999`
+    /// used to `vec![0u8; 99999999999]` before reading a single byte.
+    #[tokio::test]
+    async fn huge_encapsulated_offset_is_rejected_before_allocating() {
+        let req = "REQMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Encapsulated: res-body=99999999999\r\n\
+                   Connection: close\r\n\
+                   \r\n";
+        let resp = round_trip(state_with(Settings::default()), req).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 400") || resp.starts_with("ICAP/1.0 500"),
+            "an absurd offset must be refused, got: {resp}"
+        );
+    }
+
+    /// Negative (P0-5): a chunk-size line with no newline ever arriving must
+    /// hit the line cap and be rejected, not grow the read buffer without
+    /// bound.
+    #[tokio::test]
+    async fn endless_chunk_size_line_is_rejected_at_the_cap() {
+        let mut req = String::from(
+            "REQMOD icap://localhost/service ICAP/1.0\r\n\
+             Host: localhost\r\n\
+             Encapsulated: req-body=0\r\n\
+             Connection: close\r\n\
+             \r\n\
+             ",
+        );
+        // 16 KiB of 'a' with no CRLF: over MAX_LINE_BYTES, no newline.
+        req.push_str(&"a".repeat(20 * 1024));
+        let resp = round_trip(state_with(Settings::default()), &req).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 400") || resp.starts_with("ICAP/1.0 500"),
+            "an endless line must be refused at the cap, got: {} bytes: {resp}",
+            resp.len()
+        );
+    }
+
+    /// Positive (P0-5): `null-body` requests carry no chunked body. The
+    /// answer is 204, and the connection stays in framing (a follow-up
+    /// OPTIONS on the SAME connection parses cleanly) — the old code ate
+    /// the next request's request line as a chunk-size line.
+    #[tokio::test]
+    async fn null_body_answers_204_and_preserves_framing() {
+        let (addr, _h) = serve_one(state_with(Settings::default())).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        let null_body_req = "REQMOD icap://localhost/service ICAP/1.0\r\n\
+                             Host: localhost\r\n\
+                             Encapsulated: null-body=0\r\n\
+                             \r\n";
+        client.write_all(null_body_req.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Read just the first response's headers (up to the blank line).
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        let deadline = std::time::Duration::from_secs(5);
+        let _ = tokio::time::timeout(deadline, async {
+            loop {
+                client.read_exact(&mut byte).await.unwrap();
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await;
+        let first = String::from_utf8_lossy(&buf).into_owned();
+        assert!(first.starts_with("ICAP/1.0 204"), "got: {first}");
+
+        // The next request on the same connection must still parse.
+        client
+            .write_all(options_request().as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let second = read_response(&mut client).await;
+        assert!(
+            second.starts_with("ICAP/1.0 200"),
+            "connection framing broke after null-body: {second}"
+        );
+    }
+
+    /// Negative (P0-5): REQMOD without an `Encapsulated` header violates
+    /// RFC 3507 and is refused — guessing the framing desynchronised
+    /// keep-alive connections.
+    #[tokio::test]
+    async fn missing_encapsulated_header_is_rejected() {
+        let req = "REQMOD icap://localhost/service ICAP/1.0\r\n\
+                   Host: localhost\r\n\
+                   Connection: close\r\n\
+                   \r\n";
+        let resp = round_trip(state_with(Settings::default()), req).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 400") || resp.starts_with("ICAP/1.0 500"),
+            "missing Encapsulated must be refused, got: {resp}"
+        );
+    }
+
+    /// Boundary (P0-5): a connection that closes mid-body is an error, not
+    /// an empty stream — the truncated prefix must not be scanned clean.
+    #[tokio::test]
+    async fn connection_closed_mid_body_is_an_error() {
+        let (addr, _h) = serve_one(state_with(Settings::default())).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Declare 100 bytes, send 5, then close the write side.
+        client
+            .write_all(
+                b"REQMOD icap://localhost/service ICAP/1.0\r\n\
+                  Host: localhost\r\n\
+                  Encapsulated: req-body=0\r\n\
+                  Connection: close\r\n\
+                  \r\n\
+                  64\r\nhello",
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let resp = read_response(&mut client).await;
+        assert!(
+            resp.starts_with("ICAP/1.0 400") || resp.starts_with("ICAP/1.0 500") || resp.is_empty(),
+            "a truncated body must never scan clean, got: {resp}"
+        );
+        assert!(!resp.contains(" 204"), "got: {resp}");
     }
 
     /// Positive: OPTIONS advertises the service with a dynamic ISTag and

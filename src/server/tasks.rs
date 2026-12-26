@@ -169,6 +169,9 @@ impl TaskStore {
             created_at: chrono::Utc::now().to_rfc3339(),
             finished_at: None,
         };
+        // Amortised retention sweep (P1-8) — see sweep_expired.
+        self.sweep_expired().await;
+
         let mut guard = self.inner.write().await;
         // Evict the oldest if we are over the cap.
         if guard.len() >= MAX_TASKS {
@@ -223,15 +226,44 @@ impl TaskStore {
     }
 
     /// Look up a task by id. Returns `None` if unknown or expired.
+    ///
+    /// Takes the READ lock and no more (P1-8): status polling (typically
+    /// once a second per client) used to take the write lock and run a
+    /// full-table `retain` on every lookup, serialising every poller
+    /// against the background `complete`/`fail` writes on the same lock.
+    /// Retention is still enforced — expired entries are filtered here and
+    /// swept in bulk by [`TaskStore::sweep_expired`] on the register path.
     pub async fn get(&self, id: &str) -> Option<Task> {
+        let guard = self.inner.read().await;
+        let retention = self.retention;
+        guard
+            .get(id)
+            .filter(|t| !(t.task.finished_at.is_some() && t.created.elapsed() > retention))
+            .map(|t| t.task.clone())
+    }
+
+    /// Drop expired finished tasks in one pass (P1-8). Called from
+    /// `register` so the sweep amortises across creations instead of
+    /// running on every read.
+    async fn sweep_expired(&self) {
+        // Cheap pre-check under the read lock: nothing to do in the common
+        // case of an all-pending registry.
+        {
+            let guard = self.inner.read().await;
+            let retention = self.retention;
+            let any_expired = guard
+                .values()
+                .any(|t| t.task.finished_at.is_some() && t.created.elapsed() > retention);
+            if !any_expired {
+                return;
+            }
+        }
         let mut guard = self.inner.write().await;
-        // Evict expired finished tasks opportunistically.
         let retention = self.retention;
         guard.retain(|_, t| {
             let expired = t.task.finished_at.is_some() && t.created.elapsed() > retention;
             !expired
         });
-        guard.get(id).map(|t| t.task.clone())
     }
 
     /// Look up a task by id for a tenant.
@@ -346,6 +378,19 @@ pub async fn scan_one(
     mode: ScanMode,
 ) -> Result<ScanReport, String> {
     let body_size = body.len();
+
+    // The tenant's size limit applies on THIS channel too (P1-4): the sync
+    // /api/v1/scan endpoint enforces `cfg.max_body_bytes` while streaming,
+    // but async/batch used to accept anything under the global body limit —
+    // a tenant that tightened the limit could be bypassed by switching
+    // endpoints.
+    if body_size > cfg.max_body_bytes {
+        return Err(format!(
+            "payload is {body_size} bytes; the effective max_body_bytes for this tenant is {}",
+            cfg.max_body_bytes
+        ));
+    }
+
     let payload_hash = crate::cache::hash_payload(&body);
     let key = crate::cache::key_for_tenant(&state.settings().cache.key_prefix, tenant, &body);
 
@@ -374,17 +419,40 @@ pub async fn scan_one(
     // One copy into the request; size was captured before the move.
     let scan_req = ScanRequest::new(Source::Http, content_type.clone(), Bytes::from(body));
     let settings = state.settings();
-    let report = match mode {
-        ScanMode::Deep if settings.llm.enabled || settings.sandbox.enabled => {
-            pipeline::run_deep(&scan_req, cfg, &settings.llm, &settings.sandbox, &key).await
-        }
-        _ => pipeline::run(&scan_req, cfg),
-    };
 
-    if state.cache.is_enabled() {
-        let entry = crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
-        state.cache.set(&key, &entry).await;
-    }
+    // Singleflight (P1-6): identical async/batch submissions for one
+    // payload scan once, not once per submission.
+    let report = {
+        let _gate = state.cache.singleflight_gate(&key).await;
+        let second = if state.cache.is_enabled() {
+            state.cache.get(&key, &payload_hash).await
+        } else {
+            None
+        };
+        match second {
+            Some(mut hit) => {
+                hit.cached = true;
+                hit
+            }
+            None => {
+                let report = match mode {
+                    ScanMode::Deep if settings.llm.enabled || settings.sandbox.enabled => {
+                        pipeline::run_deep(&scan_req, cfg, &settings.llm, &settings.sandbox, &key)
+                            .await
+                    }
+                    // CPU-bound scan on the blocking pool (P1-2).
+                    _ => pipeline::run_blocking(scan_req.clone(), cfg.clone()).await,
+                };
+
+                if state.cache.is_enabled() {
+                    let entry =
+                        crate::cache::CachedEntry::new(payload_hash.clone(), report.clone());
+                    state.cache.set(&key, &entry).await;
+                }
+                report
+            }
+        }
+    };
 
     state
         .record_scan(

@@ -84,12 +84,24 @@ fn warn_only_is_suspicious() {
 #[test]
 fn repeated_warns_escalate_to_malicious() {
     let cfg = ScanConfig::default();
+    // Escalation needs DISTINCT rule ids (R6 view-dedup): the decode layer
+    // legitimately produces the same rule once per decoded view, and one
+    // piece of evidence must not compound by repetition. Mirrors the lib
+    // tests repeated_warns_escalate_to_malicious / repeated_views_do_
+    // not_compound, which this integration twin had drifted from.
     let findings: Vec<Finding> = (0..6)
-        .map(|_| Finding::new(Engine::Rule, "t", Severity::Warn, "t"))
+        .map(|i| Finding::new(Engine::Rule, format!("rule.{i}"), Severity::Warn, "t"))
         .collect();
     let (verdict, score) = pipeline::verdict::fuse(&findings, &cfg);
     assert_eq!(verdict, Verdict::Malicious);
     assert!(score >= cfg.block_threshold);
+
+    // And the same rule six times is ONE piece of evidence: Suspicious.
+    let repeated: Vec<Finding> = (0..6)
+        .map(|_| Finding::new(Engine::Rule, "t", Severity::Warn, "t"))
+        .collect();
+    let (verdict, _) = pipeline::verdict::fuse(&repeated, &cfg);
+    assert_eq!(verdict, Verdict::Suspicious);
 }
 
 #[test]

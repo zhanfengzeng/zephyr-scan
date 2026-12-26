@@ -562,6 +562,18 @@ pub fn match_all(body: &[u8]) -> Vec<Finding> {
             }
         }
     }
+    // P2-4: falling back to the 8 built-in signatures means the L1 layer
+    // has collapsed to near-nothing (rules dir missing, or a poisoned
+    // lock) — invisible to the operator before this. Counted and logged
+    // once per fallback, never a finding: the builtin set still scans, and
+    // blocking all traffic for a deploy error would be its own outage
+    // (contrast ai.model_missing, where the layer produces no verdict at
+    // all and escalation is correct).
+    crate::util::metrics::global().record_rules_fallback();
+    tracing::warn!(
+        "rule engine unavailable; scanning with the built-in signatures only \
+         (init_global not called, or the engine lock is poisoned)"
+    );
     builtin_match(body)
 }
 

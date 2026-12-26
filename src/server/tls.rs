@@ -559,6 +559,13 @@ where
     let mut shutdown = std::pin::pin!(shutdown);
     let in_flight = Arc::new(AtomicU64::new(0));
 
+    // Per-connection service factory that stamps the socket peer address
+    // into the request extensions (P0-2): the HTTP-layer ACL judges the
+    // peer, and this loop is the only place that knows it. The handshake-
+    // ACL above stays as the cheaper first line (it drops a denied peer
+    // before paying for a key exchange).
+    let mut make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+
     loop {
         let accepted = tokio::select! {
             // Bias towards shutdown so a flood of new connections cannot starve
@@ -595,9 +602,20 @@ where
         }
 
         let acceptor = acceptor.clone();
-        let app = app.clone();
         let counter = Arc::clone(&in_flight);
         counter.fetch_add(1, Ordering::SeqCst);
+
+        // Build the per-connection service BEFORE spawning: the make-service
+        // stays owned by this accept loop (it is `&mut`-called once per
+        // connection), only the produced service moves into the task.
+        let svc = match tower::Service::call(&mut make_service, peer).await {
+            Ok(svc) => svc,
+            Err(err) => {
+                tracing::warn!(peer = %peer, error = %err, "per-connection service failed");
+                counter.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+        };
 
         tokio::spawn(async move {
             let _guard = InFlightCounter(&counter);
@@ -624,7 +642,7 @@ where
             // is on, so reaching here means the client is authenticated at the
             // transport layer.
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let service = hyper_util::service::TowerToHyperService::new(app);
+            let service = hyper_util::service::TowerToHyperService::new(svc);
 
             let builder =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());

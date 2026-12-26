@@ -46,6 +46,15 @@ pub enum BinaryType {
     Ole,
     /// PDF document.
     Pdf,
+    /// RTF document (`{\rtf`) — an OLE-carrying attack vector in its own
+    /// right (P2-2).
+    Rtf,
+    /// Microsoft cabinet archive (`MSCF`) — no unpacking support, rejected
+    /// fail-closed (P2-2).
+    Cab,
+    /// Windows shell link (`.lnk`) — an executable launcher dressed as a
+    /// document (P2-2).
+    Lnk,
     /// Other binary format not specifically categorized.
     Other,
 }
@@ -77,6 +86,9 @@ impl BinaryType {
             Self::Rar => "rar",
             Self::Ole => "ole",
             Self::Pdf => "pdf",
+            Self::Rtf => "rtf",
+            Self::Cab => "cab",
+            Self::Lnk => "lnk",
             Self::Other => "other",
         }
     }
@@ -125,8 +137,28 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
             [0xFE, 0xED, 0xFA, 0xCF] | [0xCF, 0xFA, 0xED, 0xFE] => {
                 return DetectionResult::Binary(BinaryType::MachO)
             }
+            // Microsoft cabinet: MSCF
+            [0x4D, 0x53, 0x43, 0x46] => return DetectionResult::Binary(BinaryType::Cab),
             _ => {}
         }
+    }
+
+    // RTF: `{\rtf` (before the generic `{` structured guess below — RTF
+    // carries embedded OLE objects and needs its own handling) (P2-2).
+    if body.len() >= 5 && &body[..5] == b"{\\rtf" {
+        return DetectionResult::Binary(BinaryType::Rtf);
+    }
+
+    // Windows shell link: 20-byte GUID header
+    // 4C 00 00 00 01 14 02 00 00 00 00 00 C0 00 00 00 00 00 00 46
+    if body.len() >= 20
+        && body[..20]
+            == [
+                0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+            ]
+    {
+        return DetectionResult::Binary(BinaryType::Lnk);
     }
 
     // 2. Check magic bytes via `infer`.
@@ -284,6 +316,22 @@ pub fn should_reject(binary_type: &BinaryType, cfg: &ScanConfig) -> Option<Findi
             Severity::Critical,
             "RAR archive format is not supported for unpacking (fail-closed)",
         )),
+        // P2-2: no safe in-memory CAB support — an undecidable container is
+        // rejected, matching the RAR treatment.
+        BinaryType::Cab => Some(Finding::new(
+            Engine::Precheck,
+            "binary.unsupported_archive",
+            Severity::Critical,
+            "CAB archive format is not supported for unpacking (fail-closed)",
+        )),
+        // P2-2: a shell link is an executable launcher, not a document; in a
+        // content gateway it is malicious or misrouted.
+        BinaryType::Lnk => Some(Finding::new(
+            Engine::Precheck,
+            "binary.launcher_document",
+            Severity::Critical,
+            "Windows shell link (.lnk) received where a document was expected (executable launcher)",
+        )),
         _ => None,
     }
 }
@@ -432,7 +480,11 @@ mod tests {
         assert!(BinaryType::Tar.is_archive());
         assert!(BinaryType::Gzip.is_archive());
         assert!(!BinaryType::Pe.is_archive());
-        assert!(!BinaryType::SevenZ.is_archive());
+        // SevenZ IS an archive (P0-9): the recursive unpack path has a
+        // dedicated `unpack_7z` arm, so excluding it here meant 7z payloads
+        // were never expanded. The stale `!` assertion predates that fix and
+        // contradicted the implementation — this test could never pass.
+        assert!(BinaryType::SevenZ.is_archive());
     }
 
     #[test]

@@ -149,6 +149,11 @@ struct FileWriterInner {
     max_files: u32,
     max_age_days: u32,
     compress: bool,
+    /// Period index the CURRENT file was opened in (P0-8): epoch days for
+    /// Daily, epoch hours for Hourly, unused for Size. Compared on every
+    /// write so a time-based policy actually rotates — without it the
+    /// default `daily` policy appended to one file forever.
+    period_index: u64,
 }
 
 impl FileWriter {
@@ -176,6 +181,7 @@ impl FileWriter {
                 max_files: cfg.max_files,
                 max_age_days: cfg.max_age_days,
                 compress: cfg.compress,
+                period_index: current_period_index(&cfg.rotation),
             })),
         })
     }
@@ -213,6 +219,7 @@ impl FileWriter {
             .append(true)
             .open(&inner.path)?;
         inner.written = 0;
+        inner.period_index = current_period_index(&inner.policy);
 
         // Clean up expired logs.
         cleanup_old_logs(&inner.path, inner.max_files, inner.max_age_days);
@@ -223,6 +230,26 @@ impl FileWriter {
 
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Time-based rotation runs BEFORE the write (P0-8): the period has
+        // already rolled over, so this line belongs to the NEW file —
+        // rotating after would carry it away inside the renamed one. These
+        // policies used to be dead config: the write path only ever looked
+        // at Size, so the DEFAULT `daily` policy appended to a single
+        // growing file forever.
+        {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
+            let time_due = inner.rotation_enabled
+                && matches!(inner.policy, RotationPolicy::Daily | RotationPolicy::Hourly)
+                && current_period_index(&inner.policy) != inner.period_index;
+            if time_due {
+                drop(inner);
+                self.rotate()?;
+            }
+        }
+
         let mut inner = self
             .inner
             .lock()
@@ -231,8 +258,8 @@ impl Write for FileWriter {
         let n = inner.file.write(buf)?;
         inner.written += n as u64;
 
-        // Size-based rotation: check if rotation is needed.
-        // When rotation switch is off, never rotate.
+        // Size-based rotation checks AFTER the write — the size is only
+        // known then. When the switch is off, never rotate.
         if inner.rotation_enabled
             && inner.policy == RotationPolicy::Size
             && inner.written >= inner.max_size
@@ -250,6 +277,22 @@ impl Write for FileWriter {
             .lock()
             .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
         inner.file.flush()
+    }
+}
+
+/// The wall-clock period index for time-based rotation (P0-8): epoch days
+/// for Daily, epoch hours for Hourly. Two writes in the same index belong
+/// to the same file; a change means the period rolled over and the file
+/// must rotate. Cheap on purpose — it runs on every log write.
+fn current_period_index(policy: &RotationPolicy) -> u64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match policy {
+        RotationPolicy::Daily => secs / 86_400,
+        RotationPolicy::Hourly => secs / 3_600,
+        RotationPolicy::Size => 0,
     }
 }
 
@@ -431,6 +474,127 @@ mod tests {
         // .gz file should exist
         let gz_path = dir.join("test.log.gz");
         assert!(gz_path.exists());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── P0-8: time-based rotation must actually fire ─────────────────────
+
+    /// Positive: a Daily-policy writer whose file was opened in a PREVIOUS
+    /// period index rotates on the next write. Simulated by rewinding the
+    /// stored index — the write path compares it against the current one.
+    #[test]
+    fn daily_rotation_fires_across_period_boundary() {
+        let dir = std::env::temp_dir().join("zephyr_daily_rotate_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("test.log");
+        let cfg = crate::config::LogFileConfig {
+            path: path.clone(),
+            rotation_enabled: true,
+            rotation: RotationPolicy::Daily,
+            ..Default::default()
+        };
+
+        let mut writer = FileWriter::new(&cfg).unwrap();
+        writer.write_all(b"first period line\n").unwrap();
+        writer.flush().unwrap();
+
+        // Rewind the period index to "yesterday": the next write must
+        // rotate, renaming the current file with a date suffix.
+        {
+            let mut inner = writer.inner.lock().unwrap();
+            inner.period_index = inner.period_index.saturating_sub(1);
+        }
+        writer.write_all(b"second period line\n").unwrap();
+        writer.flush().unwrap();
+
+        // The current file exists and holds ONLY the post-rotation line;
+        // a dated rotated file exists alongside it.
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains("first period line"),
+            "the pre-rotation line must have moved out, got: {content}"
+        );
+        assert!(content.contains("second period line"));
+        let rotated: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n != "test.log"
+            })
+            .collect();
+        assert_eq!(rotated.len(), 1, "one rotated file expected");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Negative: writes within the SAME period keep appending to one file —
+    /// the fix must not rotate on every write.
+    #[test]
+    fn daily_rotation_does_not_fire_within_period() {
+        let dir = std::env::temp_dir().join("zephyr_daily_norotate_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("test.log");
+        let cfg = crate::config::LogFileConfig {
+            path: path.clone(),
+            rotation_enabled: true,
+            rotation: RotationPolicy::Daily,
+            ..Default::default()
+        };
+
+        let mut writer = FileWriter::new(&cfg).unwrap();
+        writer.write_all(b"line one\n").unwrap();
+        writer.write_all(b"line two\n").unwrap();
+        writer.flush().unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("line one"));
+        assert!(content.contains("line two"));
+        let others = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(others, 1, "no rotated files expected within one period");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Boundary: the same machinery drives Hourly (epoch-hour index).
+    #[test]
+    fn hourly_rotation_uses_hour_index() {
+        assert!(
+            current_period_index(&RotationPolicy::Hourly)
+                >= current_period_index(&RotationPolicy::Daily) * 24
+        );
+        // And the two indices differ in scale, so a Daily writer never
+        // mistakes an hour rollover for its own.
+        assert!(current_period_index(&RotationPolicy::Daily) > 0);
+    }
+
+    /// Switch: rotation disabled never rotates, even across periods.
+    #[test]
+    fn disabled_rotation_never_fires() {
+        let dir = std::env::temp_dir().join("zephyr_norotate_off_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("test.log");
+        let cfg = crate::config::LogFileConfig {
+            path: path.clone(),
+            rotation_enabled: false,
+            rotation: RotationPolicy::Daily,
+            ..Default::default()
+        };
+
+        let mut writer = FileWriter::new(&cfg).unwrap();
+        {
+            let mut inner = writer.inner.lock().unwrap();
+            inner.period_index = 0; // "long ago"
+        }
+        writer.write_all(b"still one file\n").unwrap();
+        writer.flush().unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("still one file"));
+        let others = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(others, 1, "rotation off must not produce rotated files");
 
         fs::remove_dir_all(&dir).ok();
     }

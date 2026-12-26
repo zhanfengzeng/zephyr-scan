@@ -29,7 +29,6 @@ use futures::StreamExt;
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
     let limit = state.settings().scan.max_body_bytes;
-    let settings = state.settings().clone();
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -77,9 +76,18 @@ pub fn router(state: AppState) -> Router {
         ));
     }
     router
+        // A hard ceiling frozen at startup (P0-3 note): the per-policy
+        // `max_body_bytes` is enforced LIVE by the scan handlers while
+        // streaming (and by the ICAP reader), so a config reload can tighten
+        // the limit immediately and loosen it up to this ceiling. Anything
+        // above the ceiling needs a restart — the fail-closed direction.
         .layer(DefaultBodyLimit::max(limit))
         .layer(axum::middleware::from_fn_with_state(
-            settings,
+            // P0-3: the middleware reads the live settings per request via
+            // `state.settings()`; passing a Settings snapshot here froze the
+            // ACL/RBAC/tenancy state at startup, so a revoked key kept
+            // working until restart.
+            state.clone(),
             access_middleware,
         ))
         .with_state(state)
@@ -126,13 +134,19 @@ async fn request_deadline(
 ///
 /// The resolved tenant is placed in the request extensions so handlers can
 /// apply the tenant's policy overrides without re-parsing headers.
+///
+/// Takes `AppState` (not a `Settings` snapshot) and reads the live settings
+/// on EVERY request (P0-3): a key revoked by a config reload must stop
+/// working on the next request, not after a restart. The ICAP frontend has
+/// always read per connection; the two frontends now behave the same.
 async fn access_middleware(
-    axum::extract::State(settings): axum::extract::State<std::sync::Arc<crate::config::Settings>>,
+    axum::extract::State(state): axum::extract::State<crate::server::AppState>,
     mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
     use crate::{acl, rbac, tenant};
 
+    let settings = state.settings();
     let acl_cfg = &settings.acl;
     let rbac_cfg = &settings.rbac;
     let tenancy_cfg = &settings.tenancy;
@@ -158,6 +172,9 @@ async fn access_middleware(
 
     match acl::check_api_key(token, acl_cfg) {
         acl::AclDecision::Deny => {
+            // P2-5: authentication failures are audit events (no key
+            // material, only the fact and the route).
+            tracing::warn!(target: "audit", event = "auth.api_key_rejected", method = %method, path = %path);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid or missing API key" })),
@@ -168,14 +185,39 @@ async fn access_middleware(
     }
 
     // ── 2. ACL: IP allow/deny lists ─────────────────────────────────────
-    let ip_str = req
+    // P0-2: the SOCKET peer address is what gets judged; X-Forwarded-For is
+    // consulted only when the peer is a configured trusted proxy (see
+    // `acl::resolve_client_ip`). The old code read the header verbatim and
+    // SKIPPED the whole check when it was absent — a request without the
+    // header bypassed both lists, and a forged one could satisfy an
+    // allowlist. No peer address at all (a caller that did not enable
+    // ConnectInfo) is fail-closed while the ACL is on.
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let xff = req
         .headers()
         .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .and_then(|s| acl::extract_ip(s.trim()));
+        .and_then(|v| v.to_str().ok());
 
-    if let Some(ip) = ip_str {
+    let client_ip = match peer {
+        Some(peer) => Some(acl::resolve_client_ip(peer, xff, acl_cfg)),
+        None if acl_cfg.enabled => {
+            tracing::warn!(
+                path = %path,
+                "no peer address on request while ACL is enabled; refusing (fail-closed)"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "IP address not allowed" })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+
+    if let Some(ip) = client_ip {
         match acl::check_ip(ip, acl_cfg) {
             acl::AclDecision::Deny => {
                 return (
@@ -185,6 +227,17 @@ async fn access_middleware(
                     .into_response();
             }
             acl::AclDecision::Allow => {}
+        }
+
+        // Per-IP rate limit (P1-1), read from the live settings. Judged on
+        // the same resolved client IP the ACL uses.
+        let limit = settings.server.rate_limit_per_min;
+        if limit > 0 && !crate::server::ratelimit::global().allow(ip, limit) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "rate limit exceeded" })),
+            )
+                .into_response();
         }
     }
 
@@ -447,6 +500,46 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
 /// - `false`: always wait for the complete file.
 ///
 /// Blocking verdicts are still returned with `200`; the verdict is in the JSON.
+/// The uncached scan path, factored out of `scan` for singleflight (P1-6):
+/// this runs while the per-key gate is held, so exactly one caller per key
+/// executes it; the result is written to the cache before the gate drops.
+///
+/// L3 analysis (LLM + sandbox) is optional and slow; only the deep path does
+/// network I/O. The deep path runs under the SAME tenant-scoped snapshot as
+/// the fast path: passing the global config here would silently drop this
+/// tenant's block_threshold / shadow_mode / exception_rule_prefixes /
+/// max_body_bytes overrides exactly when L3 is on.
+#[allow(clippy::too_many_arguments)]
+async fn scan_uncached(
+    state: &AppState,
+    req: &ScanRequest,
+    cfg: &crate::config::ScanConfig,
+    key: &str,
+    payload_hash: &str,
+    tenant: &str,
+) -> ScanReport {
+    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
+        pipeline::run_deep(
+            req,
+            cfg,
+            &state.settings().llm,
+            &state.settings().sandbox,
+            key,
+        )
+        .await
+    } else {
+        // CPU-bound scan on the blocking pool (P1-2), not the async worker.
+        pipeline::run_blocking(req.clone(), cfg.clone()).await
+    };
+
+    if state.cache.is_enabled() {
+        let entry = cache::CachedEntry::new(payload_hash.to_owned(), report.clone());
+        state.cache.set(key, &entry).await;
+    }
+    let _ = tenant; // recorded by the caller, which owns the ScanContext
+    report
+}
+
 async fn scan(
     State(state): State<AppState>,
     extensions: axum::http::Extensions,
@@ -562,22 +655,26 @@ async fn scan(
         }
     }
 
-    // L3 analysis (LLM + sandbox) is optional and slow; only the deep path does network I/O.
-    // The deep path runs under the SAME tenant-scoped snapshot as the fast
-    // path: passing the global config here would silently drop this tenant's
-    // block_threshold / shadow_mode / exception_rule_prefixes / max_body_bytes
-    // overrides exactly when L3 is on.
-    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
-        pipeline::run_deep(
-            &req,
-            cfg,
-            &state.settings().llm,
-            &state.settings().sandbox,
-            &key,
-        )
-        .await
+    // Singleflight (P1-6): concurrent misses on one key queue here; the
+    // first scans and populates the cache, the rest wake and take the
+    // fresh entry instead of stampeding the engine. The gate (when active)
+    // is held across scan + cache-write inside scan_uncached.
+    // Bound to a name so it lives to the end of this block — dropping it
+    // early would open the gate mid-scan.
+    let _gate = state.cache.singleflight_gate(&key).await;
+    // Double-check: the gate holder may have populated the cache while we
+    // waited.
+    let second = if state.cache.is_enabled() {
+        state.cache.get(&key, &payload_hash).await
     } else {
-        pipeline::run(&req, cfg)
+        None
+    };
+    let report = match second {
+        Some(mut hit) => {
+            hit.cached = true;
+            hit
+        }
+        None => scan_uncached(&state, &req, cfg, &key, &payload_hash, &tenant).await,
     };
 
     tracing::info!(
@@ -589,11 +686,6 @@ async fn scan(
         elapsed_ms = report.elapsed_ms,
         "scan completed"
     );
-
-    if state.cache.is_enabled() {
-        let entry = cache::CachedEntry::new(payload_hash.clone(), report.clone());
-        state.cache.set(&key, &entry).await;
-    }
 
     state
         .record_scan(
@@ -883,13 +975,27 @@ async fn scan_cdr(
             .into_response();
     }
 
+    // The tenant's size limit applies on the CDR channel too (P1-4): this
+    // endpoint used to accept anything under the global body limit.
+    if body.len() > scan_cfg.max_body_bytes {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "payload exceeds this tenant's max_body_bytes",
+                "deliverable": false,
+            })),
+        )
+            .into_response();
+    }
+
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
     let req = ScanRequest::new(Source::Http, content_type.clone(), body.clone());
-    let report = pipeline::run(&req, scan_cfg);
+    // CPU-bound scan on the blocking pool (P1-2).
+    let report = pipeline::run_blocking(req.clone(), scan_cfg.clone()).await;
 
     // CDR scans are real scans: they belong in metrics, reports, SIEM and SLO
     // like every other channel (they were previously invisible there).
@@ -1250,7 +1356,8 @@ async fn read_body_streaming(
                 content_type.map(str::to_owned),
                 Bytes::copy_from_slice(&buf[..cap]),
             );
-            let report = pipeline::run(&req, cfg);
+            // CPU-bound scan on the blocking pool (P1-2).
+            let report = pipeline::run_blocking(req, cfg.clone()).await;
             if report.should_block() {
                 return StreamOutcome::EarlyVerdict(buf, report);
             }
@@ -1287,6 +1394,10 @@ async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
 
     match pipeline::rules::reload_global(&dir, &ioc_dir) {
         Ok(count) => {
+            // P2-5: replacing the fleet's rule set is a security-relevant
+            // management action — it belongs in the audit stream, not only
+            // the operational log.
+            tracing::info!(target: "audit", event = "rules.reload", rules = count, dir = %dir.display());
             tracing::info!(rules = count, dir = %dir.display(), "rule engine hot-reloaded");
             (
                 StatusCode::OK,
@@ -1311,6 +1422,7 @@ async fn rules_rollback() -> impl IntoResponse {
     match pipeline::rules::rollback_global() {
         Ok(version) => {
             let count = pipeline::rules::rule_count();
+            tracing::info!(target: "audit", event = "rules.rollback", version = %version, rules = count);
             tracing::info!(version = %version, rules = count, "rule engine rolled back");
             (
                 StatusCode::OK,
@@ -1332,6 +1444,7 @@ async fn rules_redo() -> impl IntoResponse {
     match pipeline::rules::redo_global() {
         Ok(version) => {
             let count = pipeline::rules::rule_count();
+            tracing::info!(target: "audit", event = "rules.redo", version = %version, rules = count);
             tracing::info!(version = %version, rules = count, "rule engine redone");
             (
                 StatusCode::OK,
@@ -1376,24 +1489,33 @@ fn default_time_range(from: &Option<String>, to: &Option<String>) -> (String, St
 }
 
 /// Open the report database.
-async fn open_report_store(state: &AppState) -> Result<report::store::ReportStore, StatusCode> {
-    let settings = state.settings();
-    let persistence = settings
-        .cache
-        .persistence
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-
-    report::store::ReportStore::connect(&persistence.url)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+async fn open_report_store(
+    state: &AppState,
+) -> Result<std::sync::Arc<report::store::ReportStore>, StatusCode> {
+    // The shared, startup-connected pool (P1-8). The old helper opened a
+    // NEW sqlx pool and re-ran the schema DDL on every /api/v1/report/* and
+    // /api/v1/feedback request — high latency, connection churn, while the
+    // already-connected store on AppState sat unused.
+    state
+        .report_store
+        .clone()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Scan summary statistics.
 async fn report_summary(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Query(query): Query<ReportQuery>,
 ) -> Response {
+    // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
+    // its own records; history written before the tenant column existed
+    // reads as `default`.
+    let tenant = tenant_from(&extensions)
+        .id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
     let (from, to) = default_time_range(&query.from, &query.to);
 
     let store = match open_report_store(&state).await {
@@ -1407,7 +1529,7 @@ async fn report_summary(
         }
     };
 
-    match store.summary(&from, &to).await {
+    match store.summary(&from, &to, &tenant).await {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "report query failed");
@@ -1423,9 +1545,21 @@ async fn report_summary(
 /// Recent scan records.
 async fn report_recent(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Query(query): Query<ReportQuery>,
 ) -> Response {
-    let limit = query.limit.unwrap_or(20);
+    // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
+    // its own records; history written before the tenant column existed
+    // reads as `default`.
+    let tenant = tenant_from(&extensions)
+        .id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
+    // Clamp like every other listing endpoint (P1-8): an unbounded ?limit
+    // used to be pushed straight into SQL LIMIT and could pull the whole
+    // table.
+    let limit = query.limit.unwrap_or(20).min(500);
 
     let store = match open_report_store(&state).await {
         Ok(s) => s,
@@ -1438,7 +1572,7 @@ async fn report_recent(
         }
     };
 
-    match store.recent_scans(limit).await {
+    match store.recent_scans(limit, &tenant).await {
         Ok(records) => Json(records).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "report query failed");
@@ -1452,7 +1586,19 @@ async fn report_recent(
 }
 
 /// Trend data (hourly).
-async fn report_trend(State(state): State<AppState>, Query(query): Query<ReportQuery>) -> Response {
+async fn report_trend(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
+    // its own records; history written before the tenant column existed
+    // reads as `default`.
+    let tenant = tenant_from(&extensions)
+        .id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
     let (from, to) = default_time_range(&query.from, &query.to);
 
     let store = match open_report_store(&state).await {
@@ -1466,7 +1612,7 @@ async fn report_trend(State(state): State<AppState>, Query(query): Query<ReportQ
         }
     };
 
-    match store.hourly_trend(&from, &to).await {
+    match store.hourly_trend(&from, &to, &tenant).await {
         Ok(points) => Json(points).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "report query failed");
@@ -1496,6 +1642,182 @@ mod tests {
     /// Build a router from modified settings, for switch-off tests.
     fn app_with(settings: Settings) -> Router {
         router(AppState::new(settings, CacheManager::disabled()))
+    }
+
+    /// Build a GET request whose socket peer address is `ip` — what
+    /// `into_make_service_with_connect_info` stamps in production and what
+    /// the ACL actually judges (P0-2).
+    fn get_with_peer(uri: &str, ip: &str) -> Request<Body> {
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        req
+    }
+
+    /// Positive (P0-2): a peer inside the denylist is rejected with NO
+    /// X-Forwarded-For present — the old code skipped the whole check when
+    /// the header was absent.
+    #[tokio::test]
+    async fn denied_peer_ip_is_rejected_without_xff() {
+        let mut settings = Settings::default();
+        settings.acl.enabled = true;
+        settings.acl.deny_ips = vec!["203.0.113.0/24".to_string()];
+        let res = app_with(settings)
+            .oneshot(get_with_peer("/metrics", "203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Negative (P0-2): a peer outside the denylist (and inside the
+    /// allowlist when one is set) is allowed — the fix must not over-block.
+    #[tokio::test]
+    async fn allowed_peer_ip_passes() {
+        let mut settings = Settings::default();
+        settings.acl.enabled = true;
+        settings.acl.deny_ips = vec!["203.0.113.0/24".to_string()];
+        settings.acl.allow_ips = vec!["10.0.0.0/8".to_string()];
+        let res = app_with(settings)
+            .oneshot(get_with_peer("/metrics", "10.0.0.7"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Negative (P0-2): a spoofed X-Forwarded-For cannot satisfy an
+    /// allowlist — with no trusted proxies configured the header is never
+    /// consulted, so a peer outside the list stays outside.
+    #[tokio::test]
+    async fn spoofed_xff_cannot_satisfy_allowlist() {
+        let mut settings = Settings::default();
+        settings.acl.enabled = true;
+        settings.acl.allow_ips = vec!["10.0.0.0/8".to_string()];
+        let req = Request::builder()
+            .uri("/metrics")
+            .header("x-forwarded-for", "10.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        // Peer 203.0.113.9 is outside the allowlist; the forged header used
+        // to be enough to pass. It must not be now.
+        let res = app_with(settings)
+            .oneshot({
+                let mut req = req;
+                let addr: std::net::SocketAddr = "203.0.113.9:40000".parse().unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo(addr));
+                req
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Positive (P0-2): behind a configured trusted proxy the forwarded
+    /// chain IS honoured — deployments behind a reverse proxy keep working.
+    #[tokio::test]
+    async fn trusted_proxy_xff_is_honored() {
+        let mut settings = Settings::default();
+        settings.acl.enabled = true;
+        settings.acl.allow_ips = vec!["10.0.0.0/8".to_string()];
+        settings.acl.trusted_proxies = vec!["127.0.0.1/32".to_string()];
+        let req = Request::builder()
+            .uri("/metrics")
+            .header("x-forwarded-for", "10.0.0.7")
+            .body(Body::empty())
+            .unwrap();
+        let res = app_with(settings)
+            .oneshot({
+                let mut req = req;
+                let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo(addr));
+                req
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Boundary (P0-2): a request carrying no peer information while the ACL
+    /// is on is refused — fail-closed, not "skip the check".
+    #[tokio::test]
+    async fn no_peer_fails_closed_when_acl_on() {
+        let mut settings = Settings::default();
+        settings.acl.enabled = true;
+        settings.acl.deny_ips = vec!["203.0.113.0/24".to_string()];
+        let res = app_with(settings)
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Switch (P0-2): with the ACL off, a request without peer info passes
+    /// (test harnesses and in-process callers).
+    #[tokio::test]
+    async fn no_peer_passes_when_acl_off() {
+        let res = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Positive (P0-3): a settings swap (what a config reload does) changes
+    /// the authentication decision on the very next request — the old
+    /// middleware held a startup snapshot, so a revoked key kept working
+    /// until restart.
+    #[tokio::test]
+    async fn revoked_key_fails_after_settings_swap() {
+        let state = AppState::new(Settings::default(), CacheManager::disabled());
+        let with_key = |key: &str| Settings {
+            acl: crate::config::AclConfig {
+                enabled: true,
+                api_key: key.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.replace_settings(std::sync::Arc::new(with_key("old-key")));
+        let app = router(state.clone());
+
+        let auth = |key: &str| {
+            let mut req = Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap();
+            // The ACL is on, so the fail-closed peer rule applies — give
+            // the in-process request a peer address like production has.
+            let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(addr));
+            req
+        };
+
+        let res = app.clone().oneshot(auth("old-key")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "old key works before swap");
+
+        // The reload: swap in settings that no longer accept the old key.
+        state.replace_settings(std::sync::Arc::new(with_key("new-key")));
+
+        let res = app.oneshot(auth("old-key")).await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "revoked key must fail on the NEXT request, not after a restart"
+        );
     }
 
     #[tokio::test]

@@ -762,6 +762,31 @@ fn sanitize_pdf(input: &[u8]) -> (Vec<u8>, Vec<Removal>) {
     let mut out = input.to_vec();
     let mut removals: Vec<Removal> = Vec::new();
 
+    // P2-1: a keyword hidden behind PDF name escapes (`/J#53`) does not
+    // match the literal table, and neutralising it in place would change
+    // the byte length and break the xref table. An escaped active keyword
+    // is deliberate obfuscation: the document cannot be safely sanitised
+    // by offset-preserving overwrites, so it is declined outright (the
+    // re-scan gate would refuse it anyway — the detector resolves escapes).
+    let normalized = crate::pipeline::pdf::normalize_pdf_names(&String::from_utf8_lossy(input));
+    let literal_all = PDF_ACTIVE_KEYWORDS
+        .iter()
+        .all(|kw| !find_ci(input, 0, kw).is_some());
+    let normalized_any = PDF_ACTIVE_KEYWORDS
+        .iter()
+        .any(|kw| normalized.as_bytes().windows(kw.len()).any(|w| w == *kw));
+    if literal_all && normalized_any {
+        removals.push(Removal {
+            kind: RemovalKind::PdfKeyword,
+            location: "escaped active keyword (name hex-escape obfuscation)".to_string(),
+            offset: 0,
+            count: 1,
+        });
+        // Return the input unchanged; the removal marks the reconstruction
+        // as unsafe and the re-scan gate declines it.
+        return (input.to_vec(), removals);
+    }
+
     for keyword in PDF_ACTIVE_KEYWORDS {
         let mut count = 0usize;
         let mut first_offset = 0usize;

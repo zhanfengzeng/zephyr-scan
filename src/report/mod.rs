@@ -20,6 +20,10 @@ pub mod store;
 
 use serde::{Deserialize, Serialize};
 
+fn default_tenant() -> String {
+    "default".to_string()
+}
+
 /// A single scan record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRecord {
@@ -27,6 +31,11 @@ pub struct ScanRecord {
     pub id: String,
     /// Scan timestamp (UTC ISO 8601).
     pub timestamp: String,
+    /// Tenant the scan was attributed to (P1-4). Records written before
+    /// the field existed deserialize as `"default"` — matching how ICAP and
+    /// unscoped HTTP traffic has always been attributed.
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
     /// Scan source (`icap` / `http`).
     pub source: String,
     /// Payload format (`xml` / `hl7` / `json` / `unknown`).
@@ -161,6 +170,7 @@ mod tests {
         ScanRecord {
             id: "scan-42".to_string(),
             timestamp: "2026-01-01T00:00:00Z".to_string(),
+            tenant: "default".to_string(),
             source: "http".to_string(),
             format: "xml".to_string(),
             verdict: "suspicious".to_string(),

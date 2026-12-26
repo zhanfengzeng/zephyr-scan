@@ -65,12 +65,31 @@ pub struct PendingTask {
     pub submitted_at: std::time::Instant,
 }
 
-/// Register a pending sandbox task.
-fn register_pending_task(task_id: String, task: PendingTask) {
+/// Cap on tracked pending tasks (P1-3). Each entry holds a full report
+/// clone; an unbounded map lets a submission flood fill memory for the
+/// whole TTL window. At capacity the submission is refused — which the
+/// scan path reports as `sandbox.submit_error` (a fail-closed stage error
+/// since P0-4).
+const MAX_PENDING_TASKS: usize = 1_000;
+
+/// Register a pending sandbox task. `Err(())` when the registry is at
+/// capacity or its lock is poisoned — the caller surfaces it as a
+/// submission failure rather than silently dropping the tracking.
+fn register_pending_task(task_id: String, task: PendingTask) -> std::result::Result<(), ()> {
     let tasks = PENDING_TASKS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut map) = tasks.lock() {
-        map.insert(task_id, task);
+    let mut map = tasks.lock().map_err(|_| {
+        tracing::warn!("pending-task registry lock poisoned; refusing submission");
+    })?;
+    if map.len() >= MAX_PENDING_TASKS {
+        tracing::warn!(
+            pending = map.len(),
+            cap = MAX_PENDING_TASKS,
+            "sandbox pending-task registry at capacity; refusing submission"
+        );
+        return Err(());
     }
+    map.insert(task_id, task);
+    Ok(())
 }
 
 /// Remove and return the pending task for a completed task.
@@ -943,7 +962,7 @@ pub async fn submit_and_track(
         global().ok_or_else(|| Error::Other(anyhow::anyhow!("sandbox not initialized")))?;
 
     let task_id = sandbox.submit(payload, filename).await?;
-    register_pending_task(
+    if let Err(_overflow) = register_pending_task(
         task_id.clone(),
         PendingTask {
             cache_key,
@@ -952,7 +971,14 @@ pub async fn submit_and_track(
             fusion_cfg: fusion_cfg.clone(),
             submitted_at: std::time::Instant::now(),
         },
-    );
+    ) {
+        // Registry at capacity: the sandbox WILL run, but nobody will merge
+        // the result — report it as a submission failure so the payload is
+        // not silently left with partial coverage.
+        return Err(Error::Other(anyhow::anyhow!(
+            "sandbox pending-task registry at capacity ({MAX_PENDING_TASKS})"
+        )));
+    }
 
     tracing::info!(task_id = %task_id, "sandbox analysis submitted and tracked");
     Ok(task_id)
@@ -1071,21 +1097,28 @@ async fn poll_task(
     }
 }
 
-/// Merge sandbox findings into the original report and re-fuse the verdict
+/// Merge sandbox findings into the original report and re-decide the policy
 /// with the configuration captured at submit time.
+///
+/// Uses `verdict::decide` (NOT bare `fuse`) and then escalates stage errors,
+/// exactly like the synchronous scan path: `fuse` only recomputes
+/// verdict/score and leaves `action`/`shadowed` at their first-scan values —
+/// a payload first scanned Clean (`action: Allow`) that the sandbox later
+/// judges malicious would keep `Allow` and be delivered straight from the
+/// cache on every subsequent hit (P0-1). `decide` is idempotent here: the
+/// exception prefixes were already applied to the first-scan findings, and
+/// re-applying them downgrades nothing twice.
 fn merge_findings(
     task: &PendingTask,
     sandbox_report: &SandboxReport,
 ) -> crate::pipeline::ScanReport {
     let mut report = task.scan_report.clone();
     report.findings.extend(to_findings(sandbox_report));
-    let (verdict, score) = crate::pipeline::verdict::fuse(&report.findings, &task.fusion_cfg);
-    report.verdict = verdict;
-    report.score = score;
+    refinalize(&mut report, &task.fusion_cfg);
     report
 }
 
-/// Record a sandbox failure against the original report and re-fuse.
+/// Record a sandbox failure against the original report and re-decide.
 fn merge_failure(task: &PendingTask, rule_id: &str, message: &str) -> crate::pipeline::ScanReport {
     let mut report = task.scan_report.clone();
     report.findings.push(Finding::new(
@@ -1094,10 +1127,20 @@ fn merge_failure(task: &PendingTask, rule_id: &str, message: &str) -> crate::pip
         Severity::Warn,
         message,
     ));
-    let (verdict, score) = crate::pipeline::verdict::fuse(&report.findings, &task.fusion_cfg);
-    report.verdict = verdict;
-    report.score = score;
+    refinalize(&mut report, &task.fusion_cfg);
     report
+}
+
+/// Recompute the full policy decision for a merged report: fusion, tiered
+/// action, shadow handling and the fail-closed stage-error escalation —
+/// one helper so the two merge paths cannot drift apart again.
+fn refinalize(report: &mut crate::pipeline::ScanReport, cfg: &crate::config::ScanConfig) {
+    let decision = crate::pipeline::verdict::decide(&mut report.findings, cfg);
+    report.verdict = decision.verdict;
+    report.score = decision.score;
+    report.action = decision.action;
+    report.shadowed = decision.shadowed;
+    crate::pipeline::escalate_stage_errors(report, cfg);
 }
 
 /// Write the enriched report to the scan cache under the task's cache key.
@@ -1152,6 +1195,110 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("suspicious"));
         assert!(json.contains("123"));
+    }
+
+    /// Helper: a PendingTask whose first scan came back Clean/Allow.
+    fn clean_scan_task(cfg: crate::config::ScanConfig) -> PendingTask {
+        let scan_report = crate::pipeline::ScanReport {
+            id: "scan-1".to_string(),
+            verdict: crate::pipeline::Verdict::Clean,
+            score: 0.0,
+            findings: vec![],
+            elapsed_ms: 5,
+            cached: false,
+            action: crate::pipeline::Action::Allow,
+            shadowed: false,
+        };
+        PendingTask {
+            cache_key: "prefix:scan:deadbeef".to_string(),
+            payload_hash: "deadbeef".to_string(),
+            scan_report,
+            fusion_cfg: cfg,
+            submitted_at: std::time::Instant::now(),
+        }
+    }
+
+    fn sandbox_report(verdict: SandboxVerdict, score: f32) -> SandboxReport {
+        SandboxReport {
+            verdict,
+            score,
+            behaviors: vec![],
+            network: vec![],
+            filesystem: vec![],
+            registry: vec![],
+            duration_ms: 5000,
+            task_id: "123".to_string(),
+        }
+    }
+
+    /// Positive (P0-1): a first-scan Clean/Allow payload that the sandbox
+    /// later judges malicious must have its ACTION recomputed — the cached
+    /// report blocks, it is not delivered with the stale `Allow`.
+    #[test]
+    fn merge_malicious_recomputes_action_to_block() {
+        let task = clean_scan_task(crate::config::ScanConfig::default());
+        let merged = merge_findings(&task, &sandbox_report(SandboxVerdict::Malicious, 0.9));
+        assert_eq!(merged.verdict, crate::pipeline::Verdict::Malicious);
+        assert_eq!(merged.action, crate::pipeline::Action::Block);
+        assert!(!merged.shadowed);
+        assert!(merged.should_block(), "cached hit must enforce the block");
+    }
+
+    /// Negative (P0-1): a sandbox Clean result adds no finding — the merged
+    /// report stays Clean/Allow (no false escalation).
+    #[test]
+    fn merge_clean_keeps_allow() {
+        let task = clean_scan_task(crate::config::ScanConfig::default());
+        let merged = merge_findings(&task, &sandbox_report(SandboxVerdict::Clean, 0.1));
+        assert_eq!(merged.verdict, crate::pipeline::Verdict::Clean);
+        assert_eq!(merged.action, crate::pipeline::Action::Allow);
+        assert!(!merged.should_block());
+    }
+
+    /// Switch (P0-1): shadow mode still governs the merged decision — a
+    /// malicious sandbox verdict is recorded (Monitor, shadowed) but not
+    /// enforced.
+    #[test]
+    fn merge_honors_shadow_mode() {
+        let cfg = crate::config::ScanConfig {
+            shadow_mode: true,
+            ..Default::default()
+        };
+        let task = clean_scan_task(cfg.clone());
+        let merged = merge_findings(&task, &sandbox_report(SandboxVerdict::Malicious, 0.9));
+        assert_eq!(merged.verdict, crate::pipeline::Verdict::Malicious);
+        assert_eq!(merged.action, crate::pipeline::Action::Monitor);
+        assert!(merged.shadowed);
+        assert!(!merged.should_block());
+    }
+
+    /// Boundary / fail-closed (P0-1): a sandbox failure is a stage error —
+    /// with the default `fail_closed_on_stage_error = true` the merged
+    /// report escalates to Error/Block instead of staying at the first
+    /// scan's Warn-level Suspicious/Monitor.
+    #[test]
+    fn merge_failure_escalates_under_fail_closed() {
+        let task = clean_scan_task(crate::config::ScanConfig::default());
+        let merged = merge_failure(&task, "sandbox.timeout", "sandbox timed out");
+        assert_eq!(merged.verdict, crate::pipeline::Verdict::Error);
+        assert_eq!(merged.action, crate::pipeline::Action::Block);
+        assert!(merged.should_block());
+    }
+
+    /// Switch (P0-1): operators who opted out of fail-closed stage errors
+    /// get the fused (Suspicious/Monitor) outcome, not a silent Allow.
+    #[test]
+    fn merge_failure_without_fail_closed_still_monitors() {
+        let cfg = crate::config::ScanConfig {
+            fail_closed_on_stage_error: false,
+            ..Default::default()
+        };
+        let task = clean_scan_task(cfg);
+        let merged = merge_failure(&task, "sandbox.error", "sandbox unreachable");
+        // sandbox.error alone is a Warn -> Suspicious -> Monitor (recorded).
+        assert_eq!(merged.verdict, crate::pipeline::Verdict::Suspicious);
+        assert_eq!(merged.action, crate::pipeline::Action::Monitor);
+        assert!(!merged.should_block());
     }
 
     #[test]
@@ -1562,7 +1709,7 @@ mod tests {
     #[test]
     fn pending_task_registry_roundtrip() {
         let _guard = REGISTRY_LOCK.blocking_lock();
-        register_pending_task("task-reg".into(), sample_pending("key-x", Duration::ZERO));
+        let _ = register_pending_task("task-reg".into(), sample_pending("key-x", Duration::ZERO));
         let task = peek_pending_task("task-reg").expect("registered task");
         assert_eq!(task.cache_key, "key-x");
         let taken = take_pending_task("task-reg").expect("taken task");
@@ -1604,7 +1751,7 @@ mod tests {
         let cache = CacheManager::new(Some(store.clone()), None);
         let cache_key = "zephyr:scan:abc123";
 
-        register_pending_task(
+        let _ = register_pending_task(
             "task-finished".into(),
             sample_pending(cache_key, Duration::from_secs(1)),
         );
@@ -1638,7 +1785,7 @@ mod tests {
         let _guard = registry_guard().await;
         let cache = CacheManager::disabled();
 
-        register_pending_task(
+        let _ = register_pending_task(
             "task-fetchfail".into(),
             sample_pending("k2", Duration::from_secs(1)),
         );
@@ -1662,7 +1809,7 @@ mod tests {
         let store = Arc::new(MemoryStore::default());
         let cache = CacheManager::new(Some(store.clone()), None);
 
-        register_pending_task(
+        let _ = register_pending_task(
             "task-failed".into(),
             sample_pending("k3", Duration::from_secs(1)),
         );
@@ -1694,7 +1841,7 @@ mod tests {
         let store = Arc::new(MemoryStore::default());
         let cache = CacheManager::new(Some(store.clone()), None);
 
-        register_pending_task(
+        let _ = register_pending_task(
             "task-expired".into(),
             sample_pending("k4", Duration::from_secs(3600)),
         );
@@ -1728,7 +1875,7 @@ mod tests {
         let _guard = registry_guard().await;
         let cache = CacheManager::disabled();
 
-        register_pending_task(
+        let _ = register_pending_task(
             "task-pending".into(),
             sample_pending("k5", Duration::from_secs(1)),
         );

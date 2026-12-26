@@ -66,6 +66,11 @@ pub struct ServerConfig {
     pub icap_addr: String,
     /// Maximum number of concurrent scans.
     pub max_concurrency: usize,
+    /// Per-IP HTTP request rate limit, requests per minute (P1-1). 0 (the
+    /// default) disables it. Applies to the HTTP API only (ICAP carries no
+    /// client identity beyond the peer address and is gated by the ACL).
+    /// Read from the live settings, so it hot-reloads.
+    pub rate_limit_per_min: u32,
     /// Rolling upgrade: how long to keep serving after readiness is dropped,
     /// before the listener closes.
     ///
@@ -102,6 +107,7 @@ impl Default for ServerConfig {
             http_addr: "127.0.0.1:8080".into(),
             icap_addr: "127.0.0.1:1344".into(),
             max_concurrency: 256,
+            rate_limit_per_min: 0,
             shutdown_drain_delay_ms: 5000,
             shutdown_grace_ms: 30_000,
             readiness_require_rules: false,
@@ -203,6 +209,14 @@ pub struct AclConfig {
     /// Require API key for all endpoints (including /health).
     /// When false (default), /health is always accessible.
     pub require_key_for_health: bool,
+    /// Reverse proxies whose connections may be trusted to have prepended
+    /// the real client address to `X-Forwarded-For` (CIDR notation, same
+    /// form as `allow_ips`). Empty (the default) means the header is NEVER
+    /// trusted: the socket peer address is the client, and a spoofed
+    /// X-Forwarded-For cannot enter an allowlist or leave a denylist (P0-2).
+    /// Deploy behind a proxy? Add its address here and the ACL evaluates the
+    /// right-most untrusted hop in the chain.
+    pub trusted_proxies: Vec<String>,
 }
 
 // `Default` is derived rather than hand-written: every field defaults to false
@@ -308,6 +322,9 @@ pub struct ScanConfig {
     /// samples unchanged at 0/4 flagged. `decode_min_run` is what keeps ordinary
     /// short tokens from being decoded at all.
     pub decode_enabled: bool,
+    /// MIME multipart expansion (stage 1.7): decode base64/quoted-printable
+    /// email parts and scan them as first-class payloads (P2-2).
+    pub mime_enabled: bool,
     /// Decode layer: maximum nesting depth of recursive decoding. A payload
     /// nested deeper than this is not decoded further (budget, not failure).
     pub decode_max_layers: usize,
@@ -501,6 +518,7 @@ impl Default for ScanConfig {
             request_deadline_ms: 30_000,
             icap_preview_bytes: 1024,
             decode_enabled: true,
+            mime_enabled: true,
             decode_max_layers: 3,
             decode_max_total_bytes: 8 * 1024 * 1024,
             decode_min_run: 16,

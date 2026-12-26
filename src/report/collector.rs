@@ -15,7 +15,7 @@ pub fn from_report(
     body_size: usize,
     cache_hit: bool,
 ) -> ScanRecord {
-    from_report_with_hash(report, source, format, body_size, cache_hit, "")
+    from_report_with_hash(report, source, format, body_size, cache_hit, "", "default")
 }
 
 /// Build a report record, carrying the payload hash for correlation.
@@ -26,6 +26,7 @@ pub fn from_report_with_hash(
     body_size: usize,
     cache_hit: bool,
     payload_hash: &str,
+    tenant: &str,
 ) -> ScanRecord {
     let rule_ids: String = report
         .findings
@@ -61,6 +62,11 @@ pub fn from_report_with_hash(
 
     ScanRecord {
         id: report.id.clone(),
+        tenant: if tenant.is_empty() {
+            "default".to_string()
+        } else {
+            tenant.to_string()
+        },
         timestamp: chrono::Utc::now().to_rfc3339(),
         source: match source {
             Source::Icap => "icap".to_string(),
@@ -174,7 +180,15 @@ mod tests {
     #[test]
     fn from_report_with_hash_carries_hash() {
         let report = make_report(crate::pipeline::Verdict::Clean);
-        let record = from_report_with_hash(&report, Source::Http, "json", 512, true, "abc123");
+        let record = from_report_with_hash(
+            &report,
+            Source::Http,
+            "json",
+            512,
+            true,
+            "abc123",
+            "default",
+        );
         assert_eq!(record.payload_hash, "abc123");
     }
 

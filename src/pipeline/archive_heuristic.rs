@@ -122,23 +122,105 @@ fn analyze_rar(body: &[u8], findings: &mut Vec<Finding>) {
     check_suspicious_names(body, findings);
 }
 
-/// Check if a RAR archive contains encrypted entries.
+/// Check if a RAR archive declares encrypted content, by parsing the
+/// actual header chain (P2-4).
+///
+/// The old check searched the WHOLE file for the two bytes `\x04\x03` —
+/// high false-positive rate (any compressed stream can contain them) and
+/// trivially evaded. The real signals are structural:
+///
+/// * RAR4 (`Rar!\x1a\x07\x00`): file headers (type `0x74`) whose flags
+///   word carries `0x0004` (LHD_PASSWORD).
+/// * RAR5 (`Rar!\x1a\x07\x01\x00`): a header of type `0x04`
+///   (HEAD_CRYPT — encryption parameters for everything that follows).
 fn check_rar_encryption(body: &[u8]) -> bool {
-    // RAR5: Check for encryption header type (0x04).
-    // RAR4: Check for file header encryption flag (0x04).
-    // Simple heuristic: look for encryption-related markers.
-    if body.len() > 20 {
-        // RAR5 encryption header marker.
-        if contains_bytes(body, b"\x04\x03") {
-            return true;
+    if body.starts_with(RAR5_SIG) {
+        rar5_has_crypt_header(body)
+    } else if body.starts_with(RAR4_SIG) {
+        rar4_has_encrypted_file(body)
+    } else {
+        false
+    }
+}
+
+/// RAR5: walk the header chain looking for a HEAD_CRYPT (type 4) header.
+/// Headers are `crc32(4) | header_size(vint) | header_type(vint) | ...`;
+/// `header_size` counts from the size field itself, so the walk is a simple
+/// forward scan. Bounded to the first 64 KiB of headers — a HEAD_CRYPT for
+/// stored content sits in that region.
+fn rar5_has_crypt_header(body: &[u8]) -> bool {
+    let mut pos = RAR5_SIG.len();
+    let end = body.len().min(pos + 64 * 1024);
+    while pos + 6 <= end {
+        // read_vint returns (value, bytes_consumed) — the type field starts
+        // at the ABSOLUTE offset after the size vint.
+        let Some((header_size, size_len)) = read_vint(body, pos + 4) else {
+            return false;
+        };
+        let Some((header_type, _)) = read_vint(body, pos + 4 + size_len) else {
+            return false;
+        };
+        if header_type == 4 {
+            return true; // HEAD_CRYPT
         }
-        // RAR4 encrypted file flag.
-        if contains_bytes(body, b"\x04\x04") {
-            return true;
+        if header_size < 2 {
+            return false; // malformed; stop rather than loop
         }
+        // header_size counts from the header_size field itself.
+        pos = pos + 4 + header_size as usize;
     }
     false
 }
+
+/// Decode a RAR5 vint (little-endian base-128, continuation in bit 7).
+/// Returns `(value, bytes_consumed)`.
+fn read_vint(body: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let mut value: u64 = 0;
+    let mut shift = 0;
+    let mut i = pos;
+    loop {
+        let b = *body.get(i)?;
+        value |= u64::from(b & 0x7f) << shift;
+        i += 1;
+        if b & 0x80 == 0 {
+            return Some((value, i - pos));
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// RAR4: walk fixed-layout headers looking for a file header (type 0x74)
+/// with the LHD_PASSWORD flag (0x0004).
+fn rar4_has_encrypted_file(body: &[u8]) -> bool {
+    // Main header first: crc(2) type(1) flags(2) size(2) + 6 bytes body.
+    let mut pos = RAR4_SIG_LEN + 13; // signature + main header
+    let end = body.len().min(pos + 256 * 1024);
+    while pos + 7 <= end {
+        let head_crc = u16::from_le_bytes([body[pos], body[pos + 1]]);
+        let head_type = body[pos + 2];
+        let flags = u16::from_le_bytes([body[pos + 3], body[pos + 4]]);
+        let size = u16::from_le_bytes([body[pos + 5], body[pos + 6]]);
+        let _ = head_crc;
+        if head_type == 0x74 && flags & 0x0004 != 0 {
+            return true; // file header with LHD_PASSWORD
+        }
+        if size < 7 {
+            return false; // malformed; stop
+        }
+        pos += size as usize;
+    }
+    false
+}
+
+/// RAR4 signature (`Rar!\x1a\x07\x00`).
+const RAR4_SIG: &[u8] = b"Rar!\x1a\x07\x00";
+/// RAR5 signature (`Rar!\x1a\x07\x01\x00`).
+const RAR5_SIG: &[u8] = b"Rar!\x1a\x07\x01\x00";
+/// Length of the RAR4 signature (used by the header walk).
+const RAR4_SIG_LEN: usize = RAR4_SIG.len();
 
 /// Check for suspicious entry names in archive data.
 fn check_suspicious_names(body: &[u8], findings: &mut Vec<Finding>) {
@@ -193,6 +275,64 @@ mod tests {
 
     fn cfg() -> ScanConfig {
         ScanConfig::default()
+    }
+
+    /// Positive (P2-4): a RAR4 file header carrying LHD_PASSWORD is
+    /// detected structurally — signature, main header, then the file
+    /// header with flag 0x0004 set.
+    #[test]
+    fn rar4_encrypted_file_header_detected() {
+        let mut body = Vec::new();
+        body.extend_from_slice(RAR4_SIG);
+        // Main header: crc(2) type=0x73 flags(2) size=13, then 6 body bytes.
+        body.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]);
+        // File header: crc(2) type=0x74 flags=0x0004 (LHD_PASSWORD) size=32.
+        let mut fh = vec![0x00, 0x00, 0x74];
+        fh.extend_from_slice(&0x0004u16.to_le_bytes());
+        fh.extend_from_slice(&32u16.to_le_bytes());
+        fh.resize(32, 0);
+        body.extend_from_slice(&fh);
+        assert!(check_rar_encryption(&body), "LHD_PASSWORD must be detected");
+    }
+
+    /// Negative (P2-4): a RAR4 file header WITHOUT the password flag is
+    /// not reported — and compressed bytes that merely contain \x04\x03
+    /// anywhere no longer trip the old two-byte scan.
+    #[test]
+    fn rar4_plain_and_coincidental_bytes_not_flagged() {
+        let mut body = Vec::new();
+        body.extend_from_slice(RAR4_SIG);
+        body.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]);
+        let mut fh = vec![0x00, 0x00, 0x74];
+        fh.extend_from_slice(&0x0000u16.to_le_bytes());
+        fh.extend_from_slice(&32u16.to_le_bytes());
+        fh.resize(32, 0);
+        body.extend_from_slice(&fh);
+        // Coincidental marker bytes in the payload region (old false positive).
+        body.extend_from_slice(b"payload\x04\x03payload");
+        assert!(!check_rar_encryption(&body));
+    }
+
+    /// Positive (P2-4): a RAR5 HEAD_CRYPT header (type 4) in the chain is
+    /// detected via vint decoding.
+    #[test]
+    fn rar5_crypt_header_detected() {
+        let mut body = Vec::new();
+        body.extend_from_slice(RAR5_SIG);
+        // Main header (type 1): crc(4) then header_size=3 (vint 0x03),
+        // type=1 (vint 0x01) → total from size field = 3 bytes.
+        body.extend_from_slice(&[0, 0, 0, 0, 0x03, 0x01, 0x00]);
+        // Crypt header (type 4): crc(4) header_size=2, type=4.
+        body.extend_from_slice(&[0, 0, 0, 0, 0x02, 0x04]);
+        assert!(check_rar_encryption(&body), "HEAD_CRYPT must be detected");
+    }
+
+    /// Boundary (P2-4): non-RAR data (no signature) reports nothing.
+    #[test]
+    fn non_rar_reports_nothing() {
+        assert!(!check_rar_encryption(
+            b"\x04\x03\x04\x03 definitely not rar"
+        ));
     }
 
     #[test]

@@ -24,20 +24,39 @@ use crate::config::{PersistenceConfig, PersistenceType};
 use crate::{Error, Result};
 
 /// Relational persistence store.
+///
+/// Each variant carries the configured table name (P0-7): the schema is
+/// created under it, and every read/write uses the SAME name. The old code
+/// built the table from `cache.persistence.table` but hardcoded
+/// `scan_cache` in the SQL — a custom table name produced a cache that
+/// read and wrote a table that never existed.
 pub enum RelationalStore {
-    Postgres(PgPool),
-    Mysql(MySqlPool),
+    Postgres(PgPool, StoreMeta),
+    Mysql(MySqlPool, StoreMeta),
+}
+
+/// Shared per-store configuration: the validated table name and the entry
+/// TTL in seconds (P1-5). `ttl_secs == 0` means entries never expire — the
+/// historical behaviour, kept as the default.
+pub struct StoreMeta {
+    table: String,
+    ttl_secs: u64,
 }
 
 impl RelationalStore {
     /// Connect and ensure the schema exists.
     pub async fn connect(cfg: &PersistenceConfig) -> Result<Self> {
+        validate_identifier(&cfg.table)?;
+        let meta = StoreMeta {
+            table: cfg.table.clone(),
+            ttl_secs: cfg.ttl_secs,
+        };
         match cfg.backend_type {
             PersistenceType::Postgres => {
                 let pool = PgPool::connect(&cfg.url)
                     .await
                     .map_err(|e| Error::Cache(format!("postgres connection failed: {e}")))?;
-                let store = Self::Postgres(pool);
+                let store = Self::Postgres(pool, meta);
                 store.ensure_schema(&cfg.table).await?;
                 Ok(store)
             }
@@ -45,7 +64,7 @@ impl RelationalStore {
                 let pool = MySqlPool::connect(&cfg.url)
                     .await
                     .map_err(|e| Error::Cache(format!("mysql connection failed: {e}")))?;
-                let store = Self::Mysql(pool);
+                let store = Self::Mysql(pool, meta);
                 store.ensure_schema(&cfg.table).await?;
                 Ok(store)
             }
@@ -55,11 +74,42 @@ impl RelationalStore {
         }
     }
 
+    /// The validated table name every statement on this store targets.
+    fn table(&self) -> &str {
+        match self {
+            Self::Postgres(_, meta) | Self::Mysql(_, meta) => &meta.table,
+        }
+    }
+
+    /// The configured TTL (seconds); 0 = never expire.
+    fn ttl_secs(&self) -> u64 {
+        match self {
+            Self::Postgres(_, meta) | Self::Mysql(_, meta) => meta.ttl_secs,
+        }
+    }
+
+    /// SQL literal for the expiry instant of a fresh entry, or NULL when
+    /// no TTL is configured (P1-5). Dialect-specific: PostgreSQL spells an
+    /// interval `'N seconds'`, MySQL `N SECOND`.
+    fn expiry_sql(&self) -> String {
+        let ttl = self.ttl_secs();
+        if ttl == 0 {
+            "NULL".to_string()
+        } else {
+            // Server-side clock: NOW() + ttl. Using the DB's own clock
+            // avoids skew between app instances.
+            match self {
+                Self::Postgres(..) => format!("NOW() + INTERVAL '{ttl} seconds'"),
+                Self::Mysql(..) => format!("NOW() + INTERVAL {ttl} SECOND"),
+            }
+        }
+    }
+
     /// Create the cache table if it does not exist.
     async fn ensure_schema(&self, table: &str) -> Result<()> {
         validate_identifier(table)?;
         let ddl = match self {
-            Self::Postgres(_) => format!(
+            Self::Postgres(..) => format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
                     key          VARCHAR(64)  PRIMARY KEY,
                     payload_hash VARCHAR(64)  NOT NULL,
@@ -68,7 +118,7 @@ impl RelationalStore {
                     expires_at   TIMESTAMPTZ
                 )"
             ),
-            Self::Mysql(_) => format!(
+            Self::Mysql(..) => format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
                     key          VARCHAR(64)  PRIMARY KEY,
                     payload_hash VARCHAR(64)  NOT NULL,
@@ -87,13 +137,13 @@ impl RelationalStore {
     /// Execute a statement that returns no rows.
     async fn execute(&self, sql: &str) -> Result<()> {
         match self {
-            Self::Postgres(pool) => {
+            Self::Postgres(pool, ..) => {
                 sqlx::query(sqlx::AssertSqlSafe(sql))
                     .execute(pool)
                     .await
                     .map_err(|e| Error::Cache(format!("postgres execute failed: {e}")))?;
             }
-            Self::Mysql(pool) => {
+            Self::Mysql(pool, ..) => {
                 sqlx::query(sqlx::AssertSqlSafe(sql))
                     .execute(pool)
                     .await
@@ -119,7 +169,7 @@ impl RelationalStore {
         );
 
         match self {
-            Self::Postgres(pool) => {
+            Self::Postgres(pool, ..) => {
                 let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(from)
                     .bind(to)
@@ -128,7 +178,7 @@ impl RelationalStore {
                     .map_err(|e| Error::Cache(format!("postgres query failed: {e}")))?;
                 rows.iter().map(decode_row).collect()
             }
-            Self::Mysql(pool) => {
+            Self::Mysql(pool, ..) => {
                 // MySQL uses ? placeholders.
                 let sql = sql.replace("$1", "?").replace("$2", "?");
                 let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
@@ -148,13 +198,13 @@ impl RelationalStore {
         let sql = format!("DELETE FROM {table} WHERE created_at < $1");
 
         let affected = match self {
-            Self::Postgres(pool) => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            Self::Postgres(pool, ..) => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(cutoff)
                 .execute(pool)
                 .await
                 .map_err(|e| Error::Cache(format!("postgres purge failed: {e}")))?
                 .rows_affected(),
-            Self::Mysql(pool) => {
+            Self::Mysql(pool, ..) => {
                 let sql = sql.replace("$1", "?");
                 sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(cutoff)
@@ -200,18 +250,27 @@ where
 #[async_trait]
 impl CacheStore for RelationalStore {
     async fn get(&self, key: &str) -> Result<Option<CachedEntry>> {
-        let sql = "SELECT payload_hash, report, created_at FROM scan_cache WHERE key = $1";
+        // The configured table, validated at connect time (P0-7) — this
+        // used to be a hardcoded `scan_cache`, so a custom table name
+        // produced reads against a table that never existed.
+        // Expired rows are invisible even before the sweeper deletes them
+        // (P1-5): `expires_at IS NULL` keeps never-expiring entries.
+        let sql = format!(
+            "SELECT payload_hash, report, created_at FROM {} \
+             WHERE key = $1 AND (expires_at IS NULL OR expires_at > NOW())",
+            self.table()
+        );
 
         match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            Self::Postgres(pool, ..) => {
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(key)
                     .fetch_optional(pool)
                     .await
                     .map_err(|e| Error::Cache(format!("postgres get failed: {e}")))?;
                 row.as_ref().map(decode_row).transpose()
             }
-            Self::Mysql(pool) => {
+            Self::Mysql(pool, ..) => {
                 let sql = sql.replace("$1", "?");
                 let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(key)
@@ -227,16 +286,21 @@ impl CacheStore for RelationalStore {
         let report_json = serde_json::to_string(&entry.report)
             .map_err(|e| Error::Cache(format!("report serialization failed: {e}")))?;
 
-        let sql = "INSERT INTO scan_cache (key, payload_hash, report, created_at) \
-                   VALUES ($1, $2, $3, $4) \
-                   ON CONFLICT (key) DO UPDATE SET \
-                   payload_hash = EXCLUDED.payload_hash, \
-                   report = EXCLUDED.report, \
-                   created_at = EXCLUDED.created_at";
+        let table = self.table();
+        let expiry = self.expiry_sql();
+        let sql = format!(
+            "INSERT INTO {table} (key, payload_hash, report, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, {expiry}) \
+             ON CONFLICT (key) DO UPDATE SET \
+             payload_hash = EXCLUDED.payload_hash, \
+             report = EXCLUDED.report, \
+             created_at = EXCLUDED.created_at, \
+             expires_at = EXCLUDED.expires_at"
+        );
 
         match self {
-            Self::Postgres(pool) => {
-                sqlx::query(sqlx::AssertSqlSafe(sql))
+            Self::Postgres(pool, ..) => {
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(key)
                     .bind(&entry.payload_hash)
                     .bind(&report_json)
@@ -245,15 +309,18 @@ impl CacheStore for RelationalStore {
                     .await
                     .map_err(|e| Error::Cache(format!("postgres set failed: {e}")))?;
             }
-            Self::Mysql(pool) => {
+            Self::Mysql(pool, ..) => {
                 // MySQL uses a different upsert syntax.
-                let sql = "INSERT INTO scan_cache (key, payload_hash, report, created_at) \
-                           VALUES (?, ?, ?, ?) \
-                           ON DUPLICATE KEY UPDATE \
-                           payload_hash = VALUES(payload_hash), \
-                           report = VALUES(report), \
-                           created_at = VALUES(created_at)";
-                sqlx::query(sqlx::AssertSqlSafe(sql))
+                let sql = format!(
+                    "INSERT INTO {table} (key, payload_hash, report, created_at, expires_at) \
+                     VALUES (?, ?, ?, ?, {expiry}) \
+                     ON DUPLICATE KEY UPDATE \
+                     payload_hash = VALUES(payload_hash), \
+                     report = VALUES(report), \
+                     created_at = VALUES(created_at), \
+                     expires_at = VALUES(expires_at)"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(key)
                     .bind(&entry.payload_hash)
                     .bind(&report_json)
@@ -269,9 +336,15 @@ impl CacheStore for RelationalStore {
 
     fn name(&self) -> &str {
         match self {
-            Self::Postgres(_) => "postgres",
-            Self::Mysql(_) => "mysql",
+            Self::Postgres(..) => "postgres",
+            Self::Mysql(..) => "mysql",
         }
+    }
+
+    /// P1-5: the trait-level sweep delegates to the inherent purge, using
+    /// the store's own table name.
+    async fn purge_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        RelationalStore::purge_older_than(self, self.table(), cutoff).await
     }
 }
 

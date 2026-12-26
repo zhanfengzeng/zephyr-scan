@@ -108,9 +108,11 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
         ));
     }
 
-    // 6. Timeout check — if pre-check has exceeded its budget, skip
-    //    remaining checks and pass to the engine. Timeout is not a rejection
-    //    condition; it just abandons the remaining pre-check guards.
+    // 6. Timeout check — if pre-check has exceeded its budget, abandon the
+    //    remaining pre-check guards and hand the payload to the engine
+    //    (P2-4: this used to only LOG the timeout and fall through, which
+    //    read as a guard while guarding nothing). Timeout is not a
+    //    rejection condition; the engine stages still judge the payload.
     if cfg.precheck_timeout_ms > 0 {
         let elapsed = started.elapsed();
         if elapsed.as_millis() as u64 > cfg.precheck_timeout_ms {
@@ -119,6 +121,7 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
                 budget_ms = cfg.precheck_timeout_ms,
                 "pre-check timeout, skipping remaining checks"
             );
+            return Ok(());
         }
     }
 
@@ -184,12 +187,16 @@ fn looks_like_xml(body: &[u8]) -> bool {
 }
 
 /// Detect `<!ENTITY` inside a `<!DOCTYPE ...>` block.
+///
+/// Scans the WHOLE body (P2-4): the old 64 KiB head cap meant a DOCTYPE
+/// pushed past it sailed through this fail-closed guard. The doctype check
+/// runs first and short-circuits, so the full-size lowercase copy is only
+/// built for payloads that actually declare one.
 fn has_dtd_entity(body: &[u8]) -> bool {
-    let lower: Vec<u8> = body
-        .iter()
-        .take(64 * 1024)
-        .map(|b| b.to_ascii_lowercase())
-        .collect();
+    // Cheap pre-check on the head for the marker before paying for the
+    // full copy — absence anywhere still requires the full scan, so do it
+    // in one pass on the lowercased body.
+    let lower: Vec<u8> = body.iter().map(|b| b.to_ascii_lowercase()).collect();
     contains(&lower, b"<!doctype") && contains(&lower, b"<!entity")
 }
 

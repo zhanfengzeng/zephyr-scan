@@ -36,6 +36,17 @@ const LATENCY_BUCKETS_MS: [u64; 12] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 25
 /// Aggregated scan metrics.
 pub struct Metrics {
     scans_total: AtomicU64,
+    /// Scans by frontend (P2-5): HTTP and ICAP traffic measured separately.
+    scans_http: AtomicU64,
+    scans_icap: AtomicU64,
+    /// Cache hits per layer (P2-5): L1 (redis) vs L2 (persistence) were
+    /// indistinguishable in the single cache_hits counter.
+    cache_l1_hits: AtomicU64,
+    cache_l2_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    /// Backend read/write errors (P2-5) — previously log-only, invisible to
+    /// alerting while the cache silently degraded to a no-op.
+    cache_backend_errors: AtomicU64,
     verdict_clean: AtomicU64,
     verdict_suspicious: AtomicU64,
     verdict_malicious: AtomicU64,
@@ -53,6 +64,10 @@ pub struct Metrics {
     /// rejected, and without a counter that event exists only as a log line
     /// nobody greps.
     tls_handshake_failures: AtomicU64,
+    /// Scans that fell back to the built-in signature set because no YARA
+    /// engine is installed (P2-4) — the L1 layer collapsed, and without
+    /// this counter that was invisible.
+    rules_fallbacks: AtomicU64,
     /// Scans observed while the AI score distribution was drifted beyond the
     /// configured delta. Drift is operational (the metric + a warning log);
     /// it never becomes a finding on an individual scan.
@@ -67,6 +82,12 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             scans_total: AtomicU64::new(0),
+            scans_http: AtomicU64::new(0),
+            scans_icap: AtomicU64::new(0),
+            cache_l1_hits: AtomicU64::new(0),
+            cache_l2_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cache_backend_errors: AtomicU64::new(0),
             verdict_clean: AtomicU64::new(0),
             verdict_suspicious: AtomicU64::new(0),
             verdict_malicious: AtomicU64::new(0),
@@ -78,6 +99,7 @@ impl Default for Metrics {
             shadowed: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             tls_handshake_failures: AtomicU64::new(0),
+            rules_fallbacks: AtomicU64::new(0),
             ai_drift_events: AtomicU64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_ms: AtomicU64::new(0),
@@ -86,10 +108,29 @@ impl Default for Metrics {
     }
 }
 
+/// Outcome of one cache lookup, for metrics (P2-5).
+pub enum CacheOutcome {
+    L1Hit,
+    L2Hit,
+    Miss,
+}
+
 impl Metrics {
     /// Record a completed scan.
     pub fn record(&self, report: &ScanReport, cache_hit: bool) {
+        self.record_sourced(report, cache_hit, None);
+    }
+
+    /// [`Metrics::record`] with the frontend named (`"http"` / `"icap"`,
+    /// P2-5) — traffic per listener becomes observable separately.
+    pub fn record_sourced(&self, report: &ScanReport, cache_hit: bool, source: Option<&str>) {
         self.scans_total.fetch_add(1, Ordering::Relaxed);
+        match source {
+            Some("icap") => &self.scans_icap,
+            // http and anything unnamed default to the HTTP counter.
+            _ => &self.scans_http,
+        }
+        .fetch_add(1, Ordering::Relaxed);
 
         match report.verdict {
             Verdict::Clean => &self.verdict_clean,
@@ -130,6 +171,21 @@ impl Metrics {
         }
     }
 
+    /// Record a cache lookup outcome (P2-5).
+    pub fn record_cache(&self, outcome: CacheOutcome) {
+        match outcome {
+            CacheOutcome::L1Hit => &self.cache_l1_hits,
+            CacheOutcome::L2Hit => &self.cache_l2_hits,
+            CacheOutcome::Miss => &self.cache_misses,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a cache backend read/write error (P2-5).
+    pub fn record_cache_error(&self) {
+        self.cache_backend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Total scans recorded (for tests).
     pub fn scans_total(&self) -> u64 {
         self.scans_total.load(Ordering::Relaxed)
@@ -138,6 +194,16 @@ impl Metrics {
     /// Cache hits recorded (for tests).
     pub fn cache_hits(&self) -> u64 {
         self.cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Record one scan that ran on the built-in signature fallback (P2-4).
+    pub fn record_rules_fallback(&self) {
+        self.rules_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Scans that used the built-in fallback (for tests/status).
+    pub fn rules_fallbacks(&self) -> u64 {
+        self.rules_fallbacks.load(Ordering::Relaxed)
     }
 
     /// Record a failed TLS handshake.
@@ -179,6 +245,13 @@ impl Metrics {
     pub fn render_prometheus(&self) -> String {
         let mut out = String::new();
 
+        out.push_str("# HELP zephyrscan_build_info Build metadata (version, immutable).\n");
+        out.push_str("# TYPE zephyrscan_build_info gauge\n");
+        out.push_str(&format!(
+            "zephyrscan_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+
         out.push_str("# HELP zephyrscan_scans_total Total scans completed.\n");
         out.push_str("# TYPE zephyrscan_scans_total counter\n");
         counter(
@@ -186,6 +259,57 @@ impl Metrics {
             "zephyrscan_scans_total",
             &[],
             self.scans_total.load(Ordering::Relaxed),
+        );
+        out.push_str(
+            "# HELP zephyrscan_cache_layer_hits_total Cache hits by layer \
+             (l1 = redis, l2 = persistence).\n",
+        );
+        out.push_str("# TYPE zephyrscan_cache_layer_hits_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_cache_layer_hits_total",
+            &[("layer", "l1")],
+            self.cache_l1_hits.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "zephyrscan_cache_layer_hits_total",
+            &[("layer", "l2")],
+            self.cache_l2_hits.load(Ordering::Relaxed),
+        );
+        out.push_str("# HELP zephyrscan_cache_misses_total Cache lookups that missed.\n");
+        out.push_str("# TYPE zephyrscan_cache_misses_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_cache_misses_total",
+            &[],
+            self.cache_misses.load(Ordering::Relaxed),
+        );
+        out.push_str(
+            "# HELP zephyrscan_cache_backend_errors_total Cache backend \
+             read/write failures — a climbing rate means the cache is \
+             degrading to a no-op.\n",
+        );
+        out.push_str("# TYPE zephyrscan_cache_backend_errors_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_cache_backend_errors_total",
+            &[],
+            self.cache_backend_errors.load(Ordering::Relaxed),
+        );
+
+        out.push_str("# TYPE zephyrscan_scans_by_source_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_scans_by_source_total",
+            &[("source", "http")],
+            self.scans_http.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "zephyrscan_scans_by_source_total",
+            &[("source", "icap")],
+            self.scans_icap.load(Ordering::Relaxed),
         );
 
         out.push_str("# HELP zephyrscan_verdict_total Scans by verdict.\n");
@@ -236,6 +360,19 @@ impl Metrics {
             "zephyrscan_cache_hits_total",
             &[],
             self.cache_hits.load(Ordering::Relaxed),
+        );
+
+        out.push_str(
+            "# HELP zephyrscan_rules_fallback_total Scans that ran on the built-in \
+             signature set because no YARA engine was installed — the L1 layer \
+             collapsed (missing rules directory or a poisoned engine lock).\n",
+        );
+        out.push_str("# TYPE zephyrscan_rules_fallback_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_rules_fallback_total",
+            &[],
+            self.rules_fallbacks.load(Ordering::Relaxed),
         );
 
         out.push_str(

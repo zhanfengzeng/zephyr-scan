@@ -72,3 +72,19 @@ api_key = ""
 #   Default: false
 #   Note:    Keep false if using load balancers that probe /health
 require_key_for_health = false
+
+# Trusted reverse proxies (CIDR notation) — when X-Forwarded-For is honored
+#   Type:    String array
+#   Format:  "IP/PREFIX" or "IP" (single host)
+#   Default: [] (empty = X-Forwarded-For is NEVER trusted)
+#   Note:    The ACL judges the SOCKET peer address. Only when that peer is
+#            listed here is X-Forwarded-For consulted, walking from the
+#            right past trusted hops to the first untrusted address (the
+#            real client). With the default empty list a spoofed header
+#            cannot enter allow_ips or leave deny_ips — deploy behind a
+#            reverse proxy? Add its address here and put the real client
+#            ranges in allow_ips.
+#   Examples:
+#     Local nginx:      ["127.0.0.1/32"]
+#     Proxy subnet:     ["10.0.0.0/24"]
+trusted_proxies = []

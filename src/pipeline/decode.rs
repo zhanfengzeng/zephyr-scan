@@ -114,7 +114,24 @@ pub fn scan_views(
                     }
                 }
                 if cfg.ai_enabled {
-                    for f in crate::pipeline::analyzer::analyze(&parsed) {
+                    // Same inference budget as the main path (P1-3): the
+                    // unbudgeted call could run a large decoded view
+                    // through 2048 windows with no time cap — a CPU DoS
+                    // vector through crafted multi-layer encodings.
+                    let budget = if cfg.ai_inference_timeout_ms == 0 {
+                        None
+                    } else {
+                        Some(std::time::Duration::from_millis(
+                            cfg.ai_inference_timeout_ms,
+                        ))
+                    };
+                    for f in crate::pipeline::analyzer::analyze_or_degraded_budgeted(
+                        &parsed,
+                        budget,
+                        cfg.ai_threshold,
+                        cfg.ai_drift_threshold_delta,
+                        cfg.ai_max_windows,
+                    ) {
                         findings.push(Finding::new(
                             Engine::Decoder,
                             f.rule_id,
@@ -180,61 +197,139 @@ fn expand(body: &[u8], cfg: &ScanConfig) -> Vec<DecodedView> {
     views
 }
 
+/// Cap on runs decoded per layer (P2-3): enumerating every run instead of
+/// only the longest one multiplies views; a crafted payload of alternating
+/// alphabet/non-alphabet bytes could otherwise produce thousands of runs.
+/// The global byte budget still bounds total output.
+const MAX_RUNS_PER_LAYER: usize = 16;
+
 /// Attempt each supported decoding of `input`, returning `(encoding, bytes)`
 /// pairs that actually produced new content.
+///
+/// P2-3: every qualifying run is decoded, not just the longest — an
+/// attacker used to be able to park a longer benign base64 blob next to the
+/// malicious one and the malicious run never entered a view.
 fn decode_once(input: &[u8], min_run: usize) -> Vec<(&'static str, Vec<u8>)> {
     let mut out = Vec::new();
+    let mut runs = 0usize;
 
-    if let Some(d) = decode_base64(input, min_run) {
+    for d in decode_base64_runs(input, min_run) {
+        if runs >= MAX_RUNS_PER_LAYER {
+            break;
+        }
+        runs += 1;
         out.push(("base64", d));
     }
-    if let Some(d) = decode_hex(input, min_run) {
+    for d in decode_hex_runs(input, min_run) {
+        if runs >= MAX_RUNS_PER_LAYER {
+            break;
+        }
+        runs += 1;
         out.push(("hex", d));
     }
     if let Some(d) = decode_url(input) {
         out.push(("url", d));
     }
+    if let Some(d) = decode_quoted_printable(input, min_run) {
+        out.push(("quoted-printable", d));
+    }
 
     out
 }
 
-/// Decode a base64 run embedded in `input`.
-///
-/// Finds the longest contiguous run of base64 alphabet characters and decodes
-/// it. Returns `None` when no run of at least `min_run` chars exists or the
-/// decoded output is empty.
-fn decode_base64(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
-    let run = longest_run(input, |c| {
+/// Decode every base64 run of at least `min_run` characters.
+fn decode_base64_runs(input: &[u8], min_run: usize) -> Vec<Vec<u8>> {
+    all_runs(input, |c| {
         c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'-' || c == b'_'
-    });
-    if run.len() < min_run {
-        return None;
-    }
-    let decoded = base64_decode(run)?;
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(decoded)
-    }
+    })
+    .into_iter()
+    .filter(|run| run.len() >= min_run)
+    .filter_map(base64_decode)
+    .filter(|d| !d.is_empty())
+    .collect()
 }
 
-/// Decode a hex run embedded in `input`.
-fn decode_hex(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
-    let run = longest_run(input, |c| c.is_ascii_hexdigit());
-    // Need an even number of nibbles and at least min_run nibbles.
-    if run.len() < min_run || run.len() % 2 != 0 {
+/// Decode every hex run of at least `min_run` nibbles (even length).
+fn decode_hex_runs(input: &[u8], min_run: usize) -> Vec<Vec<u8>> {
+    all_runs(input, |c| c.is_ascii_hexdigit())
+        .into_iter()
+        .filter(|run| run.len() >= min_run && run.len() % 2 == 0)
+        .filter_map(|run| {
+            let mut out = Vec::with_capacity(run.len() / 2);
+            for pair in run.chunks_exact(2) {
+                let hi = (pair[0] as char).to_digit(16)?;
+                let lo = (pair[1] as char).to_digit(16)?;
+                out.push((hi * 16 + lo) as u8);
+            }
+            Some(out)
+        })
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+/// Enumerate every maximal run of characters satisfying `pred`.
+fn all_runs<F: Fn(u8) -> bool>(input: &[u8], pred: F) -> Vec<&[u8]> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, &c) in input.iter().enumerate() {
+        if pred(c) {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(st) = start.take() {
+            runs.push(&input[st..i]);
+        }
+    }
+    if let Some(st) = start {
+        runs.push(&input[st..]);
+    }
+    runs
+}
+
+/// Decode quoted-printable (`=XX` hex escapes and `=\r\n` soft breaks),
+/// the encoding mail gateways meet constantly (P2-3).
+///
+/// Returns `None` when fewer than `min_run` escapes are present, so plain
+/// text that merely contains an `=` is not re-scanned as a near-no-op.
+pub(crate) fn decode_quoted_printable(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
+    let escapes = input.iter().filter(|&&c| c == b'=').count();
+    if escapes < min_run.min(4) {
         return None;
     }
-    let mut out = Vec::with_capacity(run.len() / 2);
-    for pair in run.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    let hex_escape = |out: &mut Vec<u8>, hi: u8, lo: u8| -> Option<()> {
+        let h = (hi as char).to_digit(16)?;
+        let l = (lo as char).to_digit(16)?;
+        out.push((h * 16 + l) as u8);
+        Some(())
+    };
+    while i < input.len() {
+        if input[i] == b'=' {
+            // Soft line break: "=\r\n" or "=\n" -> nothing.
+            if i + 1 < input.len() && (input[i + 1] == b'\n' || input[i + 1] == b'\r') {
+                i += if input.get(i + 1) == Some(&b'\r') {
+                    2
+                } else {
+                    1
+                };
+                if input.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 2 < input.len() && hex_escape(&mut out, input[i + 1], input[i + 2]).is_some() {
+                i += 3;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
     }
-    if out.is_empty() {
-        None
-    } else {
+    if out != input {
         Some(out)
+    } else {
+        None
     }
 }
 
@@ -269,46 +364,13 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// The longest contiguous run of bytes satisfying `pred`.
-fn longest_run<F: Fn(u8) -> bool>(input: &[u8], pred: F) -> &[u8] {
-    // Track the run START as a plain index (usize::MAX = none) instead of an
-    // Option + unwrap: this function runs over arbitrary untrusted bytes in
-    // the scan path, and the no-panic contract (see fuzz targets) prefers
-    // arithmetic that cannot surprise — the unwraps were provably safe but
-    // proved-by-human, not proved-by-type.
-    let mut best_start = 0usize;
-    let mut best_len = 0usize;
-    let mut start = usize::MAX;
-
-    for (i, &b) in input.iter().enumerate() {
-        if pred(b) {
-            if start == usize::MAX {
-                start = i;
-            }
-            let len = i - start + 1;
-            if len > best_len {
-                best_len = len;
-                best_start = start;
-            }
-        } else {
-            start = usize::MAX;
-        }
-    }
-
-    if best_len == 0 {
-        &[]
-    } else {
-        &input[best_start..best_start + best_len]
-    }
-}
-
 /// Minimal base64 decoder (standard and URL-safe alphabets, optional padding).
 ///
 /// Deliberately dependency-free and lenient: it accepts both `+` and `-` for 62,
 /// both `/` and `_` for 63, and ignores whitespace. Invalid characters make the
 /// whole decode fail (returns `None`) so a non-base64 run never produces a
 /// misleading view.
-pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -425,15 +487,57 @@ mod tests {
     /// Positive: base64-decode recovers the embedded bytes.
     #[test]
     fn decodes_base64_run() {
-        let d = decode_base64(b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", 8).unwrap();
-        assert_eq!(d, b"<script>alert(1)</script>");
+        let d = decode_base64_runs(b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", 8);
+        assert_eq!(d, vec![b"<script>alert(1)</script>".to_vec()]);
     }
 
     /// Positive: hex-decode recovers the embedded bytes.
     #[test]
     fn decodes_hex_run() {
-        let d = decode_hex(b"3c7363726970743e", 8).unwrap();
-        assert_eq!(d, b"<script>");
+        let d = decode_hex_runs(b"3c7363726970743e", 8);
+        assert_eq!(d, vec![b"<script>".to_vec()]);
+    }
+
+    /// Positive (P2-3): EVERY qualifying run decodes — an attacker used to
+    /// be able to hide a malicious run next to a longer benign one.
+    #[test]
+    fn decodes_every_run_not_just_the_longest() {
+        // benign run first and LONGER, malicious run second.
+        let benign = "QU5PVEhFUkJMT0JPTE9ORFNUUklOR0ZPUkZJTFRFUklORw==";
+        let evil = "PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg=="; // <script>alert(1)</script>
+        let input = format!("noise1 {benign} noise2 {evil} noise3");
+        let views = decode_base64_runs(input.as_bytes(), 8);
+        let found = views.iter().any(|v| v == b"<script>alert(1)</script>");
+        assert!(found, "the shorter malicious run must also decode");
+    }
+
+    /// Boundary (P2-3): quoted-printable escapes and soft breaks decode.
+    #[test]
+    fn decodes_quoted_printable() {
+        let d = decode_quoted_printable(b"=3Cscript=3Ealert=281=29=3C/script=3E", 4).unwrap();
+        assert_eq!(d, b"<script>alert(1)</script>");
+        // Soft break removes the line split (enough escapes present to
+        // pass the min-run gate).
+        let soft = decode_quoted_printable(b"=68=65=6C=6C=6F=\r\n=77=6F=72=6C=64", 4).unwrap();
+        assert_eq!(soft, b"helloworld");
+        // Plain text with a stray '=' and no escapes is a no-op (None).
+        assert!(decode_quoted_printable(b"a = b", 4).is_none());
+    }
+
+    /// Boundary (P2-3): the per-layer run cap bounds view explosion.
+    #[test]
+    fn run_enumeration_is_capped() {
+        let mut input = Vec::new();
+        for i in 0..64 {
+            input.extend_from_slice(format!("unit{i:04}AAAA").as_bytes());
+        }
+        let once = decode_once(&input, 4);
+        let _ = &input;
+        assert!(
+            once.len() <= 17, // base64+hex runs capped at MAX_RUNS_PER_LAYER
+            "run enumeration must be capped, got {}",
+            once.len()
+        );
     }
 
     /// Positive: percent-decode recovers the embedded bytes.

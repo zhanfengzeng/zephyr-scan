@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod icap;
+pub mod ratelimit;
 pub mod tasks;
 pub mod tls;
 
@@ -129,7 +130,7 @@ impl AppState {
 
         // Observability (always on): metrics + structured audit event. These
         // are cheap and independent of whether the report store is configured.
-        crate::util::metrics::global().record(report, cache_hit);
+        crate::util::metrics::global().record_sourced(report, cache_hit, Some(source.name()));
         crate::util::audit::scan_event(
             report, source, &format, body_size, cache_hit, tenant, client_ip,
         );
@@ -162,6 +163,7 @@ impl AppState {
             body_size,
             cache_hit,
             payload_hash,
+            tenant,
         );
         if let Err(err) = store.insert(&record).await {
             tracing::warn!(error = %err, id = %report.id, "failed to record scan metadata");

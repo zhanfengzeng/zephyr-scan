@@ -18,6 +18,8 @@ pub mod relational;
 
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,13 @@ pub trait CacheStore: Send + Sync {
     /// Store an entry.
     async fn set(&self, key: &str, entry: &CachedEntry) -> Result<()>;
 
+    /// Delete entries created before `cutoff` (P1-5). Returns the number
+    /// removed. Backends without time-based storage (the L1 Redis layer)
+    /// expire via their own TTL and report zero.
+    async fn purge_older_than(&self, _cutoff: DateTime<Utc>) -> Result<u64> {
+        Ok(0)
+    }
+
     /// Backend name for logging.
     fn name(&self) -> &str;
 }
@@ -67,6 +76,8 @@ pub trait CacheStore: Send + Sync {
 pub struct CacheManager {
     redis: Option<Arc<dyn CacheStore>>,
     persistence: Option<Arc<dyn CacheStore>>,
+    /// Per-key singleflight gates (P1-6). See [`CacheManager::singleflight_gate`].
+    inflight: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl CacheManager {
@@ -77,7 +88,11 @@ impl CacheManager {
         redis: Option<Arc<dyn CacheStore>>,
         persistence: Option<Arc<dyn CacheStore>>,
     ) -> Self {
-        Self { redis, persistence }
+        Self {
+            redis,
+            persistence,
+            inflight: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     /// Manager with no layers — every read misses, every write is a no-op.
@@ -90,6 +105,56 @@ impl CacheManager {
         self.redis.is_some() || self.persistence.is_some()
     }
 
+    /// Sweep the persistence layer (P1-5): rows past `retention_days` (or,
+    /// for Redis, its own TTL) are deleted in bulk. Called by the hourly
+    /// background task started in main; safe to call at any time — it only
+    /// ever removes entries older than the cutoff.
+    pub async fn purge_expired(&self, cutoff: DateTime<Utc>) -> u64 {
+        let Some(db) = &self.persistence else {
+            return 0;
+        };
+        match db.purge_older_than(cutoff).await {
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!(backend = db.name(), removed = n, "cache sweep");
+                }
+                n
+            }
+            Err(err) => {
+                tracing::warn!(backend = db.name(), error = %err, "cache sweep failed");
+                0
+            }
+        }
+    }
+
+    /// Per-key singleflight gate (P1-6): stampede protection.
+    ///
+    /// When a hot key's TTL expires, every concurrent request misses and
+    /// would each run the full (CPU-bound, possibly L3-deep) scan. The
+    /// caller pattern is *get → gate → get again*: the first request holds
+    /// the gate while scanning and populating the cache; the others wake
+    /// from the gate and hit the freshly written entry.
+    ///
+    /// Returns `None` when no layer is enabled (nothing to protect) or the
+    /// gate map is poisoned — this is a throughput optimisation, never a
+    /// correctness gate. Orphaned gates (key with no holder and no waiter)
+    /// are swept opportunistically on each call.
+    pub async fn singleflight_gate(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let gate = {
+            let mut map = self.inflight.lock().ok()?;
+            // Sweep gates nobody holds or waits on (strong_count == 1 means
+            // the map itself is the only reference).
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        Some(gate.lock_owned().await)
+    }
+
     /// Look up a cached report.
     ///
     /// Checks L1 then L2. On L2 hit, backfills L1. Hash mismatch is treated
@@ -100,6 +165,8 @@ impl CacheManager {
             match redis.get(key).await {
                 Ok(Some(entry)) => {
                     if entry.payload_hash == payload_hash {
+                        crate::util::metrics::global()
+                            .record_cache(crate::util::metrics::CacheOutcome::L1Hit);
                         return Some(entry.report);
                     }
                     tracing::warn!(
@@ -109,6 +176,7 @@ impl CacheManager {
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    crate::util::metrics::global().record_cache_error();
                     tracing::warn!(backend = redis.name(), error = %err, "L1 read failed");
                 }
             }
@@ -125,6 +193,8 @@ impl CacheManager {
                         );
                         return None;
                     }
+                    crate::util::metrics::global()
+                        .record_cache(crate::util::metrics::CacheOutcome::L2Hit);
 
                     // Backfill L1 so the next request returns from Redis.
                     if let Some(redis) = &self.redis {
@@ -141,11 +211,13 @@ impl CacheManager {
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    crate::util::metrics::global().record_cache_error();
                     tracing::warn!(backend = db.name(), error = %err, "L2 read failed");
                 }
             }
         }
 
+        crate::util::metrics::global().record_cache(crate::util::metrics::CacheOutcome::Miss);
         None
     }
 
@@ -178,11 +250,14 @@ pub fn hash_payload(body: &[u8]) -> String {
 ///
 /// The key is the SHA-256 hex digest with a namespace prefix.
 pub fn key_for(prefix: &str, body: &[u8]) -> String {
-    format!(
-        "{prefix}:scan:g{}:{}",
-        policy_generation(),
-        hash_payload(body)
-    )
+    key_for_hash(prefix, &hash_payload(body))
+}
+
+/// [`key_for`] for a hash the caller has already computed (P1-2: the ICAP
+/// path used to run SHA-256 over the body once for the key and again for
+/// the entry metadata — ~35 ms wasted per 10 MiB request).
+pub fn key_for_hash(prefix: &str, payload_hash: &str) -> String {
+    format!("{prefix}:scan:g{}:{payload_hash}", policy_generation())
 }
 
 /// Process-global policy generation.
@@ -218,18 +293,71 @@ pub fn bump_policy_generation() {
 /// tenancy does not invalidate an existing cache for deployments that serve a
 /// single policy.
 pub fn key_for_tenant(prefix: &str, tenant: &str, body: &[u8]) -> String {
+    key_for_tenant_hash(prefix, tenant, &hash_payload(body))
+}
+
+/// [`key_for_tenant`] for a hash the caller has already computed.
+pub fn key_for_tenant_hash(prefix: &str, tenant: &str, payload_hash: &str) -> String {
     if tenant.is_empty() || tenant == "default" {
-        return key_for(prefix, body);
+        return key_for_hash(prefix, payload_hash);
     }
     format!(
-        "{prefix}:scan:{tenant}:g{}:{}",
-        policy_generation(),
-        hash_payload(body)
+        "{prefix}:scan:{tenant}:g{}:{payload_hash}",
+        policy_generation()
     )
 }
 
 #[cfg(test)]
 mod tests {
+    // ── P1-6: singleflight gates ───────────────────────────────────────
+
+    /// Positive: the gate is MUTEX-per-key — a second acquisition of the
+    /// same key waits for the first to drop. This is the property the
+    /// get-gate-double-check pattern relies on to collapse a stampede.
+    #[tokio::test]
+    async fn singleflight_gate_serializes_same_key() {
+        let mgr = CacheManager::disabled(); // gates are a no-op when disabled
+        assert!(mgr.singleflight_gate("k").await.is_none());
+
+        // A manager with a (mock) layer is enabled and gates for real.
+        let mgr = CacheManager::new(Some(Arc::new(MockStore::new("l1", None))), None);
+        let g1 = mgr.singleflight_gate("same").await;
+        assert!(g1.is_some());
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            mgr.singleflight_gate("same"),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "a second gate on the same key must WAIT while the first is held"
+        );
+        drop(g1);
+        // After release the key is acquirable again.
+        let g3 = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            mgr.singleflight_gate("same"),
+        )
+        .await
+        .expect("gate must be acquirable after release");
+        assert!(g3.is_some());
+    }
+
+    /// Positive: different keys do not contend — one slow key cannot stall
+    /// unrelated traffic.
+    #[tokio::test]
+    async fn singleflight_gate_keys_are_independent() {
+        let mgr = CacheManager::new(Some(Arc::new(MockStore::new("l1", None))), None);
+        let _g1 = mgr.singleflight_gate("k1").await;
+        let g2 = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            mgr.singleflight_gate("k2"),
+        )
+        .await
+        .expect("a different key must not wait behind k1");
+        assert!(g2.is_some());
+    }
+
     // ── R6: policy generation in keys ──────────────────────────────────
 
     /// Positive: bumping the policy generation changes every cache key, so a

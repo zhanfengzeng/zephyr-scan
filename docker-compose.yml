@@ -13,7 +13,11 @@ services:
       ZEPHYR_LOGGING__FORMAT: json
       ZEPHYR_LOGGING__LEVEL: info
       ZEPHYR_CACHE__ENABLED: "true"
-      ZEPHYR_CACHE__URL: redis://redis:6379
+      # P0-7: the env override maps to `cache.redis.url` — the double
+      # underscore encodes the nesting. The old `ZEPHYR_CACHE__URL` mapped
+      # to a nonexistent `cache.url`, serde silently ignored it, and the
+      # compose deployment quietly ran with no L1 cache at all.
+      ZEPHYR_CACHE__REDIS__URL: redis://redis:6379
       # The image defaults to loopback listeners (safe-by-default); inside a
       # container the proxy must bind the container interface for the port
       # mapping to be reachable. The HOST side stays bound to 127.0.0.1

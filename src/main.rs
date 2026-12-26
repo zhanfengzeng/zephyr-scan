@@ -274,7 +274,11 @@ async fn main() -> Result<()> {
     // Report store. Reuses the persistence connection; absent when reporting
     // is disabled or no persistence store is configured.
     let state = {
-        let store = if settings.report.enabled {
+        // The shared store serves BOTH the report API and feedback
+        // persistence (P1-8): either consumer being on keeps the pool
+        // alive, and the HTTP handlers use this one instead of opening
+        // their own per request.
+        let store = if settings.report.enabled || settings.scan.feedback_persistence {
             match &settings.cache.persistence {
                 Some(p) => match zephyr_scan::report::store::ReportStore::connect(&p.url).await {
                     Ok(s) => {
@@ -323,6 +327,61 @@ async fn main() -> Result<()> {
             zephyr_scan::pipeline::sandbox::start_poller(cache_clone, task_ttl).await;
         });
         tracing::info!("sandbox poller started");
+    }
+
+    // Retention sweeps (P1-5): both `cache.persistence.ttl_secs` and
+    // `report.retention_days` used to be dead config — nothing ever deleted
+    // rows, so the tables grew without bound. Two background tasks now make
+    // them real: the cache sweep hourly, the report sweep every six hours.
+    // Failures are logged and retried on the next tick, never fatal.
+    {
+        let cache = state.cache.clone();
+        let ttl_secs = settings
+            .cache
+            .persistence
+            .as_ref()
+            .map(|p| p.ttl_secs)
+            .unwrap_or(0);
+        tokio::spawn(async move {
+            // One hour between sweeps; the first runs after an hour so a
+            // restarting pod does not stampede the database at boot.
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.tick().await; // the first tick completes immediately
+            loop {
+                interval.tick().await;
+                // Honour the configured TTL; when none is set, fall back to
+                // a 7-day retention so unbounded growth is impossible even
+                // on the default configuration.
+                let retention_secs = if ttl_secs > 0 { ttl_secs } else { 7 * 86_400 };
+                let cutoff = chrono::Utc::now() - chrono::Duration::seconds(retention_secs as i64);
+                cache.purge_expired(cutoff).await;
+            }
+        });
+        if ttl_secs > 0 {
+            tracing::info!(ttl_secs, "cache retention sweep started (hourly)");
+        } else {
+            tracing::info!(
+                "cache retention sweep started (hourly, 7-day default: ttl_secs is not configured)"
+            );
+        }
+    }
+    if let Some(report_store) = state.report_store.clone() {
+        let retention_days = settings.report.retention_days;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                match report_store.cleanup(retention_days).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(removed = n, "report retention sweep"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "report retention sweep failed")
+                    }
+                }
+            }
+        });
+        tracing::info!(retention_days, "report retention sweep started (6-hourly)");
     }
 
     // ICAP runs as a background task; if it dies the process keeps serving
@@ -455,11 +514,18 @@ async fn main() -> Result<()> {
             },
         )),
         None => Box::pin(
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .into_future(),
+            // ConnectInfo: the ACL must judge the SOCKET peer address, not a
+            // client-supplied X-Forwarded-For (P0-2). Without this wrapper
+            // the middleware has no peer to read and would have to trust the
+            // header — or skip the check, which was the old bypass.
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .into_future(),
         ),
     };
     let mut serve = serve_future;
@@ -642,14 +708,14 @@ async fn run_report(args: &[String]) -> Result<()> {
     let store = zephyr_scan::report::store::ReportStore::connect(&persistence.url).await?;
 
     if recent_limit > 0 {
-        let records = store.recent_scans(recent_limit).await?;
+        let records = store.recent_scans(recent_limit, "default").await?;
         if format_json {
             println!("{}", serde_json::to_string_pretty(&records).unwrap());
         } else {
             print_recent_scans(&records);
         }
     } else {
-        let summary = store.summary(&from, &to).await?;
+        let summary = store.summary(&from, &to, "default").await?;
         if format_json {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         } else {

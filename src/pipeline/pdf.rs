@@ -88,10 +88,39 @@ fn is_pdf(body: &[u8]) -> bool {
     body.len() >= 5 && &body[0..5] == b"%PDF-"
 }
 
+/// Normalise PDF name escapes (`#xx` hex) so `/J#53` reads as `/JS`.
+///
+/// PDF names may escape any character as `#` + two hex digits; a reader
+/// resolves them before interpreting the name, so a detector matching the
+/// literal form is bypassed by simply escaping one letter (P2-1). The
+/// rewrite is applied to the WHOLE text: `#` sequences outside names are
+/// rare in scanned content, and turning `x#41y` into `xAy` cannot hide a
+/// keyword that was not already hidden — it can only reveal one.
+pub(crate) fn normalize_pdf_names(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Detect JavaScript in PDF.
 ///
 /// JavaScript in PDFs can execute arbitrary code when opened.
 /// Common patterns: `/JS`, `/JavaScript`, `/S /JavaScript`.
+/// Callers pass name-escape-normalised content (see [`normalize_pdf_names`]).
 fn check_javascript(content: &str, findings: &mut Vec<Finding>) {
     let js_indicators = ["/JS", "/JavaScript", "/S /JavaScript", "/S/JavaScript"];
 
@@ -251,11 +280,59 @@ fn scan_compressed_streams(body: &[u8], cfg: &ScanConfig, findings: &mut Vec<Fin
         }
         budget = budget.saturating_sub(out.len());
 
-        let text = String::from_utf8_lossy(&out);
+        // P2-1: escapes resolved here too — an obfuscated keyword inside a
+        // compressed stream was invisible to the literal checks.
+        let text = normalize_pdf_names(&String::from_utf8_lossy(&out));
         check_javascript(&text, findings);
         check_embedded_files(&text, findings);
         check_launch_actions(&text, findings);
     }
+
+    // ASCIIHexDecode streams (P2-1): hex-encoded content, no zlib layer.
+    // Each stream decodes to at most its own length/2, bounded by the same
+    // budget.
+    for stream in iter_streams_with_filter(body, b"/ASCIIHexDecode") {
+        if budget == 0 {
+            break;
+        }
+        let Some(decoded) = ascii_hex_decode(stream) else {
+            continue;
+        };
+        if decoded.is_empty() {
+            continue;
+        }
+        budget = budget.saturating_sub(decoded.len());
+        let text = normalize_pdf_names(&String::from_utf8_lossy(&decoded));
+        check_javascript(&text, findings);
+        check_embedded_files(&text, findings);
+        check_launch_actions(&text, findings);
+    }
+}
+
+/// Decode an ASCIIHex stream: hex digits and whitespace until `>`.
+fn ascii_hex_decode(stream: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(stream.len() / 2);
+    let mut hi: Option<u8> = None;
+    let mut any = false;
+    for &b in stream {
+        match b {
+            b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => {
+                any = true;
+                let v = (b as char).to_digit(16)? as u8;
+                match hi.take() {
+                    Some(h) => out.push(h * 16 + v),
+                    None => hi = Some(v),
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            b'>' => break,    // EOD marker
+            _ => return None, // Not a well-formed ASCIIHex stream.
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(out)
 }
 
 /// Detect object streams carrying chained filters.
@@ -312,14 +389,26 @@ fn check_object_streams(content: &str) -> Option<Finding> {
 /// resolves `/Length` or follows the xref table — only the `stream`/`endstream`
 /// delimiters are used, which is enough to recover the compressed payloads.
 fn iter_flatedecode_streams(body: &[u8]) -> Vec<&[u8]> {
+    iter_streams_with_filter(body, b"/FlateDecode")
+}
+
+/// Iterate the raw byte ranges of stream contents whose dictionary carries
+/// `filter`.
+///
+/// Stream bounds (P2-1): the dictionary's `/Length N` is AUTHORITATIVE for a
+/// conforming reader, so it is used first when it parses as a direct integer
+/// and lands inside the body; the `endstream` keyword is the fallback (and
+/// still drives the scan cursor). The old keyword-only delimiting let a
+/// payload pre-place the bytes `endstream` inside its compressed data,
+/// truncating the stream and hiding everything past the cut from the
+/// decompressor.
+fn iter_streams_with_filter<'a>(body: &'a [u8], filter: &[u8]) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
     let mut search = body;
 
     while let Some(stream_kw) = find_keyword(search, b"stream") {
         let before = &search[..stream_kw];
-        let is_flate = before
-            .windows(b"/FlateDecode".len())
-            .any(|w| w == b"/FlateDecode");
+        let has_filter = before.windows(filter.len()).any(|w| w == filter);
 
         // The stream data begins after the `stream` keyword plus EOL.
         let data_start = stream_kw + 6; // len("stream")
@@ -333,12 +422,20 @@ fn iter_flatedecode_streams(body: &[u8]) -> Vec<&[u8]> {
         }
 
         if let Some(end_kw) = find_keyword(&search[start..], b"endstream") {
-            let data_end = start + end_kw;
-            if is_flate {
+            let keyword_end = start + end_kw;
+            if has_filter {
+                // Prefer the declared /Length when it is a direct integer
+                // inside the body; clamp to the keyword boundary as a
+                // sanity ceiling either way.
+                let declared = parse_direct_length(before);
+                let data_end = match declared {
+                    Some(len) if start + len <= keyword_end => start + len,
+                    _ => keyword_end,
+                };
                 out.push(&search[start..data_end]);
             }
             // Advance past `endstream` to continue searching.
-            let after = data_end + 9; // len("endstream")
+            let after = keyword_end + 9; // len("endstream")
             if after >= search.len() {
                 break;
             }
@@ -349,6 +446,38 @@ fn iter_flatedecode_streams(body: &[u8]) -> Vec<&[u8]> {
     }
 
     out
+}
+
+/// Parse `/Length N` from a stream dictionary when N is a DIRECT integer.
+/// Indirect references (`/Length 12 0 R`) return `None` — resolving them
+/// needs the xref graph, and the keyword fallback covers that case.
+fn parse_direct_length(dict: &[u8]) -> Option<usize> {
+    let idx = find_keyword(dict, b"/Length")?;
+    let rest = &dict[idx + 7..];
+    // Skip whitespace, then read ASCII digits.
+    let mut i = 0;
+    while i < rest.len()
+        && (rest[i] == b' ' || rest[i] == b'\t' || rest[i] == b'\r' || rest[i] == b'\n')
+    {
+        i += 1;
+    }
+    let mut value: usize = 0;
+    let mut digits = 0;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((rest[i] - b'0') as usize);
+        digits += 1;
+        i += 1;
+        if digits > 12 {
+            return None; // Absurd magnitude — treat as absent.
+        }
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 /// Find the first occurrence of `needle` in `haystack` starting at 0.
@@ -365,6 +494,97 @@ mod tests {
 
     fn cfg() -> ScanConfig {
         ScanConfig::default()
+    }
+
+    /// Positive (P2-1): a hex-escaped name (`/J#53`) reads as `/JS` after
+    /// normalisation — the literal match used to be bypassed entirely.
+    #[test]
+    fn escaped_js_name_is_detected() {
+        let mut findings = Vec::new();
+        let normalized = normalize_pdf_names("<< /J#53 (app.alert(1)) >>");
+        check_javascript(&normalized, &mut findings);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "pdf.javascript"),
+            "escaped /J#53 must be detected, got {findings:?}"
+        );
+    }
+
+    /// Boundary (P2-1): a `#` not followed by two hex digits is preserved
+    /// verbatim (fragment markers, anchors in text).
+    #[test]
+    fn non_escape_hash_is_preserved() {
+        // "#1 " — only ONE hex digit before the space: not an escape.
+        assert_eq!(
+            normalize_pdf_names("section#1 heading"),
+            "section#1 heading"
+        );
+        // "#zz" — no hex digits: not an escape.
+        assert_eq!(normalize_pdf_names("/Launch#zz"), "/Launch#zz");
+        // "#ff" IS a valid escape (U+00FF) and resolves.
+        assert_eq!(normalize_pdf_names("#ff"), "\u{FFFD}");
+    }
+
+    /// Negative (P2-1): /Length bounds a stream whose compressed data
+    /// CONTAINS the bytes `endstream` — the keyword-only scan used to cut
+    /// the stream there and lose the tail to a decompression error.
+    #[test]
+    fn length_bounds_override_embedded_endstream() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // Payload whose compression happens to be irrelevant — what matters
+        // is that we place the literal bytes "endstream" INSIDE it.
+        let mut payload = b"/JS (x) ".to_vec();
+        payload.extend_from_slice(b"endstream endstream endstream");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let streams = iter_flatedecode_streams(&pdf);
+        assert_eq!(streams.len(), 1, "one stream");
+        assert_eq!(streams[0].len(), compressed.len(), "/Length must bound it");
+        // And it decompresses to the full payload.
+        use std::io::Read;
+        let mut dec = flate2::read::ZlibDecoder::new(streams[0]);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload, "the full stream must be recovered");
+    }
+
+    /// Positive (P2-1): an ASCIIHexDecode stream carrying an escaped `/JS`
+    /// is decoded and flagged.
+    #[test]
+    fn asciihex_stream_with_js_is_detected() {
+        // "/JS" hex-encoded, then ">" EOD.
+        let hex = b"2F4A532028616C657274293E";
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Filter /ASCIIHexDecode /Length {} >>\nstream\n{}\nendstream\nendobj",
+            hex.len(),
+            String::from_utf8_lossy(hex)
+        );
+        let mut findings = Vec::new();
+        scan_compressed_streams(pdf.as_bytes(), &cfg(), &mut findings);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "pdf.javascript"),
+            "ASCIIHex /JS must be detected, got {findings:?}"
+        );
+    }
+
+    /// Boundary (P2-1): malformed ASCIIHex (non-hex garbage) is skipped, not
+    /// an error.
+    #[test]
+    fn malformed_asciihex_is_skipped() {
+        assert!(ascii_hex_decode(b"not hex!").is_none());
+        assert_eq!(ascii_hex_decode(b"41 42>"), Some(b"AB".to_vec()));
     }
 
     /// Positive (U1): an object stream with a chained filter array raises

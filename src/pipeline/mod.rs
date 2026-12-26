@@ -19,6 +19,7 @@ pub mod feedback;
 pub mod heuristic;
 pub mod ioc;
 pub mod llm;
+pub mod mime;
 pub mod model_dist;
 pub mod parser;
 pub mod pdf;
@@ -56,6 +57,16 @@ pub struct ScanRequest {
     pub content_type: Option<String>,
     /// Raw payload.
     pub body: Bytes,
+}
+
+impl Source {
+    /// Stable lowercase name for metrics labels.
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Icap => "icap",
+            Source::Http => "http",
+        }
+    }
 }
 
 impl ScanRequest {
@@ -208,6 +219,24 @@ pub fn run(req: &ScanRequest, cfg: &crate::config::ScanConfig) -> ScanReport {
     run_budgeted(req, cfg, 0, None, &budget)
 }
 
+/// [`run`] for async callers: the scan is CPU-bound (YARA over the full rule
+/// set, ONNX inference, archive expansion), so it belongs on the blocking
+/// pool rather than a tokio worker — a worker stalled mid-scan delays every
+/// connection multiplexed on it, health checks included (P1-2; the CDR path
+/// already used `spawn_blocking`, only the main scan paths were missing it).
+///
+/// A panic inside the blocking task is caught by the join and reported as a
+/// fail-closed `Verdict::Error` — better than taking the worker down.
+pub async fn run_blocking(req: ScanRequest, cfg: crate::config::ScanConfig) -> ScanReport {
+    let id = req.id.clone();
+    match tokio::task::spawn_blocking(move || run(&req, &cfg)).await {
+        Ok(report) => report,
+        Err(join_err) => {
+            ScanReport::failed(id, &format!("pipeline blocking task failed: {join_err}"), 0)
+        }
+    }
+}
+
 /// Request-scoped resource budget (O1).
 ///
 /// Every layer that expands input — archive unpacking, decode views — draws
@@ -275,7 +304,7 @@ fn run_budgeted(
 /// deliberately: "could not judge" is an engine fact, not a policy outcome
 /// being rehearsed. Operators who prefer Monitor can set
 /// scan.fail_closed_on_stage_error = false.
-fn escalate_stage_errors(report: &mut ScanReport, cfg: &crate::config::ScanConfig) {
+pub(crate) fn escalate_stage_errors(report: &mut ScanReport, cfg: &crate::config::ScanConfig) {
     if cfg.fail_closed_on_stage_error && report_has_stage_error(&report.findings) {
         report.verdict = Verdict::Error;
         report.action = Action::Block;
@@ -320,6 +349,39 @@ fn run_at_depth(
             binary::DetectionResult::Unknown => {
                 // Continue to structured path (may fail at parse, which is fine).
             }
+        }
+    }
+
+    // Stage 1.7 — MIME expansion (P2-2): a multipart message's parts are
+    // decoded and scanned as first-class payloads. Attachments riding in
+    // base64/quoted-printable parts were invisible to the raw-byte layer.
+    if cfg.mime_enabled && mime::is_mime(&req.body, req.content_type.as_deref()) {
+        for part in mime::extract_parts(&req.body) {
+            {
+                if !budget.charge_decompressed(part.bytes.len() as u64) {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "pipeline.request_budget_exceeded",
+                        crate::pipeline::Severity::Critical,
+                        "MIME part expansion exhausted the request-level ceiling",
+                    ));
+                    break;
+                }
+            }
+            let part_req = ScanRequest::new(Source::Http, None, bytes::Bytes::from(part.bytes));
+            let prefix = match path_prefix {
+                Some(outer) => match &part.filename {
+                    Some(name) => format!("{outer}/{name}"),
+                    None => format!("{outer}/mime-part"),
+                },
+                None => part
+                    .filename
+                    .clone()
+                    .unwrap_or_else(|| "mime-part".to_string()),
+            };
+            let mut part_report = run_at_depth(&part_req, cfg, depth + 1, Some(&prefix), budget);
+            prefix_findings(&mut part_report.findings, &prefix);
+            findings.extend(part_report.findings);
         }
     }
 
@@ -615,6 +677,100 @@ fn run_binary(
     // Binary structural heuristics (PE/ELF analysis).
     if binary_type.is_executable() {
         findings.extend(binary_heuristic::analyze(&req.body, cfg));
+
+        // P2-2: self-extracting archives — a PE stub with a ZIP appended.
+        // The entries behind the stub used to be invisible to the unpacking
+        // path entirely (the payload was judged as a plain executable), a
+        // first-class hiding place for payloads and bombs. A coincidental
+        // signature that does not open as a ZIP is ignored (see
+        // `unpack_zip_at`).
+        if cfg.binary_unpack_enabled {
+            if let Some(offset) = unpack::find_sfx_zip_offset(&req.body) {
+                if let Some(result) = unpack::unpack_zip_at(&req.body, offset, cfg) {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "binary.sfx_archive",
+                        Severity::Warn,
+                        format!(
+                            "self-extracting archive: ZIP data at offset {offset} inside an executable"
+                        ),
+                    ));
+                    findings.extend(result.findings);
+                    if !req.body.is_empty() {
+                        let ratio = result.total_decompressed as f64 / req.body.len() as f64;
+                        if ratio > cfg.binary_unpack_max_compression_ratio {
+                            findings.push(Finding::new(
+                                Engine::Parser,
+                                "binary.compression_ratio_exceeded",
+                                Severity::Critical,
+                                format!(
+                                    "SFX archive expands to {ratio:.1}x its compressed size (limit {:.1}x, possible decompression bomb)",
+                                    cfg.binary_unpack_max_compression_ratio
+                                ),
+                            ));
+                        }
+                    }
+                    if !budget.charge_decompressed(result.total_decompressed as u64) {
+                        findings.push(Finding::new(
+                            Engine::Parser,
+                            "pipeline.request_budget_exceeded",
+                            Severity::Critical,
+                            "SFX expansion exceeded the request-level decompression ceiling",
+                        ));
+                    }
+                    for entry in &result.entries {
+                        if !budget.charge_entry() {
+                            findings.push(Finding::new(
+                                Engine::Parser,
+                                "pipeline.request_budget_exceeded",
+                                Severity::Critical,
+                                "SFX entries exceeded the request-level entry ceiling",
+                            ));
+                            break;
+                        }
+                        let entry_req =
+                            ScanRequest::new(Source::Http, None, Bytes::from(entry.data.clone()));
+                        let prefix = match path_prefix {
+                            Some(outer) => format!("{outer}/{}", entry.path),
+                            None => entry.path.clone(),
+                        };
+                        let mut entry_report =
+                            run_at_depth(&entry_req, cfg, depth + 1, Some(&prefix), budget);
+                        prefix_findings(&mut entry_report.findings, &prefix);
+                        findings.extend(entry_report.findings);
+                    }
+                }
+            }
+        }
+    }
+
+    // RTF: extract embedded OLE objects (`\objdata` hex payloads) and scan
+    // them as first-class content (P2-2) — the classic RTF→OLE attack chain.
+    if matches!(binary_type, binary::BinaryType::Rtf) {
+        for (idx, hex) in extract_rtf_objdata(&req.body) {
+            if let Some(bytes) = hex_decode_bytes(&hex) {
+                if !bytes.is_empty() && budget.charge_decompressed(bytes.len() as u64) {
+                    findings.push(Finding::new(
+                        Engine::Parser,
+                        "rtf.embedded_object",
+                        Severity::Warn,
+                        format!(
+                            "RTF embeds an OLE object (objdata #{idx}, {} bytes decoded)",
+                            bytes.len()
+                        ),
+                    ));
+                    let obj_req = ScanRequest::new(Source::Http, None, Bytes::from(bytes));
+                    let prefix = match path_prefix {
+                        Some(outer) => format!("{outer}/objdata-{idx}"),
+                        None => format!("objdata-{idx}"),
+                    };
+                    let mut obj_report =
+                        run_at_depth(&obj_req, cfg, depth + 1, Some(&prefix), budget);
+                    prefix_findings(&mut obj_report.findings, &prefix);
+                    findings.extend(obj_report.findings);
+                }
+            }
+        }
     }
 
     // VBA macro detection (Office documents).
@@ -779,7 +935,7 @@ fn report_has_stage_error(findings: &[Finding]) -> bool {
     // excluded too: it notes that windowed inference saw the head only, and
     // blocking every large document by default would trade honesty for an
     // outage; the scanned-window verdict stands and the note is visible.
-    const STAGE_ERROR_RULES: [&str; 16] = [
+    const STAGE_ERROR_RULES: [&str; 18] = [
         "rules.scan_error",
         "rules.scan_timeout",
         "ai.model_missing",
@@ -796,6 +952,15 @@ fn report_has_stage_error(findings: &[Finding]) -> bool {
         "llm.init_error",
         "sandbox.timeout",
         "sandbox.error",
+        // P0-4: a sandbox that cannot even accept the submission left the
+        // payload with zero L3 coverage — that is an engine failure to judge,
+        // not a content verdict, so it escalates like every other stage
+        // error rather than degrading to a Warn.
+        "sandbox.submit_error",
+        // P1-3: the VBA container scanner ran out of wall clock — the rest
+        // of the file was never decompressed, so the payload was not fully
+        // judged. Same fail-closed treatment as an inference timeout.
+        "vba.decompress_timeout",
     ];
     findings
         .iter()
@@ -828,6 +993,70 @@ pub fn random_hex(n: usize) -> String {
         return format!("fb-{nanos:x}-{c:x}");
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Extract the hex payloads of RTF `\objdata` groups (P2-2).
+///
+/// The control word starts a group whose text is one long hex string of the
+/// embedded OLE object. Only groups of at least 64 hex chars are returned —
+/// shorter runs are noise, not objects.
+fn extract_rtf_objdata(body: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let text = body;
+    let mut out = Vec::new();
+    let mut idx = 0;
+    let mut i = 0;
+    while let Some(pos) = find_sub(text, b"\\objdata", i) {
+        let start = pos + 8;
+        // Skip whitespace/control words to the first hex digit.
+        let mut j = start;
+        while j < text.len() && !text[j].is_ascii_hexdigit() {
+            if text[j] == b'}' {
+                break; // empty group
+            }
+            j += 1;
+        }
+        let mut hex = Vec::new();
+        while j < text.len()
+            && (text[j].is_ascii_hexdigit()
+                || text[j] == b'\r'
+                || text[j] == b'\n'
+                || text[j] == b' ')
+        {
+            if text[j].is_ascii_hexdigit() {
+                hex.push(text[j]);
+            }
+            j += 1;
+        }
+        if hex.len() >= 64 {
+            out.push((idx, hex));
+            idx += 1;
+        }
+        i = j;
+    }
+    out
+}
+
+/// Decode a hex byte string, tolerating an odd trailing nibble by dropping it.
+fn hex_decode_bytes(hex: &[u8]) -> Option<Vec<u8>> {
+    let even = hex.len() - (hex.len() % 2);
+    let mut out = Vec::with_capacity(even / 2);
+    for pair in hex[..even].chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+/// Find `needle` in `haystack` at or after `from`.
+fn find_sub(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= haystack.len() || needle.is_empty() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
 }
 
 #[cfg(test)]
@@ -1097,6 +1326,12 @@ mod tests {
             "llm.init_error",
             "sandbox.timeout",
             "sandbox.error",
+            // P0-4: a failed sandbox submission is zero L3 coverage — an
+            // engine failure to judge, escalating like the other stage
+            // errors instead of silently degrading to a Warn.
+            "sandbox.submit_error",
+            // P1-3: VBA container scan time budget exhausted.
+            "vba.decompress_timeout",
         ] {
             let findings = vec![Finding::new(Engine::Rule, id, Severity::Warn, "x")];
             assert!(report_has_stage_error(&findings), "{id} must escalate");

@@ -102,12 +102,24 @@ pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
 /// signature, decompresses each, and re-runs the VBA content checks on the
 /// recovered plaintext.
 fn analyze_compressed_vba(data: &[u8], findings: &mut Vec<Finding>) {
+    // Output budget: total decompressed bytes across every container.
     const MAX_DECOMPRESSED: usize = 16 * 1024 * 1024;
+    // Wall-clock budget (P1-3): the scanner tries a decompression at every
+    // 0x01 byte and steps in 4096-byte increments, so a crafted file can
+    // make it re-decompress overlapping regions many times over. The time
+    // cap turns that from a CPU DoS into a visible finding.
+    const MAX_WALL_CLOCK: std::time::Duration = std::time::Duration::from_millis(2000);
 
+    let started = std::time::Instant::now();
     let mut budget = MAX_DECOMPRESSED;
+    let mut timed_out = false;
     let mut i = 0;
 
     while i < data.len() && budget > 0 {
+        if started.elapsed() >= MAX_WALL_CLOCK {
+            timed_out = true;
+            break;
+        }
         // A CompressedContainer begins with the signature byte 0x01.
         if data[i] != 0x01 {
             i += 1;
@@ -124,6 +136,15 @@ fn analyze_compressed_vba(data: &[u8], findings: &mut Vec<Finding>) {
             }
             _ => i += 1,
         }
+    }
+
+    if timed_out {
+        findings.push(Finding::new(
+            Engine::Parser,
+            "vba.decompress_timeout",
+            Severity::Warn,
+            "VBA compressed-container scan exceeded its time budget; remaining offsets were not decompressed",
+        ));
     }
 }
 

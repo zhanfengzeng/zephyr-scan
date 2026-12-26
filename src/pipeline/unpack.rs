@@ -1,5 +1,14 @@
 //! Stage 2b — Archive unpacking (ZIP/TAR/GZIP).
 //!
+//! Fail-closed policy for undecidable containers (P0-4): an archive that
+//! cannot be opened, an entry that cannot be read, and a decompression error
+//! are all `Severity::Critical`, matching the existing treatment of
+//! encrypted ZIP entries. "Could not look inside" is not "looks clean" — a
+//! corrupt *or encrypted* 7z/TAR/GZIP must block just like an encrypted ZIP
+//! entry does. (7z has no explicit encryption probe here: with an empty
+//! password, encrypted content or an encrypted header fails decompression
+//! and lands on `binary.unpack_failed` → Critical.)
+//!
 //! Recursively extracts archive entries in memory. Each extracted entry is
 //! returned as a separate payload for further analysis. Never writes to disk.
 //!
@@ -53,9 +62,9 @@ pub struct UnpackResult {
 
 /// Unpack a ZIP archive in memory.
 pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
-    let mut entries = Vec::new();
+    let entries = Vec::new();
     let mut findings = Vec::new();
-    let mut total_decompressed: usize = 0;
+    let total_decompressed: usize = 0;
 
     let reader = std::io::Cursor::new(data);
     let mut archive = match zip::ZipArchive::new(reader) {
@@ -64,7 +73,7 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             findings.push(Finding::new(
                 Engine::Parser,
                 "binary.unpack_failed",
-                Severity::Warn,
+                Severity::Critical,
                 format!("ZIP archive could not be opened: {e}"),
             ));
             return UnpackResult {
@@ -93,6 +102,26 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         };
     }
 
+    let result = unpack_zip_entries(&mut archive, cfg);
+    findings.extend(result.findings);
+    UnpackResult {
+        entries: result.entries,
+        findings,
+        total_decompressed: result.total_decompressed,
+    }
+}
+
+/// Walk a successfully opened ZIP archive and extract its entries (shared by
+/// [`unpack_zip`] and the SFX path [`unpack_zip_at`]).
+fn unpack_zip_entries(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    cfg: &ScanConfig,
+) -> UnpackResult {
+    let mut entries = Vec::new();
+    let mut findings = Vec::new();
+    let mut total_decompressed: usize = 0;
+    let entry_count = archive.len();
+
     for i in 0..entry_count {
         let mut file = match archive.by_index(i) {
             Ok(f) => f,
@@ -100,7 +129,7 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 findings.push(Finding::new(
                     Engine::Parser,
                     "binary.entry_read_failed",
-                    Severity::Warn,
+                    Severity::Critical,
                     format!("ZIP entry {i} could not be read: {e}"),
                 ));
                 continue;
@@ -172,7 +201,7 @@ pub fn unpack_zip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             findings.push(Finding::new(
                 Engine::Parser,
                 "binary.entry_read_failed",
-                Severity::Warn,
+                Severity::Critical,
                 format!("ZIP entry '{path}' read error: {e}"),
             ));
             continue;
@@ -252,7 +281,7 @@ pub fn unpack_tar(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             findings.push(Finding::new(
                 Engine::Parser,
                 "binary.unpack_failed",
-                Severity::Warn,
+                Severity::Critical,
                 format!("TAR archive could not be read: {e}"),
             ));
             return UnpackResult {
@@ -272,7 +301,7 @@ pub fn unpack_tar(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                 findings.push(Finding::new(
                     Engine::Parser,
                     "binary.entry_read_failed",
-                    Severity::Warn,
+                    Severity::Critical,
                     format!("TAR entry read error: {e}"),
                 ));
                 continue;
@@ -325,7 +354,7 @@ pub fn unpack_tar(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
             findings.push(Finding::new(
                 Engine::Parser,
                 "binary.entry_read_failed",
-                Severity::Warn,
+                Severity::Critical,
                 format!("TAR entry '{path}' read error: {e}"),
             ));
             continue;
@@ -378,7 +407,10 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
     let mut entries = Vec::new();
     let mut findings = Vec::new();
 
-    let mut decoder = flate2::read::GzDecoder::new(data);
+    // MultiGzDecoder (P2-3): concatenated gzip members (`cat a.gz b.gz`)
+    // are one file to the RFC — the single-member decoder silently dropped
+    // everything after the first member, a hiding place for payloads.
+    let mut decoder = flate2::read::MultiGzDecoder::new(data);
     let mut buf = Vec::new();
     let mut limited = decoder
         .by_ref()
@@ -388,7 +420,7 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         findings.push(Finding::new(
             Engine::Parser,
             "binary.unpack_failed",
-            Severity::Warn,
+            Severity::Critical,
             format!("GZIP decompression failed: {e}"),
         ));
         return UnpackResult {
@@ -451,10 +483,58 @@ pub fn unpack_gzip(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
     }
 }
 
+/// Locate a ZIP local-file-header signature (`PK\x03\x04`) at a NON-ZERO
+/// offset — the layout of a self-extracting archive: a PE stub with the ZIP
+/// appended (P2-2). The first signature found is returned; `None` when the
+/// payload starts with one (that is a plain ZIP, handled elsewhere) or has
+/// none.
+pub fn find_sfx_zip_offset(body: &[u8]) -> Option<usize> {
+    if body.len() < 4 {
+        return None;
+    }
+    body[1..]
+        .windows(4)
+        .position(|w| w == [0x50, 0x4B, 0x03, 0x04])
+        .map(|i| i + 1)
+}
+
+/// Unpack a ZIP that starts at `offset` inside a larger payload (SFX).
+///
+/// Unlike [`unpack_zip`], an archive that fails to OPEN returns `None`
+/// instead of a finding: a PE body containing the signature bytes by
+/// coincidence is not an archive, and treating it as a failed unpack would
+/// block executables that merely embed those four bytes.
+pub fn unpack_zip_at(body: &[u8], offset: usize, cfg: &ScanConfig) -> Option<UnpackResult> {
+    let reader = std::io::Cursor::new(&body[offset..]);
+    let mut archive = match zip::ZipArchive::new(reader) {
+        Ok(a) => a,
+        Err(_) => return None, // Not actually a ZIP — a coincidental signature.
+    };
+    let entry_count = archive.len();
+    if entry_count > cfg.binary_unpack_max_entries {
+        return Some(UnpackResult {
+            entries: Vec::new(),
+            findings: vec![Finding::new(
+                Engine::Parser,
+                "binary.entry_count_exceeded",
+                Severity::Critical,
+                format!(
+                    "SFX archive contains {} entries, exceeding limit {}",
+                    entry_count, cfg.binary_unpack_max_entries
+                ),
+            )],
+            total_decompressed: 0,
+        });
+    }
+    Some(unpack_zip_entries(&mut archive, cfg))
+}
+
 /// Unpack a 7z archive in memory.
 ///
-/// Uses `sevenz-rust2` for pure-Rust 7z/LZMA/LZMA2 decoding.
-/// Encrypted entries are detected and reported as Critical findings.
+/// Uses `sevenz-rust2` for pure-Rust 7z/LZMA/LZMA2 decoding. Encrypted
+/// content is fail-closed: with an empty password, an encrypted entry or an
+/// encrypted header fails decompression and is reported as a Critical
+/// `binary.unpack_failed` finding.
 pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
     let mut entries = Vec::new();
     let mut findings = Vec::new();
@@ -511,7 +591,7 @@ pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
                     findings.push(Finding::new(
                         Engine::Parser,
                         "binary.entry_read_failed",
-                        Severity::Warn,
+                        Severity::Critical,
                         format!("7z entry '{path}' read error: {e}"),
                     ));
                     return Ok(true);
@@ -562,7 +642,7 @@ pub fn unpack_7z(data: &[u8], cfg: &ScanConfig) -> UnpackResult {
         findings.push(Finding::new(
             Engine::Parser,
             "binary.unpack_failed",
-            Severity::Warn,
+            Severity::Critical,
             format!("7z decompression error: {e}"),
         ));
     }
@@ -657,22 +737,29 @@ mod tests {
             .any(|f| f.rule_id == "binary.total_size_exceeded"));
     }
 
+    /// Boundary/negative (P0-4): an undecidable container is CRITICAL, not a
+    /// Warn — "could not open" must fuse to Malicious/Block, never
+    /// Suspicious/Monitor (which forwards).
     #[test]
     fn rejects_bad_zip() {
         let result = unpack_zip(b"not a zip", &cfg());
-        assert!(result
+        let finding = result
             .findings
             .iter()
-            .any(|f| f.rule_id == "binary.unpack_failed"));
+            .find(|f| f.rule_id == "binary.unpack_failed")
+            .expect("corrupt zip must report unpack_failed");
+        assert_eq!(finding.severity, Severity::Critical);
     }
 
     #[test]
     fn rejects_bad_gzip() {
         let result = unpack_gzip(b"not gzip", &cfg());
-        assert!(result
+        let finding = result
             .findings
             .iter()
-            .any(|f| f.rule_id == "binary.unpack_failed"));
+            .find(|f| f.rule_id == "binary.unpack_failed")
+            .expect("corrupt gzip must report unpack_failed");
+        assert_eq!(finding.severity, Severity::Critical);
     }
 
     #[test]
