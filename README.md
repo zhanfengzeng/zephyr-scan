@@ -228,20 +228,23 @@ zephyr-scan report --json       # machine-readable output
 ## 📊 Measured Results
 
 Single source of truth for the public numbers — other docs reference this
-table rather than restating values. All measured on commit `886be7d`
-(aarch64-apple-darwin, release build); every row is reproducible with the
-listed command against a locally running engine.
+table rather than restating values. Detection/test rows measured on
+2026-12-27 `main` (the audit-fix series through the day's commits,
+aarch64-apple-darwin, debug build); latency/throughput/coverage rows carry
+their `886be7d` release-build baseline and are awaiting re-measurement.
+Every row is reproducible with the listed command against a locally
+running engine.
 
 | Metric | Value | Configuration | Reproduce |
 |---|---|---|---|
 | Detection, full stack (L1+L2) | **99.7%** (299/300) | `scan.ai_enabled = true`, model from `scripts/train_model.py`; held-out corpus bank (payloads/names unseen in training) | `python3 scripts/build_dataset.py && python3 scripts/train_model.py`, then serve + `python3 scripts/evaluate_corpus.py --corpus data/test` |
 | False positives, full stack | **0.33%** (3/900) | as above | as above |
-| Detection, default stack (L1+heuristics+decode, no model) | **88.0%** (264/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
-| False positives, default stack | **≤0.1%** (0–1/900; one borderline decode-layer sample) | as above | as above |
-| 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
-| Throughput | **2,274 req/s** at 100 concurrent | as above | as above |
-| Unit + integration tests | **677 passing / 0 failed** | `--all-features` | `cargo test` |
-| Line coverage floor | **75% enforced** (77.07% measured, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
+| Detection, default stack (L1+heuristics+decode, no model) | **89.0%** (267/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
+| False positives, default stack | **0.00%** (0/900) | as above | as above |
+| 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) — `886be7d` baseline, pending re-measure | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
+| Throughput | **2,274 req/s** at 100 concurrent — `886be7d` baseline, pending re-measure | as above | as above |
+| Unit + integration tests | **848 passing / 0 failed** | `--all-features` | `cargo test` |
+| Line coverage floor | **75% enforced** (77.07% measured at `886be7d`, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these
 numbers measure generalization to unseen *variants of the generated
@@ -265,17 +268,17 @@ security-relevant ones additionally in [SECURITY.md](SECURITY.md).
    Inbound HTTP TLS/mTLS is supported; certificate hot-reload and
    OCSP/CRL revocation checks are not.
 2. **PDF and OLE/VBA analysis is heuristic-first** (lossy string views plus
+   targeted decompression), not a full object-graph parse.
 3. **Archive budgets charge on actual decompressed bytes**, not
    archive-declared sizes — a forged size header cannot pre-block a payload
    (three guard layers still bound bombs; see the architecture notes).
-   targeted decompression), not a full object-graph parse.
-3. **The L2 model is trained on a synthetic corpus** — the measured 99.7%
+4. **The L2 model is trained on a synthetic corpus** — the measured 99.7%
    is generalization across generated variants, not a field-tested rate
    against real attacker tooling.
-4. **Callback deliveries follow redirects** (async-scan `callback_url`);
+5. **Callback deliveries follow redirects** (async-scan `callback_url`);
    keep the channel disabled (default) or pointed only at hosts you
    control. See SECURITY.md.
-5. **RAR archives are rejected, not unpacked** (fail-closed); 7z, ZIP, TAR
+6. **RAR archives are rejected, not unpacked** (fail-closed); 7z, ZIP, TAR
    and GZIP are unpacked recursively under a request-level budget.
 
 ## 📚 Signatures

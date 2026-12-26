@@ -23,12 +23,14 @@
 //! | `rbac.*` | checked per request |
 //! | `tenancy.*` | resolved per request, and applied to a copy |
 //! | `cdr.*` | read per request |
-//! | `siem.format`, `siem.transport`... | the exporter is built once, at startup (address/transport/format are restart-required); the remaining fields are read when an event is queued |
+//! | `siem.*` (minus `enabled`/`queue_capacity`/`addr`/`transport`/`format`) | the exporter is built once, at startup; `min_severity` is read when an event is queued |
 //! | `slo.*` | the window is built once, at startup; thresholds are read when an observation is recorded |
-//! | `report.*` | read when a scan is recorded |
+//! | `report.*` (minus `api_enabled`) | read when a scan is recorded; `api_enabled` gates route registration at startup |
 //! | `llm.*` | read per request |
 //! | `sandbox.endpoint` | the client is built once, at startup; the remaining fields are read per request |
-//! | `cache.key_prefix`, `cache.ttl_secs` | read when a key is formed |
+//! | `cache.key_prefix` | read when a key is formed (there is no
+//!            `cache.ttl_secs` — the TTLs live in `cache.redis.ttl_secs`
+//!            and `cache.persistence.ttl_secs`, both startup-frozen) |
 //!
 //! **Not reloaded** — reported as ignored, with the old value kept:
 //!
@@ -282,7 +284,12 @@ fn section_changed(a: &Settings, b: &Settings, section: &'static str) -> bool {
         // H3: cache.enabled / redis / persistence are startup-frozen
         // (connections are made once); key_prefix is the live knob.
         "cache" => diff_excluding(&a.cache, &b.cache, &["enabled", "redis", "persistence"]),
-        // M1: read live per request by the async/batch endpoints.
+        // M1/R1: read live per request by the async/batch endpoints. (The
+        // arm was added with the section name, then silently deleted by a
+        // later cleanup script — the section was in the list but ALWAYS
+        // compared as unchanged, which the empty self-clone test could
+        // never catch.)
+        "async_tasks" => diff(&a.async_tasks, &b.async_tasks),
         _ => false,
     }
 }
@@ -363,13 +370,6 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
         "cache.enabled" => a.cache.enabled != b.cache.enabled,
         "cache.redis.*" => diff(&a.cache.redis, &b.cache.redis),
         "cache.persistence.*" => diff(&a.cache.persistence, &b.cache.persistence),
-        // H3-3: api_enabled is startup-frozen (routes) — a change to it
-        // must report ONLY as restart-required, not also flip the whole
-        // live section to "changed".
-        "report" => {
-            a.report.enabled != b.report.enabled
-                || a.report.retention_days != b.report.retention_days
-        }
         "siem.addr" => a.siem.addr != b.siem.addr,
         "siem.transport" => a.siem.transport != b.siem.transport,
         "siem.format" => a.siem.format != b.siem.format,
@@ -417,10 +417,9 @@ pub fn plan(current: &Settings, candidate: &Settings) -> ReloadOutcome {
         .map(|name| name.to_string())
         .collect();
 
-    // `cache` appears in the reloadable list for key_prefix/ttl, but the
-    // connection settings inside it cannot change. Reporting the section as
-    // changed while also reporting the restart-required keys inside it is
-    // correct and is the honest answer.
+    // Frozen fields inside partially-live sections are EXCLUDED from the
+    // section diff (diff_excluding): a change to only those keys reports
+    // solely as restart-required, never as a live section change.
     if changed.is_empty() && ignored.is_empty() {
         ReloadOutcome::Unchanged
     } else {
@@ -1377,7 +1376,43 @@ mod tests {
                         "siem.queue_capacity" => {
                             merged.siem.queue_capacity == current.siem.queue_capacity
                         }
-                        _ => true, // wildcard sections: checked elsewhere
+                        "rules_dist.*" => {
+                            serde_json::to_value(&merged.rules_dist).ok()
+                                == serde_json::to_value(&current.rules_dist).ok()
+                        }
+                        "model_dist.*" => {
+                            serde_json::to_value(&merged.model_dist).ok()
+                                == serde_json::to_value(&current.model_dist).ok()
+                        }
+                        "tls.*" => {
+                            serde_json::to_value(&merged.tls).ok()
+                                == serde_json::to_value(&current.tls).ok()
+                        }
+                        "logging.*" => {
+                            serde_json::to_value(&merged.logging).ok()
+                                == serde_json::to_value(&current.logging).ok()
+                        }
+                        "cache.redis.*" => {
+                            serde_json::to_value(&merged.cache.redis).ok()
+                                == serde_json::to_value(&current.cache.redis).ok()
+                        }
+                        "cache.persistence.*" => {
+                            serde_json::to_value(&merged.cache.persistence).ok()
+                                == serde_json::to_value(&current.cache.persistence).ok()
+                        }
+                        "cache.enabled" => merged.cache.enabled == current.cache.enabled,
+                        "reload.*" => {
+                            serde_json::to_value(&merged.reload).ok()
+                                == serde_json::to_value(&current.reload).ok()
+                        }
+                        "siem.addr" => merged.siem.addr == current.siem.addr,
+                        "siem.transport" => merged.siem.transport == current.siem.transport,
+                        "siem.format" => merged.siem.format == current.siem.format,
+                        "sandbox.endpoint" => merged.sandbox.endpoint == current.sandbox.endpoint,
+                        "slo.window" => merged.slo.window == current.slo.window,
+                        _ => true, // FIELD_RELOADABLE entries: merge keeps
+                                   // them live BY DESIGN (asserted in their
+                                   // own tests below).
                     };
                     assert!(
                         still_current,
@@ -1406,6 +1441,72 @@ mod tests {
             assert!(
                 !section_changed(&current, &current.clone(), section),
                 "an identical config must not report {section} as changed"
+            );
+        }
+        // R1: the identical-clone half above passed vacuously for a section
+        // with no `section_changed` arm (`_ => false` compares nothing).
+        // The decisive half: EVERY listed section, given a KNOWN live-field
+        // edit, must actually report as changed.
+        type Edit = Box<dyn Fn(&mut Settings)>;
+        let edit: std::collections::HashMap<&str, Edit> = std::collections::HashMap::from([
+            (
+                "scan",
+                Box::new(|c: &mut Settings| c.scan.block_threshold += 0.01)
+                    as Box<dyn Fn(&mut Settings)>,
+            ),
+            (
+                "llm",
+                Box::new(|c: &mut Settings| c.llm.model = "other".into()),
+            ),
+            (
+                "sandbox",
+                Box::new(|c: &mut Settings| c.sandbox.timeout_secs += 1),
+            ),
+            ("cdr", Box::new(|c: &mut Settings| c.cdr.max_bytes += 1)),
+            (
+                "acl",
+                Box::new(|c: &mut Settings| c.acl.api_key = "k2".into()),
+            ),
+            (
+                "rbac",
+                Box::new(|c: &mut Settings| c.rbac.allow_anonymous = true),
+            ),
+            (
+                "tenancy",
+                Box::new(|c: &mut Settings| c.tenancy.enabled = !c.tenancy.enabled),
+            ),
+            (
+                "siem",
+                Box::new(|c: &mut Settings| c.siem.min_severity += 1),
+            ),
+            (
+                "slo",
+                Box::new(|c: &mut Settings| c.slo.max_error_rate += 0.01),
+            ),
+            (
+                "report",
+                Box::new(|c: &mut Settings| c.report.retention_days += 1),
+            ),
+            (
+                "cache",
+                Box::new(|c: &mut Settings| c.cache.key_prefix = "p2".into()),
+            ),
+            (
+                "async_tasks",
+                Box::new(|c: &mut Settings| {
+                    c.async_tasks.callback_enabled = !c.async_tasks.callback_enabled
+                }),
+            ),
+        ]);
+        for section in RELOADABLE_SECTIONS {
+            let mut candidate = settings();
+            let edit_fn = edit.get(section).unwrap_or_else(|| {
+                panic!("no known live-field edit for listed section {section} — add one")
+            });
+            edit_fn(&mut candidate);
+            assert!(
+                section_changed(&current, &candidate, section),
+                "{section} is in RELOADABLE_SECTIONS but a live-field edit does not report it — the match arm is missing (R1)"
             );
         }
     }

@@ -159,39 +159,16 @@ fn detect_format(req: &ScanRequest) -> Option<&'static str> {
         }
     }
 
-    // Fall back to content sniffing. H4: share the PARSER's view —
-    // leading whitespace trimmed and the same HL7 header set (MSH/FHS/BHS)
-    // — so the allowlist guard and the parser cannot disagree about what
-    // a payload is. The old copy skipped trim and only knew `MSH`.
-    let body = req.body.as_ref();
-    let head: &[u8] = {
-        let mut h = body;
-        while let Some((first, rest)) = h.split_first() {
-            if first.is_ascii_whitespace() {
-                h = rest;
-            } else {
-                break;
-            }
-        }
-        &h[..h.len().min(1024)]
-    };
-
-    // XML: starts with `<?xml` or `<`.
-    if head.starts_with(b"<?xml") || head.starts_with(b"<") {
-        return Some("xml");
+    // Fall back to the SHARED content sniffer (R6): one implementation —
+    // the hand-rolled copy here disagreed with the parser on leading
+    // whitespace and on `MSH` vs `MSH|`, letting a crafted header slip the
+    // allowlist guard past what the parser would actually decode.
+    match crate::pipeline::parser::sniff_structured_kind(&req.body) {
+        crate::pipeline::parser::Format::Xml => Some("xml"),
+        crate::pipeline::parser::Format::Hl7 => Some("hl7"),
+        crate::pipeline::parser::Format::Json => Some("json"),
+        crate::pipeline::parser::Format::Unknown => None,
     }
-
-    // JSON: starts with `{` or `[`.
-    if head.starts_with(b"{") || head.starts_with(b"[") {
-        return Some("json");
-    }
-
-    // HL7: message/file/batch header segments (same set the parser uses).
-    if head.starts_with(b"MSH") || head.starts_with(b"FHS") || head.starts_with(b"BHS") {
-        return Some("hl7");
-    }
-
-    None
 }
 
 fn looks_like_xml(body: &[u8]) -> bool {

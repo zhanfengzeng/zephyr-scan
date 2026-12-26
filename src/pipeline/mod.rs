@@ -832,30 +832,38 @@ fn prefix_findings(findings: &mut [Finding], path: &str) {
 /// for an LLM to judge strings, URLs and markers a binary carries, without
 /// shipping raw binary bytes anywhere.
 fn binary_text_view(body: &[u8]) -> String {
+    /// R9: hard cap on a single printable run — collected AND emitted.
+    /// The old shape only capped what was PUSHED to `out`, so a fully
+    /// printable payload still built a same-size `run` first (a 10 MiB
+    /// input meant a 10 MiB intermediate String).
+    const MAX_RUN: usize = 4096;
+    /// Total view budget (R9: previously ~12 KiB worst case; now exact).
+    const MAX_OUT: usize = 8192;
+
     let mut out = String::new();
     let mut run = String::new();
     for &b in body {
+        if out.len() >= MAX_OUT {
+            break;
+        }
         if (0x20..0x7f).contains(&b) && b != b'\r' && b != b'\n' {
-            run.push(b as char);
+            if run.len() < MAX_RUN {
+                run.push(b as char);
+            }
+            // A run at its cap keeps scanning to its separator; the extra
+            // bytes are simply not collected.
         } else {
-            // L2: cap the run itself — the old loop only checked the
-            // total after appending, so one giant printable span blew past
-            // the 8 KiB budget in a single push.
             if run.len() >= 5 {
-                let take = run.len().min(4096);
-                out.push_str(&run[..take]);
+                out.push_str(&run);
                 out.push(' ');
             }
             run.clear();
         }
-        if out.len() >= 8192 {
-            break;
-        }
     }
-    if run.len() >= 5 && out.len() < 8192 {
-        let take = run.len().min(4096);
-        out.push_str(&run[..take]);
+    if run.len() >= 5 && out.len() < MAX_OUT {
+        out.push_str(&run);
     }
+    out.truncate(MAX_OUT);
     out
 }
 
@@ -946,7 +954,15 @@ pub async fn run_deep(
     // to parse" text).
     let parsed_opt = parser::parse(req).ok();
     let parsed =
-        if llm_cfg.analyze_binary && parsed_opt.as_ref().map_or(true, |p| p.text.is_empty()) {
+        // R3: empty text AND Unknown format — text.is_empty() alone also
+        // matched structured documents whose parse succeeded but produced
+        // no text events (<root><child/>), silently replacing their
+        // structural Parsed with a raw-bytes string view.
+        if llm_cfg.analyze_binary
+            && parsed_opt
+                .as_ref()
+                .map_or(true, |p| p.text.is_empty() && p.format == parser::Format::Unknown)
+        {
             let text = binary_text_view(&req.body);
             if text.is_empty() {
                 return finalize_deep(report, cfg, started);
@@ -1301,19 +1317,111 @@ mod tests {
         let sb = shared_sandbox();
         sb.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         let (cfg, mut llm, sbx) = deep_cfg();
-        llm.enabled = true; // enter the LLM section; init fails (no model cfg)
+        llm.enabled = true;
         llm.analyze_binary = true;
+        // R2: point at a LOCAL refused port — the request fails instantly
+        // (connection refused) with no outbound traffic. `LlmAnalyzer::new`
+        // itself succeeds (a client builder never fails here), so the
+        // escalated verdict comes from llm.request_error — the proof that
+        // the string-view branch reached the ANALYZE call. The old dead
+        // path never got there: empty text → analyze() returned early →
+        // Clean.
+        llm.endpoint = "http://127.0.0.1:1/v1/chat/completions".to_string();
+        llm.timeout_secs = 2;
         // A PE payload: printable strings present, format Unknown.
         let body = b"MZ\x00\x00strings that are long enough to matter here yes".to_vec();
         let req = ScanRequest::new(Source::Http, None, body.into());
         let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
-        // The LLM init error (a stage error) must have escalated — which is
-        // only reachable if the binary-view branch ran (old code returned
-        // early with an empty-text no-op and a CLEAN verdict).
         assert_eq!(
             report.verdict,
             Verdict::Error,
-            "expected the string-view branch to reach the LLM stage, findings: {:?}",
+            "expected the string-view branch to reach the LLM analyze call, findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id.starts_with("llm.request_error")
+                    || f.rule_id.starts_with("llm.http_error")),
+            "the escalation source must be the (locally refused) LLM request, findings: {:?}",
+            report.findings
+        );
+    }
+
+    /// Path 2 of 5 (H2/R8): the `text.is_empty()` early return inside the
+    /// opt-in branch — a binary with NO printable runs yields an empty
+    /// string view; a sandbox failure on that exit must still escalate.
+    #[tokio::test]
+    async fn empty_string_view_exit_escalates() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, mut llm, sbx) = deep_cfg();
+        llm.enabled = true;
+        llm.analyze_binary = true;
+        // All-non-printable binary: the view is empty.
+        let body = vec![0x00u8; 256];
+        let req = ScanRequest::new(Source::Http, None, body.into());
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(
+            report.verdict,
+            Verdict::Error,
+            "findings: {:?}",
+            report.findings
+        );
+        assert_eq!(report.action, Action::Block);
+    }
+
+    /// Path 3 of 5 (H2/R8): `None => return` — parse fails (declared XML,
+    /// malformed) with the binary opt-in OFF; the exit escalates a sandbox
+    /// failure instead of degrading to Monitor.
+    #[tokio::test]
+    async fn parse_failure_exit_escalates() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, mut llm, sbx) = deep_cfg();
+        llm.enabled = true;
+        llm.analyze_binary = false;
+        // Declared XML but malformed -> parse returns Err.
+        let req = ScanRequest::new(
+            Source::Http,
+            Some("application/xml".into()),
+            Bytes::from_static(b"<broken"),
+        );
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(
+            report.verdict,
+            Verdict::Error,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    /// Path 5 of 5 (H2/R8): the normal tail — the analyzer runs (request
+    /// to a locally refused endpoint errors), and the tail finalize
+    /// escalates the stage error. Path 4 (`llm.init_error`) is unreachable
+    /// by configuration: `LlmAnalyzer::new` only fails when the reqwest
+    /// client builder rejects the config, which no LlmConfig value does —
+    /// the arm is defensive, kept for future constructor validation.
+    #[tokio::test]
+    async fn tail_path_escalates_analyzer_stage_error() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, mut llm, sbx) = deep_cfg();
+        llm.enabled = true;
+        llm.analyze_binary = false;
+        llm.endpoint = "http://127.0.0.1:1/v1/chat/completions".to_string();
+        llm.timeout_secs = 2;
+        // Valid XML with text so parse succeeds and the analyzer is called.
+        let req = req("<patient><name>ok</name></patient>");
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(
+            report.verdict,
+            Verdict::Error,
+            "tail must escalate the llm request error, findings: {:?}",
             report.findings
         );
     }

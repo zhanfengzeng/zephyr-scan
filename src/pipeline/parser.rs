@@ -150,8 +150,18 @@ fn detect_format(req: &ScanRequest) -> Format {
             return format;
         }
     }
+    sniff_structured_kind(&req.body)
+}
 
-    let head = &req.body[..req.body.len().min(1024)];
+/// Content-sniff the structured kind from the payload bytes (R6: the ONE
+/// implementation — the precheck type guard and the binary router used to
+/// carry private copies that disagreed on leading whitespace and on
+/// whether an HL7 header is `MSH` or `MSH|`).
+///
+/// Leading ASCII whitespace is trimmed, the first 1024 bytes are examined,
+/// and the decision mirrors what the parsers themselves accept.
+pub(crate) fn sniff_structured_kind(body: &[u8]) -> Format {
+    let head = &body[..body.len().min(1024)];
     let trimmed: &[u8] = {
         let mut s = head;
         while let Some((first, rest)) = s.split_first() {

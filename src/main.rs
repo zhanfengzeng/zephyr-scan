@@ -355,14 +355,10 @@ async fn main() -> Result<()> {
             interval.tick().await; // the first tick completes immediately
             loop {
                 interval.tick().await;
-                // M5: an explicitly configured ttl_secs = 0 means "never
-                // expire" and the sweep RESPECTS it (the 7-day fallback
-                // used to override the documented semantics and purge rows
-                // the backends were told to keep forever). The fallback
-                // only applies when persistence is configured without a
-                // TTL... which is the same value — so distinguish by
-                // presence of the persistence section itself: absent
-                // section = nothing to sweep anyway.
+                // M5/R7: ttl_secs = 0 means "never expire" and the sweep
+                // honours it by doing NOTHING (the earlier 7-day fallback
+                // contradicted the documented semantics and purged rows the
+                // backends were told to keep forever).
                 if ttl_secs > 0 {
                     // Overflow-safe: u64 seconds into i64 saturates at the
                     // chrono bound rather than wrapping negative (a wrapped
@@ -381,8 +377,10 @@ async fn main() -> Result<()> {
         if ttl_secs > 0 {
             tracing::info!(ttl_secs, "cache retention sweep started (hourly)");
         } else {
+            // R7: say what it actually does — nothing. The old line
+            // advertised a 7-day default sweep that no longer runs.
             tracing::info!(
-                "cache retention sweep started (hourly, 7-day default: ttl_secs is not configured)"
+                "cache retention sweep registered but INACTIVE: cache.persistence.ttl_secs = 0 means never expire (set a TTL to enable purging)"
             );
         }
     }

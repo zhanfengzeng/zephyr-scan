@@ -229,27 +229,22 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
         return DetectionResult::Binary(BinaryType::Pdf);
     }
 
-    // 5. Structured DECLARATION from the header — safe before the content
-    //    sniff: the sniff would say Structured too, this only short-circuits
-    //    it earlier.
-    if let Some(ct) = content_type {
-        if crate::pipeline::parser::structured_kind_from_content_type(ct).is_some() {
-            return DetectionResult::Structured;
-        }
-    }
-
-    // 6. Content BEFORE the header's binary claims (M7): `Content-Type:
-    //    application/zip` over a JSON body routes by what the bytes ARE,
-    //    not what the caller labelled them — the CDR strategy has always
-    //    documented "content-first, a caller cannot talk CDR into the wrong
-    //    sanitiser", and the detector now agrees.
+    // 7. Content BEFORE every header claim (M7 + R13): the bytes win.
+    //    `Content-Type: application/zip` over a JSON body routes by what
+    //    the payload IS, and so does `application/json` over random binary
+    //    (it falls through to Unknown here, not Structured) — matching the
+    //    CDR contract: a caller cannot talk any layer into the wrong
+    //    handler by relabelling.
     if looks_like_structured(body) {
         return DetectionResult::Structured;
     }
 
-    // 7. Only now do the header's BINARY claims apply — for payloads whose
-    //    content was indeterminate.
+    // 8. Header claims, structured AND binary alike, apply only to content
+    //    the sniff could not classify.
     if let Some(ct) = content_type {
+        if crate::pipeline::parser::structured_kind_from_content_type(ct).is_some() {
+            return DetectionResult::Structured;
+        }
         let ct_lower = ct.to_ascii_lowercase();
         if ct_lower.contains("zip") {
             return DetectionResult::Binary(BinaryType::Zip);
@@ -270,30 +265,13 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
 
 /// Check if the payload looks like a structured document by content.
 fn looks_like_structured(body: &[u8]) -> bool {
-    let head = &body[..body.len().min(512)];
-
-    // XML: starts with `<?xml` or `<`
-    if head.starts_with(b"<?xml") || head.starts_with(b"<") {
-        return true;
-    }
-
-    // JSON: starts with `{` or `[`
-    if head.starts_with(b"{") || head.starts_with(b"[") {
-        return true;
-    }
-
-    // HL7: starts with `MSH`
-    if head.starts_with(b"MSH") {
-        return true;
-    }
-
-    // Text: mostly printable ASCII
-    let printable_ratio = head
-        .iter()
-        .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t')
-        .count() as f64
-        / head.len().max(1) as f64;
-    printable_ratio > 0.9
+    // R6: the shared sniffer decides — the private copy here was the third
+    // variant (512-byte window, no whitespace trim, `MSH` without the
+    // field separator).
+    !matches!(
+        crate::pipeline::parser::sniff_structured_kind(body),
+        crate::pipeline::parser::Format::Unknown
+    )
 }
 
 /// Check if a binary type is allowed by the configuration.

@@ -547,6 +547,10 @@ pub fn start_with_shutdown(
                                 .await
                                 .is_err()
                             {
+                                // R12: a cancelled send counts as failed —
+                                // the dropped future never reached its own
+                                // accounting, and the loss was silent.
+                                stats().failed.fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
                         }
