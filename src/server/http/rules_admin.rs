@@ -27,7 +27,9 @@ pub(crate) async fn rules_reload(State(state): State<AppState>) -> impl IntoResp
             tracing::error!(error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "status": "error", "message": err.to_string() })),
+                // L1: fixed message — the error detail (paths, causes) stays in
+                // the log, not the response.
+                Json(json!({ "status": "error", "message": "operation failed; see server log" })),
             )
         }
     }
@@ -52,7 +54,9 @@ pub(crate) async fn rules_rollback() -> impl IntoResponse {
             tracing::warn!(error = %err, "rule rollback failed");
             (
                 StatusCode::CONFLICT,
-                Json(json!({ "status": "error", "message": err.to_string() })),
+                // L1: fixed message — the error detail (paths, causes) stays in
+                // the log, not the response.
+                Json(json!({ "status": "error", "message": "operation failed; see server log" })),
             )
         }
     }
@@ -74,7 +78,9 @@ pub(crate) async fn rules_redo() -> impl IntoResponse {
             tracing::warn!(error = %err, "rule redo failed");
             (
                 StatusCode::CONFLICT,
-                Json(json!({ "status": "error", "message": err.to_string() })),
+                // L1: fixed message — the error detail (paths, causes) stays in
+                // the log, not the response.
+                Json(json!({ "status": "error", "message": "operation failed; see server log" })),
             )
         }
     }

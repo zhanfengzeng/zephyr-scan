@@ -88,22 +88,16 @@ pub fn from_report_with_hash(
 }
 
 /// Extract a format string from a content type.
+///
+/// M7: delegates to the ONE shared map (`parser::structured_kind_from_
+/// content_type`) — this third copy checked `xml` before `hl7`, so an
+/// `application/hl7+xml` payload scanned as HL7 while reports and SIEM
+/// events said `xml`.
 pub fn format_from_content_type(content_type: Option<&str>) -> String {
-    match content_type {
-        Some(ct) => {
-            let ct_lower = ct.to_ascii_lowercase();
-            if ct_lower.contains("xml") {
-                "xml".to_string()
-            } else if ct_lower.contains("hl7") {
-                "hl7".to_string()
-            } else if ct_lower.contains("json") {
-                "json".to_string()
-            } else {
-                "unknown".to_string()
-            }
-        }
-        None => "unknown".to_string(),
-    }
+    content_type
+        .and_then(crate::pipeline::parser::structured_kind_from_content_type)
+        .map(|f| f.as_str().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn verdict_str(verdict: crate::pipeline::Verdict) -> &'static str {

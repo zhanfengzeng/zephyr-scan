@@ -86,6 +86,11 @@ pub fn check(req: &ScanRequest, cfg: &ScanConfig) -> Result<(), Error> {
     if cfg.precheck_type_sniff {
         if let Some(declared) = &req.content_type {
             if let Some(actual) = infer::get(&req.body) {
+                // H4: media types are case-INSENSITIVE (RFC 9110 §8.3) —
+                // the un-lowercased comparison let `APPLICATION/XML` slip
+                // past the mismatch guard while `application/xml` was
+                // checked, an inverted bypass.
+                let declared = declared.to_ascii_lowercase();
                 let declared_is_text = declared.starts_with("text/")
                     || declared.contains("xml")
                     || declared.contains("json")
@@ -154,8 +159,22 @@ fn detect_format(req: &ScanRequest) -> Option<&'static str> {
         }
     }
 
-    // Fall back to content sniffing.
-    let head = &req.body[..req.body.len().min(512)];
+    // Fall back to content sniffing. H4: share the PARSER's view —
+    // leading whitespace trimmed and the same HL7 header set (MSH/FHS/BHS)
+    // — so the allowlist guard and the parser cannot disagree about what
+    // a payload is. The old copy skipped trim and only knew `MSH`.
+    let body = req.body.as_ref();
+    let head: &[u8] = {
+        let mut h = body;
+        while let Some((first, rest)) = h.split_first() {
+            if first.is_ascii_whitespace() {
+                h = rest;
+            } else {
+                break;
+            }
+        }
+        &h[..h.len().min(1024)]
+    };
 
     // XML: starts with `<?xml` or `<`.
     if head.starts_with(b"<?xml") || head.starts_with(b"<") {
@@ -167,8 +186,8 @@ fn detect_format(req: &ScanRequest) -> Option<&'static str> {
         return Some("json");
     }
 
-    // HL7: starts with `MSH`.
-    if head.starts_with(b"MSH") {
+    // HL7: message/file/batch header segments (same set the parser uses).
+    if head.starts_with(b"MSH") || head.starts_with(b"FHS") || head.starts_with(b"BHS") {
         return Some("hl7");
     }
 
@@ -200,6 +219,76 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // ── development-stage-findings H4 ────────────────────────────────────
+
+    /// Negative (H4): an UPPERCASE declared text type over a ZIP payload is
+    /// rejected — media types are case-insensitive and the un-lowercased
+    /// comparison used to wave `APPLICATION/XML` through.
+    #[test]
+    fn uppercase_declared_text_type_is_checked() {
+        let cfg = ScanConfig {
+            precheck_type_sniff: true,
+            ..ScanConfig::default()
+        };
+        let req = crate::pipeline::ScanRequest::new(
+            crate::pipeline::Source::Http,
+            Some("APPLICATION/XML".to_string()),
+            bytes::Bytes::from_static(b"PK\x03\x04-rest-of-a-zip"),
+        );
+        let res = check(&req, &cfg);
+        assert!(
+            res.is_err(),
+            "uppercase text type over a binary payload must be rejected, got {res:?}"
+        );
+    }
+
+    /// Positive (H4): the lowercase twin behaves identically (it always
+    /// did — this pins that the fix did not break the checked path).
+    #[test]
+    fn lowercase_declared_text_type_is_checked() {
+        let cfg = ScanConfig {
+            precheck_type_sniff: true,
+            ..ScanConfig::default()
+        };
+        let req = crate::pipeline::ScanRequest::new(
+            crate::pipeline::Source::Http,
+            Some("application/xml".to_string()),
+            bytes::Bytes::from_static(b"PK\x03\x04-rest-of-a-zip"),
+        );
+        assert!(check(&req, &cfg).is_err());
+    }
+
+    /// Boundary (H4): leading whitespace no longer hides the sniffed kind —
+    /// `  <a/>` classifies as xml for the allowlist, same as the parser.
+    #[test]
+    fn leading_whitespace_does_not_hide_kind() {
+        let cfg = ScanConfig {
+            precheck_allowed_types: vec!["json".to_string()],
+            ..ScanConfig::default()
+        };
+        // Pre-allowlist check: the sniffed kind must be xml (not None).
+        let req = crate::pipeline::ScanRequest::new(
+            crate::pipeline::Source::Http,
+            None,
+            bytes::Bytes::from_static(b"  <a/>"),
+        );
+        assert_eq!(detect_format(&req), Some("xml"));
+        // And the allowlist therefore REJECTS it (xml not in [json]).
+        assert!(check(&req, &cfg).is_err());
+    }
+
+    /// Positive (H4): the HL7 header set matches the parser (FHS batch
+    /// headers classify as hl7).
+    #[test]
+    fn fhs_header_classifies_as_hl7() {
+        let req = crate::pipeline::ScanRequest::new(
+            crate::pipeline::Source::Http,
+            None,
+            bytes::Bytes::from_static(b"FHS|..."),
+        );
+        assert_eq!(detect_format(&req), Some("hl7"));
+    }
+
     use super::*;
     use crate::pipeline::Source;
     use bytes::Bytes;

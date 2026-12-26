@@ -265,6 +265,9 @@ security-relevant ones additionally in [SECURITY.md](SECURITY.md).
    Inbound HTTP TLS/mTLS is supported; certificate hot-reload and
    OCSP/CRL revocation checks are not.
 2. **PDF and OLE/VBA analysis is heuristic-first** (lossy string views plus
+3. **Archive budgets charge on actual decompressed bytes**, not
+   archive-declared sizes — a forged size header cannot pre-block a payload
+   (three guard layers still bound bombs; see the architecture notes).
    targeted decompression), not a full object-graph parse.
 3. **The L2 model is trained on a synthetic corpus** — the measured 99.7%
    is generalization across generated variants, not a field-tested rate

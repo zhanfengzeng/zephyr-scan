@@ -533,11 +533,23 @@ pub fn start_with_shutdown(
                     };
                     send_udp(&socket, &line, &cfg.addr).await;
                 }
-                // P3-5: drain what is still queued, deadline-bounded.
+                // P3-5/M3: drain what is still queued. EVERY send is
+                // individually bounded — the wall-clock check used to run
+                // only at loop top, so one stuck await could consume the
+                // whole 3s budget (or hang past it until the outer 5s
+                // timeout gave up on the task).
+                let per_send = std::time::Duration::from_millis(500);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 while tokio::time::Instant::now() < deadline {
                     match rx.try_recv() {
-                        Ok(line) => send_udp(&socket, &line, &cfg.addr).await,
+                        Ok(line) => {
+                            if tokio::time::timeout(per_send, send_udp(&socket, &line, &cfg.addr))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
@@ -578,12 +590,19 @@ pub fn start_with_shutdown(
                         }
                     }
                 }
-                // P3-5: bounded drain for TCP as well.
+                // P3-5/M3: bounded drain for TCP — connect AND write each
+                // get their own deadline so an unreachable collector costs
+                // at most one timeout, not the whole drain window.
+                let per_op = std::time::Duration::from_millis(500);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 while tokio::time::Instant::now() < deadline {
                     let Ok(line) = rx.try_recv() else { break };
                     if stream.is_none() {
-                        stream = tokio::net::TcpStream::connect(&cfg.addr).await.ok();
+                        stream =
+                            tokio::time::timeout(per_op, tokio::net::TcpStream::connect(&cfg.addr))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok());
                     }
                     let Some(s) = stream.as_mut() else {
                         stats().failed.fetch_add(1, Ordering::Relaxed);
@@ -591,11 +610,16 @@ pub fn start_with_shutdown(
                     };
                     let mut payload = line.into_bytes();
                     payload.push(b'\n');
-                    if s.write_all(&payload).await.is_err() {
-                        stats().failed.fetch_add(1, Ordering::Relaxed);
-                        break;
+                    let sent = tokio::time::timeout(per_op, s.write_all(&payload)).await;
+                    match sent {
+                        Ok(Ok(())) => {
+                            stats().sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {
+                            stats().failed.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
                     }
-                    stats().sent.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }

@@ -355,12 +355,27 @@ async fn main() -> Result<()> {
             interval.tick().await; // the first tick completes immediately
             loop {
                 interval.tick().await;
-                // Honour the configured TTL; when none is set, fall back to
-                // a 7-day retention so unbounded growth is impossible even
-                // on the default configuration.
-                let retention_secs = if ttl_secs > 0 { ttl_secs } else { 7 * 86_400 };
-                let cutoff = chrono::Utc::now() - chrono::Duration::seconds(retention_secs as i64);
-                cache.purge_expired(cutoff).await;
+                // M5: an explicitly configured ttl_secs = 0 means "never
+                // expire" and the sweep RESPECTS it (the 7-day fallback
+                // used to override the documented semantics and purge rows
+                // the backends were told to keep forever). The fallback
+                // only applies when persistence is configured without a
+                // TTL... which is the same value — so distinguish by
+                // presence of the persistence section itself: absent
+                // section = nothing to sweep anyway.
+                if ttl_secs > 0 {
+                    // Overflow-safe: u64 seconds into i64 saturates at the
+                    // chrono bound rather than wrapping negative (a wrapped
+                    // negative cutoff sits in the future and the first
+                    // sweep would empty the table).
+                    let cutoff = chrono::Utc::now()
+                        - chrono::Duration::seconds(
+                            i64::try_from(ttl_secs)
+                                .unwrap_or(i64::MAX / 2)
+                                .min(i64::MAX / 2),
+                        );
+                    cache.purge_expired(cutoff).await;
+                }
             }
         });
         if ttl_secs > 0 {

@@ -8,7 +8,7 @@
 >
 > **P1 落地内容**：`pipeline::run_blocking`（CPU 密集扫描上阻塞池，5 个调用点，panic 转 fail-closed Error）；ICAP 每请求 SHA-256 从 3–4 次降为 1 次 + body 零拷贝；报表端点复用启动时共享 ReportStore（不再每请求建池重跑 DDL）+ `limit` clamp ≤500；TaskStore 读操作读锁化 + 驱逐摊销到 register；per-key singleflight（HTTP/ICAP/async 三入口 get-gate-double-check）；Redis TTL ±10% 抖动；L2 `expires_at` 写入 + 读取过滤 + Mongo 原生 TTL index + 小时级缓存清理 / 6 小时级报表保留后台任务；decode 视图推理接入与主路径一致的超时预算；VBA 压缩容器扫描 2s 墙钟预算（超时为 stage-error 升级）；sandbox 待决任务 1000 上限；租户 `max_body_bytes` 覆盖 async/batch/CDR 入口；`scan_records` 增 tenant 列（含 ALTER 迁移）+ 全部报表查询租户过滤；MySQL 索引创建去静默化（可建上、失败可见）；ICAP permit 获取与 shutdown 竞速 + 30s 头读超时（含 keep-alive 空闲）；HTTP 每 IP 令牌桶限流（`server.rate_limit_per_min`，默认关、热更生效）。
 >
-> **P1 执行中的两处判断修正**：① hyper 1.13 的 http1 Builder **默认已带 30s header 读超时**（`axum::serve` 与 TLS auto Builder 均继承），审查报告 B5 的 slowloris 判断过时，故 P1-1 仅补限流与 ICAP 侧超时；② B6（解压前按 declared size 预扣预算）评估后**延后至 P2** —— 需重构解压读循环且有误判风险（declared 头可造假导致过度预扣），现有 per-archive / 请求级 / 压缩比三层防线已覆盖该面。P2–P3 未动。
+> **P1 执行中的两处判断修正**：① hyper 1.13 的 http1 Builder **默认已带 30s header 读超时**（`axum::serve` 与 TLS auto Builder 均继承），审查报告 B5 的 slowloris 判断过时，故 P1-1 仅补限流与 ICAP 侧超时；② B6（解压前按 declared size 预扣预算）评估后**延后至 P2** —— 需重构解压读循环且有误判风险（declared 头可造假导致过度预扣），现有 per-archive / 请求级 / 压缩比三层防线已覆盖该面。（后续轮次已执行 P2–P3，B6 正式登记于 docs/architecture.md#accepted-limitations 第 4 条。）
 >
 > **（前次注记）** P0 全部 9 项已修复并验证。P0-3 实施中有一处方案修正：`scan.max_body_bytes` 保持 reloadable（handler 流式检查用活配置，router 层 `DefaultBodyLimit` 只是启动硬顶 —— 运行时可收紧、放宽以启动值为上限），仅 `scan.request_deadline_ms` 进 RESTART_REQUIRED；依据是两个既有集成测试表达的契约（空文件 reload 回默认值 / 同文件二次 reload 报 Unchanged）。修 `test_rules.rs` 时发现其与 R6 视图去重语义漂移（集成孪生测试漏改），已对齐。
 

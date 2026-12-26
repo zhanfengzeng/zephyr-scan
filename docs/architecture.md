@@ -955,5 +955,15 @@ deliberately rather than rediscovered:
    an external service — a decision an operator should make explicitly, not
    one CDR should make implicitly.
 3. **ICAP tenant identity (carried from R8)**: ICAP connections attribute to
+
+4. **Decompression pre-charge by declared size (B6, reviewed 2026-12-26)**:
+   the unpack layer does NOT pre-charge its budgets from archive-declared
+   entry sizes before reading. Charging happens on bytes actually
+   decompressed, bounded by three layers: per-archive
+   `binary_unpack_max_total_bytes`, the request-level `ScanBudget`, and the
+   uniform compression-ratio guard. Pre-charging was evaluated and
+   rejected: declared headers are attacker-controlled, and a forged size
+   would amplify a parse artefact into a false block — the opposite of the
+   fail-closed intent.
    the default tenant; per-connection tenant identity needs an authenticated
    mapping the protocol does not carry natively.

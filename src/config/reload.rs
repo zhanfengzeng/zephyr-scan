@@ -70,7 +70,21 @@ const RESTART_REQUIRED: &[&str] = &[
     "server.max_concurrency",
     "server.shutdown_drain_delay_ms",
     "server.shutdown_grace_ms",
-    "server.readiness_require_rules",
+    // (server.readiness_require_rules moved to FIELD_RELOADABLE — /ready
+    // reads it per request; the old "listener resolves it at startup"
+    // reason described a frozen field that was actually live. H3.)
+    // H3: routes are registered at router build time — reloading this
+    // reported Applied while the /api/v1/report/* endpoints stayed 404.
+    "report.api_enabled",
+    // H3: the export channel and its queue are constructed once, at
+    // startup; enabling siem on reload left the sender uninstalled while
+    // the log said Applied.
+    "siem.enabled",
+    "siem.queue_capacity",
+    // M1: consumed by tasks constructed at startup; a reloaded value would
+    // sit in Settings with no reader.
+    "rules_dist.*",
+    "model_dist.*",
     // P0-3: the request-deadline wrapper is fixed when the router is built.
     // (`scan.max_body_bytes` stays reloadable by design: the scan handlers
     // enforce it from the live settings while streaming — the router-level
@@ -112,8 +126,24 @@ const RESTART_REASONS: &[(&str, &str)] = &[
         "the drain sequence is armed at startup",
     ),
     (
-        "server.readiness_require_rules",
-        "readiness gating is resolved by the listener at startup",
+        "report.api_enabled",
+        "report routes are registered when the router is built",
+    ),
+    (
+        "siem.enabled",
+        "the export channel and its sender are installed once, at startup",
+    ),
+    (
+        "siem.queue_capacity",
+        "the bounded export queue is constructed once, at startup",
+    ),
+    (
+        "rules_dist.*",
+        "the distribution task is constructed once, at startup",
+    ),
+    (
+        "model_dist.*",
+        "the model-distribution task is constructed once, at startup",
     ),
     (
         "scan.request_deadline_ms",
@@ -209,26 +239,96 @@ fn section_changed(a: &Settings, b: &Settings, section: &'static str) -> bool {
             _ => true,
         }
     }
+
+    /// Section diff that IGNORES the named keys — the frozen fields of a
+    /// partially-live section (H3): a change to only those keys must
+    /// report as restart-required, never also as a live section change.
+    fn diff_excluding<T: serde::Serialize>(x: &T, y: &T, skip: &[&str]) -> bool {
+        let (Ok(mut a), Ok(mut b)) = (serde_json::to_value(x), serde_json::to_value(y)) else {
+            return true;
+        };
+        if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object_mut()) {
+            for k in skip {
+                a.remove(*k);
+                b.remove(*k);
+            }
+        }
+        a != b
+    }
     match section {
-        "scan" => diff(&a.scan, &b.scan),
+        // H3/P0-3: request_deadline_ms is frozen in middleware; only the
+        // live fields of the section flip it to "changed".
+        "scan" => diff_excluding(&a.scan, &b.scan, &["request_deadline_ms"]),
         "llm" => diff(&a.llm, &b.llm),
-        "sandbox" => diff(&a.sandbox, &b.sandbox),
+        // H3: sandbox.endpoint is startup-frozen (client built once).
+        "sandbox" => diff_excluding(&a.sandbox, &b.sandbox, &["endpoint"]),
         "cdr" => diff(&a.cdr, &b.cdr),
         "acl" => diff(&a.acl, &b.acl),
         "rbac" => diff(&a.rbac, &b.rbac),
         "tenancy" => diff(&a.tenancy, &b.tenancy),
-        "siem" => diff(&a.siem, &b.siem),
-        "slo" => diff(&a.slo, &b.slo),
-        "report" => diff(&a.report, &b.report),
-        "cache" => diff(&a.cache, &b.cache),
+        // H3-4: siem.enabled / queue_capacity are startup-frozen (the
+        // channel installs once) — a change to only those reports as
+        // restart-required, not as a live section change.
+        "siem" => diff_excluding(
+            &a.siem,
+            &b.siem,
+            &["enabled", "queue_capacity", "addr", "transport", "format"],
+        ),
+        // H3: slo.window is startup-frozen (the sliding window is built once).
+        "slo" => diff_excluding(&a.slo, &b.slo, &["window"]),
+        // H3-3: report.api_enabled is startup-frozen (routes register at
+        // build time) — only the live fields flip this section.
+        "report" => diff_excluding(&a.report, &b.report, &["api_enabled"]),
+        // H3: cache.enabled / redis / persistence are startup-frozen
+        // (connections are made once); key_prefix is the live knob.
+        "cache" => diff_excluding(&a.cache, &b.cache, &["enabled", "redis", "persistence"]),
+        // M1: read live per request by the async/batch endpoints.
         _ => false,
     }
 }
 
 /// The reloadable sections, in the order they are reported.
 const RELOADABLE_SECTIONS: &[&str] = &[
-    "scan", "llm", "sandbox", "cdr", "acl", "rbac", "tenancy", "siem", "slo", "report", "cache",
+    "scan",
+    "llm",
+    "sandbox",
+    "cdr",
+    "acl",
+    "rbac",
+    "tenancy",
+    "siem",
+    "slo",
+    "report",
+    "cache",
+    // H3/M1: the async/batch endpoints read these live per request; the
+    // section used to be in NO table, so an edit alone reported Unchanged
+    // (never applied) while an edit alongside a scan change DID apply —
+    // the outcome depended on what else was in the same file.
+    "async_tasks",
 ];
+
+/// Individual FIELDS inside otherwise-frozen sections that ARE live (H3).
+/// Reported by exact key so an operator sees which field took effect.
+const FIELD_RELOADABLE: &[&str] = &[
+    // Read from the live settings on every request by the rate limiter —
+    // but the rest of `server` is startup-frozen, so the section cannot be
+    // listed wholesale.
+    "server.rate_limit_per_min",
+    // /ready consults this per request (misc_api); it was wrongly parked in
+    // RESTART_REQUIRED with a "listener resolves it" reason that no longer
+    // matches the code.
+    "server.readiness_require_rules",
+];
+
+fn field_reloadable_changed(a: &Settings, b: &Settings, name: &str) -> bool {
+    match name {
+        "server.rate_limit_per_min" => a.server.rate_limit_per_min != b.server.rate_limit_per_min,
+        "server.readiness_require_rules" => {
+            a.server.readiness_require_rules != b.server.readiness_require_rules
+        }
+        _ => false,
+    }
+}
 
 /// Whether one restart-required setting differs between two configurations.
 ///
@@ -251,16 +351,25 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
             a.server.shutdown_drain_delay_ms != b.server.shutdown_drain_delay_ms
         }
         "server.shutdown_grace_ms" => a.server.shutdown_grace_ms != b.server.shutdown_grace_ms,
-        "server.readiness_require_rules" => {
-            a.server.readiness_require_rules != b.server.readiness_require_rules
-        }
         "scan.request_deadline_ms" => a.scan.request_deadline_ms != b.scan.request_deadline_ms,
+        "report.api_enabled" => a.report.api_enabled != b.report.api_enabled,
+        "siem.enabled" => a.siem.enabled != b.siem.enabled,
+        "siem.queue_capacity" => a.siem.queue_capacity != b.siem.queue_capacity,
+        "rules_dist.*" => diff(&a.rules_dist, &b.rules_dist),
+        "model_dist.*" => diff(&a.model_dist, &b.model_dist),
+        "reload.*" => diff(&a.reload, &b.reload),
         "tls.*" => diff(&a.tls, &b.tls),
         "logging.*" => diff(&a.logging, &b.logging),
         "cache.enabled" => a.cache.enabled != b.cache.enabled,
         "cache.redis.*" => diff(&a.cache.redis, &b.cache.redis),
         "cache.persistence.*" => diff(&a.cache.persistence, &b.cache.persistence),
-        "reload.*" => diff(&a.reload, &b.reload),
+        // H3-3: api_enabled is startup-frozen (routes) — a change to it
+        // must report ONLY as restart-required, not also flip the whole
+        // live section to "changed".
+        "report" => {
+            a.report.enabled != b.report.enabled
+                || a.report.retention_days != b.report.retention_days
+        }
         "siem.addr" => a.siem.addr != b.siem.addr,
         "siem.transport" => a.siem.transport != b.siem.transport,
         "siem.format" => a.siem.format != b.siem.format,
@@ -284,11 +393,20 @@ fn restart_setting_changed(a: &Settings, b: &Settings, name: &str) -> bool {
 /// so adding a setting to one without the other is a test failure rather than a
 /// silently dropped edit.
 pub fn plan(current: &Settings, candidate: &Settings) -> ReloadOutcome {
-    let changed: Vec<&'static str> = RELOADABLE_SECTIONS
+    let mut changed: Vec<&'static str> = RELOADABLE_SECTIONS
         .iter()
         .copied()
         .filter(|s| section_changed(current, candidate, s))
         .collect();
+    // H3: live fields frozen sections — reported by exact key so the log
+    // names what actually took effect.
+    changed.extend(
+        FIELD_RELOADABLE
+            .iter()
+            .copied()
+            .filter(|name| field_reloadable_changed(current, candidate, name)),
+    );
+    let changed = changed;
 
     // Settings that need a restart. Driven by the declared list rather than a
     // parallel chain of comparisons, so "what cannot be reloaded" is stated
@@ -438,7 +556,12 @@ pub fn attempt(config_path: Option<&Path>, current: &Settings) -> (Settings, Rel
 /// start reporting the new address and every subsequent reload would compare
 /// against a value the process is not actually using.
 pub fn merge(current: &Settings, mut candidate: Settings) -> Settings {
+    // H3: two live fields survive the server-section rollback.
+    let live_rate_limit = candidate.server.rate_limit_per_min;
+    let live_readiness = candidate.server.readiness_require_rules;
     candidate.server = current.server.clone();
+    candidate.server.rate_limit_per_min = live_rate_limit;
+    candidate.server.readiness_require_rules = live_readiness;
     // The request-deadline middleware is built once at startup; carrying a
     // reloaded value into the live settings would make /api/v1/status
     // report a deadline the process is not enforcing (P0-3). The body
@@ -458,6 +581,15 @@ pub fn merge(current: &Settings, mut candidate: Settings) -> Settings {
     candidate.siem.addr = current.siem.addr.clone();
     candidate.siem.transport = current.siem.transport;
     candidate.siem.format = current.siem.format;
+    // H3: the channel itself is startup-frozen; keep the running truth so
+    // status cannot claim an export that is not wired.
+    candidate.siem.enabled = current.siem.enabled;
+    candidate.siem.queue_capacity = current.siem.queue_capacity;
+    // H3: report routes are registered at startup.
+    candidate.report.api_enabled = current.report.api_enabled;
+    // M1: distribution tasks are constructed at startup.
+    candidate.rules_dist = current.rules_dist.clone();
+    candidate.model_dist = current.model_dist.clone();
     candidate.sandbox.endpoint = current.sandbox.endpoint.clone();
     candidate.slo.window = current.slo.window;
     candidate
@@ -1178,6 +1310,13 @@ mod tests {
                         !candidate.server.readiness_require_rules
                 }
                 "scan.request_deadline_ms" => candidate.scan.request_deadline_ms += 1,
+                "report.api_enabled" => {
+                    candidate.report.api_enabled = !candidate.report.api_enabled
+                }
+                "siem.enabled" => candidate.siem.enabled = !candidate.siem.enabled,
+                "siem.queue_capacity" => candidate.siem.queue_capacity += 1,
+                "rules_dist.*" => candidate.rules_dist.interval_secs += 1,
+                "model_dist.*" => candidate.model_dist.interval_secs += 1,
                 "tls.*" => candidate.tls.handshake_timeout_ms += 1,
                 "logging.*" => candidate.logging.level = "trace".into(),
                 "cache.enabled" => candidate.cache.enabled = !candidate.cache.enabled,
@@ -1197,10 +1336,54 @@ mod tests {
             }
 
             match plan(&current, &candidate) {
-                ReloadOutcome::Applied { ignored, .. } => assert!(
-                    ignored.iter().any(|i| i == name),
-                    "changing {name} must be reported as needing a restart, got {ignored:?}"
-                ),
+                ReloadOutcome::Applied { ignored, changed } => {
+                    // M2: EXACTLY this name is reported — a spurious extra
+                    // would mean some other comparison fires on every edit,
+                    // and a missing one means the edit is silently applied.
+                    assert_eq!(
+                        ignored,
+                        &[name.to_string()],
+                        "changing {name} must report exactly itself as restart-required"
+                    );
+                    assert!(
+                        changed.is_empty(),
+                        "changing only {name} must not claim live sections changed: {changed:?}"
+                    );
+                    // And the freeze must hold through merge for the
+                    // exact-name entries (wildcards freeze whole sections
+                    // already covered by merge_restores_the_startup_fixed_-
+                    // fields).
+                    let merged = merge(&current, candidate);
+                    let still_current = match *name {
+                        "server.http_addr" => merged.server.http_addr == current.server.http_addr,
+                        "server.icap_addr" => merged.server.icap_addr == current.server.icap_addr,
+                        "server.max_concurrency" => {
+                            merged.server.max_concurrency == current.server.max_concurrency
+                        }
+                        "server.shutdown_drain_delay_ms" => {
+                            merged.server.shutdown_drain_delay_ms
+                                == current.server.shutdown_drain_delay_ms
+                        }
+                        "server.shutdown_grace_ms" => {
+                            merged.server.shutdown_grace_ms == current.server.shutdown_grace_ms
+                        }
+                        "scan.request_deadline_ms" => {
+                            merged.scan.request_deadline_ms == current.scan.request_deadline_ms
+                        }
+                        "report.api_enabled" => {
+                            merged.report.api_enabled == current.report.api_enabled
+                        }
+                        "siem.enabled" => merged.siem.enabled == current.siem.enabled,
+                        "siem.queue_capacity" => {
+                            merged.siem.queue_capacity == current.siem.queue_capacity
+                        }
+                        _ => true, // wildcard sections: checked elsewhere
+                    };
+                    assert!(
+                        still_current,
+                        "merge must keep the running value for restart-required {name}"
+                    );
+                }
                 other => panic!("changing {name} produced {other:?}, expected it to be reported"),
             }
         }

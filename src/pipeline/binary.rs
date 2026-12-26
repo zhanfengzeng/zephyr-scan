@@ -229,12 +229,28 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
         return DetectionResult::Binary(BinaryType::Pdf);
     }
 
-    // 5. Fall back to content-type header.
+    // 5. Structured DECLARATION from the header — safe before the content
+    //    sniff: the sniff would say Structured too, this only short-circuits
+    //    it earlier.
     if let Some(ct) = content_type {
-        let ct_lower = ct.to_ascii_lowercase();
-        if ct_lower.contains("xml") || ct_lower.contains("json") || ct_lower.contains("hl7") {
+        if crate::pipeline::parser::structured_kind_from_content_type(ct).is_some() {
             return DetectionResult::Structured;
         }
+    }
+
+    // 6. Content BEFORE the header's binary claims (M7): `Content-Type:
+    //    application/zip` over a JSON body routes by what the bytes ARE,
+    //    not what the caller labelled them — the CDR strategy has always
+    //    documented "content-first, a caller cannot talk CDR into the wrong
+    //    sanitiser", and the detector now agrees.
+    if looks_like_structured(body) {
+        return DetectionResult::Structured;
+    }
+
+    // 7. Only now do the header's BINARY claims apply — for payloads whose
+    //    content was indeterminate.
+    if let Some(ct) = content_type {
+        let ct_lower = ct.to_ascii_lowercase();
         if ct_lower.contains("zip") {
             return DetectionResult::Binary(BinaryType::Zip);
         }
@@ -247,11 +263,6 @@ pub fn detect(body: &[u8], content_type: Option<&str>) -> DetectionResult {
         if ct_lower.contains("octet-stream") {
             return DetectionResult::Binary(BinaryType::Other);
         }
-    }
-
-    // 6. Check if it looks like a structured document.
-    if looks_like_structured(body) {
-        return DetectionResult::Structured;
     }
 
     DetectionResult::Unknown

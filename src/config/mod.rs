@@ -933,6 +933,37 @@ impl Settings {
 
     /// Reject configurations that would produce meaningless behavior.
     fn validate(&self) -> Result<()> {
+        // M4: thresholds are probabilities — an out-of-range value compiles,
+        // validates, and then silently disarms the verdict (a block
+        // threshold above 1.0 can never be reached). Tenant policies
+        // already validated this; the global config did not.
+        for (name, v) in [
+            ("scan.suspect_threshold", self.scan.suspect_threshold),
+            ("scan.block_threshold", self.scan.block_threshold),
+            ("scan.ai_threshold", self.scan.ai_threshold),
+        ] {
+            if !(0.0..=1.0).contains(&v) || v == 0.0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "{name} must be within (0.0, 1.0], got {v}"
+                )));
+            }
+        }
+        // M6: both listeners binding the same address is a deployment
+        // mistake that used to surface as a background "ICAP server exited"
+        // log while the process kept serving HTTP only.
+        if self.server.http_addr == self.server.icap_addr {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "server.http_addr and server.icap_addr must differ (both are {})",
+                self.server.icap_addr
+            )));
+        }
+        // M6: the rules hot-reload watcher defaults ON; a zero interval
+        // panics inside the spawned task and the watcher silently dies.
+        if self.scan.rules_hot_reload && self.scan.rules_reload_interval_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "scan.rules_reload_interval_secs must be > 0 when scan.rules_hot_reload is enabled"
+            )));
+        }
         if self.scan.suspect_threshold > self.scan.block_threshold {
             return Err(crate::Error::Other(anyhow::anyhow!(
                 "scan.suspect_threshold ({}) must not exceed scan.block_threshold ({})",

@@ -838,8 +838,12 @@ fn binary_text_view(body: &[u8]) -> String {
         if (0x20..0x7f).contains(&b) && b != b'\r' && b != b'\n' {
             run.push(b as char);
         } else {
+            // L2: cap the run itself — the old loop only checked the
+            // total after appending, so one giant printable span blew past
+            // the 8 KiB budget in a single push.
             if run.len() >= 5 {
-                out.push_str(&run);
+                let take = run.len().min(4096);
+                out.push_str(&run[..take]);
                 out.push(' ');
             }
             run.clear();
@@ -849,9 +853,32 @@ fn binary_text_view(body: &[u8]) -> String {
         }
     }
     if run.len() >= 5 && out.len() < 8192 {
-        out.push_str(&run);
+        let take = run.len().min(4096);
+        out.push_str(&run[..take]);
     }
     out
+}
+
+/// Finalise a deep-path report (H2): fuse, map to the tiered action, then
+/// apply the fail-closed stage-error escalation — in THAT order, on EVERY
+/// exit path. The five early returns below used to skip the escalation,
+/// so a `sandbox.submit_error` (appended after the inner run() returned)
+/// degraded to Suspicious/Monitor and the payload was delivered with zero
+/// L3 coverage in sandbox-only deployments, exactly what P0-4 was supposed
+/// to prevent.
+fn finalize_deep(
+    mut report: ScanReport,
+    cfg: &crate::config::ScanConfig,
+    started: Instant,
+) -> ScanReport {
+    let decision = verdict::decide(&mut report.findings, cfg);
+    report.verdict = decision.verdict;
+    report.score = decision.score;
+    report.action = decision.action;
+    report.shadowed = decision.shadowed;
+    escalate_stage_errors(&mut report, cfg);
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
 }
 
 /// Pipeline run with L3 LLM analysis enabled.
@@ -904,33 +931,32 @@ pub async fn run_deep(
     }
 
     if !llm_cfg.enabled {
-        let decision = verdict::decide(&mut report.findings, cfg);
-        report.verdict = decision.verdict;
-        report.score = decision.score;
-        report.action = decision.action;
-        report.shadowed = decision.shadowed;
-        report.elapsed_ms = started.elapsed().as_millis() as u64;
-        return report;
+        // Sandbox-only deployments land here on every request — the
+        // escalation inside finalize_deep is the load-bearing part (H2).
+        return finalize_deep(report, cfg, started);
     }
 
     // Re-parse to get extracted text. The fast path already parsed once,
     // but Parsed is not retained in the report.
-    let parsed = parser::parse(req).ok();
-
-    // P3-3: binaries and unknown formats used to end L3 here (`Parsed::
-    // empty` → empty text → no analysis). With the explicit opt-in, they
-    // are reduced to a printable-string view and judged like any other
-    // content. OFF by default: see llm.analyze_binary.
-    let parsed = match parsed {
-        Some(p) => p,
-        None if llm_cfg.analyze_binary => {
+    //
+    // H1: `parse` returns Ok(Parsed::empty) for binary/UNKNOWN formats —
+    // not Err — so the opt-in below must trigger on an EMPTY text view as
+    // well, or the branch is unreachable for exactly the payloads it was
+    // built for (the first cut only caught "declared structured but failed
+    // to parse" text).
+    let parsed_opt = parser::parse(req).ok();
+    let parsed =
+        if llm_cfg.analyze_binary && parsed_opt.as_ref().map_or(true, |p| p.text.is_empty()) {
             let text = binary_text_view(&req.body);
             if text.is_empty() {
-                return report;
+                return finalize_deep(report, cfg, started);
             }
-            parser::Parsed::from_text(text)
-        }
-        None => return report,
+            Some(parser::Parsed::from_text(text))
+        } else {
+            parsed_opt
+        };
+    let Some(parsed) = parsed else {
+        return finalize_deep(report, cfg, started);
     };
 
     let analyzer = match llm::LlmAnalyzer::new(llm_cfg) {
@@ -942,28 +968,15 @@ pub async fn run_deep(
                 Severity::Warn,
                 format!("LLM analyzer unavailable: {err}"),
             ));
-            let decision = verdict::decide(&mut report.findings, cfg);
-            report.verdict = decision.verdict;
-            report.score = decision.score;
-            report.action = decision.action;
-            report.shadowed = decision.shadowed;
-            report.elapsed_ms = started.elapsed().as_millis() as u64;
-            return report;
+            // llm.init_error is a stage error — this return MUST go through
+            // the escalation (H2).
+            return finalize_deep(report, cfg, started);
         }
     };
 
     report.findings.extend(analyzer.analyze(&parsed).await);
 
-    let decision = verdict::decide(&mut report.findings, cfg);
-    report.verdict = decision.verdict;
-    report.score = decision.score;
-    report.action = decision.action;
-    report.shadowed = decision.shadowed;
-    report.elapsed_ms = started.elapsed().as_millis() as u64;
-    // L3 findings were appended after the inner run() returned, so the
-    // shared escalation inside run() has not seen them — apply it here too.
-    escalate_stage_errors(&mut report, cfg);
-    report
+    finalize_deep(report, cfg, started)
 }
 
 /// Findings that mean "this stage could not finish judging" rather than
@@ -1102,7 +1115,227 @@ fn find_sub(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    // ── development-stage-findings H1/H2 ────────────────────────────────
+
     use super::*;
+    use std::sync::OnceLock;
+
+    use crate::config::ScanConfig;
+
+    /// A sandbox whose behaviour flips on demand — the GLOBAL registry is
+    /// a OnceLock (install-once), so the deep-path tests share ONE
+    /// instance and serialise on a lock, flipping `fail` per test.
+    struct FlippableSandbox {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    /// Serialises the deep-path tests (they mutate the shared global).
+    /// tokio's Mutex: the guard is HELD across the awaited run_deep call —
+    /// exactly the serialization these tests need, without the std-guard-
+    /// across-await hazard clippy flags.
+    static DEEP_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    fn deep_test_lock() -> &'static tokio::sync::Mutex<()> {
+        DEEP_TEST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[async_trait::async_trait]
+    impl sandbox::SandboxAnalyzer for FlippableSandbox {
+        async fn analyze(
+            &self,
+            _p: &[u8],
+            _f: &str,
+        ) -> crate::Result<crate::pipeline::sandbox::SandboxReport> {
+            Err(crate::Error::Other(anyhow::anyhow!(
+                "unreachable in this test"
+            )))
+        }
+        async fn submit(&self, _p: &[u8], _f: &str) -> crate::Result<String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(crate::Error::Other(anyhow::anyhow!(
+                    "sandbox down (test fixture)"
+                )))
+            } else {
+                Ok("task-test".to_string())
+            }
+        }
+        async fn status(
+            &self,
+            _t: &str,
+        ) -> crate::Result<crate::pipeline::sandbox::SandboxVerdict> {
+            Err(crate::Error::Other(anyhow::anyhow!(
+                "unreachable in this test"
+            )))
+        }
+        async fn task_state(&self, _t: &str) -> crate::Result<crate::pipeline::sandbox::TaskState> {
+            Err(crate::Error::Other(anyhow::anyhow!(
+                "unreachable in this test"
+            )))
+        }
+        async fn get_report(
+            &self,
+            _t: &str,
+        ) -> crate::Result<crate::pipeline::sandbox::SandboxReport> {
+            Err(crate::Error::Other(anyhow::anyhow!(
+                "unreachable in this test"
+            )))
+        }
+        fn backend_name(&self) -> &str {
+            "flippable-test"
+        }
+    }
+
+    /// The single flippable instance behind the global registry.
+    static FLIPPABLE: OnceLock<FlippableSandbox> = OnceLock::new();
+
+    /// Forwarding impl so a `&'static` can be installed into the Box-taking
+    /// global registry while tests keep a typed handle — no downcast.
+    #[async_trait::async_trait]
+    impl sandbox::SandboxAnalyzer for &'static FlippableSandbox {
+        async fn analyze(
+            &self,
+            p: &[u8],
+            f: &str,
+        ) -> crate::Result<crate::pipeline::sandbox::SandboxReport> {
+            (**self).analyze(p, f).await
+        }
+        async fn submit(&self, p: &[u8], f: &str) -> crate::Result<String> {
+            (**self).submit(p, f).await
+        }
+        async fn status(&self, t: &str) -> crate::Result<crate::pipeline::sandbox::SandboxVerdict> {
+            (**self).status(t).await
+        }
+        async fn task_state(&self, t: &str) -> crate::Result<crate::pipeline::sandbox::TaskState> {
+            (**self).task_state(t).await
+        }
+        async fn get_report(
+            &self,
+            t: &str,
+        ) -> crate::Result<crate::pipeline::sandbox::SandboxReport> {
+            (**self).get_report(t).await
+        }
+        fn backend_name(&self) -> &str {
+            (**self).backend_name()
+        }
+    }
+
+    /// Install (once) and return the shared flippable sandbox.
+    fn shared_sandbox() -> &'static FlippableSandbox {
+        let f = FLIPPABLE.get_or_init(|| FlippableSandbox {
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let _ = sandbox::init_global(Box::new(f));
+        f
+    }
+
+    fn deep_cfg() -> (ScanConfig, crate::config::LlmConfig, sandbox::SandboxConfig) {
+        (
+            ScanConfig::default(),               // fail_closed_on_stage_error = true
+            crate::config::LlmConfig::default(), // enabled = false
+            sandbox::SandboxConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Positive (H2): sandbox-only deployment (llm off, sandbox on) with a
+    /// failing submission must return Error/Block — every early return in
+    /// run_deep now goes through the escalation.
+    #[tokio::test]
+    async fn sandbox_submit_failure_escalates_on_deep_early_return() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, llm, sbx) = deep_cfg();
+        let req = req("<patient><name>ok</name></patient>");
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(
+            report.verdict,
+            Verdict::Error,
+            "findings: {:?}",
+            report.findings
+        );
+        assert_eq!(report.action, Action::Block);
+        assert!(report.should_block());
+    }
+
+    /// Switch (H2): the same failure with the escalation opted out stays
+    /// at the fused Suspicious/Monitor, never silently Allow.
+    #[tokio::test]
+    async fn sandbox_submit_failure_without_fail_closed_monitors() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (mut cfg, llm, sbx) = deep_cfg();
+        cfg.fail_closed_on_stage_error = false;
+        let req = req("<patient><name>ok</name></patient>");
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(report.verdict, Verdict::Suspicious);
+        assert_eq!(report.action, Action::Monitor);
+        assert!(!report.should_block());
+    }
+
+    /// Negative (H2): a clean payload with a healthy sandbox path (submit
+    /// succeeds; no LLM) stays clean — the fix must not over-block.
+    #[tokio::test]
+    async fn clean_payload_stays_clean_on_deep_path() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, llm, sbx) = deep_cfg();
+        let req = req("<patient><name>ok</name></patient>");
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        assert_eq!(report.verdict, Verdict::Clean);
+        assert_eq!(report.action, Action::Allow);
+    }
+
+    /// Positive (H1): with the opt-in ON, a BINARY payload (detects as
+    /// Unknown → parse returns Ok(empty), the exact dead path) reaches the
+    /// string-view path — observable because the view is non-empty and the
+    /// LLM is asked (a failing LLM init then escalates, proving the branch
+    /// executed past the old dead point).
+    #[tokio::test]
+    async fn analyze_binary_reaches_string_view_for_unknown_formats() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, mut llm, sbx) = deep_cfg();
+        llm.enabled = true; // enter the LLM section; init fails (no model cfg)
+        llm.analyze_binary = true;
+        // A PE payload: printable strings present, format Unknown.
+        let body = b"MZ\x00\x00strings that are long enough to matter here yes".to_vec();
+        let req = ScanRequest::new(Source::Http, None, body.into());
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        // The LLM init error (a stage error) must have escalated — which is
+        // only reachable if the binary-view branch ran (old code returned
+        // early with an empty-text no-op and a CLEAN verdict).
+        assert_eq!(
+            report.verdict,
+            Verdict::Error,
+            "expected the string-view branch to reach the LLM stage, findings: {:?}",
+            report.findings
+        );
+    }
+
+    /// Switch (H1): with the opt-in OFF (the default), the same binary
+    /// payload takes the legacy no-op path and stays clean.
+    #[tokio::test]
+    async fn analyze_binary_off_keeps_legacy_behaviour() {
+        let _guard = deep_test_lock().lock().await;
+        let sb = shared_sandbox();
+        sb.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (cfg, mut llm, sbx) = deep_cfg();
+        llm.enabled = true;
+        llm.analyze_binary = false;
+        let body = b"MZ\x00\x00binary\x01\x02payload".to_vec();
+        let req = ScanRequest::new(Source::Http, None, body.into());
+        let report = run_deep(&req, &cfg, &llm, &sbx, "test-key").await;
+        // The legacy path: Unknown formats parse to an EMPTY text, the
+        // analyzer is a no-op on empty text — verdict stays Clean, nothing
+        // was derived from the binary and nothing was sent.
+        assert_eq!(report.verdict, Verdict::Clean);
+    }
 
     fn req(body: &str) -> ScanRequest {
         ScanRequest::new(

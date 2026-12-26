@@ -115,7 +115,7 @@ pub(crate) fn openapi_spec() -> serde_json::Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "API key from acl.toml (server.api_enabled); returned 401 otherwise"
+                    "description": "API key from acl.toml (acl.api_key); returned 401 otherwise"
                 }
             },
             "schemas": {

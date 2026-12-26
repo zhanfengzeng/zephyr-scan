@@ -1,14 +1,13 @@
 //! HTTP scan API and management endpoints.
 //!
-//! | Method | Path                    | Purpose                                  |
-//! |--------|-------------------------|------------------------------------------|
-//! | GET    | `/health`               | Liveness probe                           |
-//! | GET    | `/api/v1/status`        | Engine status and loaded rule count      |
-//! | POST   | `/api/v1/scan`          | Scan a raw payload                       |
-//! | POST   | `/api/v1/rules/reload`  | Hot-reload YARA rules                    |
-//! | GET    | `/api/v1/report/summary`| Scan summary stats (requires enable)     |
-//! | GET    | `/api/v1/report/recent` | Recent scan records (requires enable)    |
-//! | GET    | `/api/v1/report/trend`  | Trend data (requires enable)             |
+//! Full route table is the `router()` below (source of truth); the
+//! families: probes (`/health`, `/ready`), metrics (`/metrics`), status
+//! (`/api/v1/status`), scan (`/api/v1/scan`), async+batch
+//! (`/api/v1/scan/async[/{id}]`, `/api/v1/scan/batch`), CDR
+//! (`/api/v1/scan/cdr`), feedback (`/api/v1/feedback`), OpenAPI
+//! (`/api/v1/openapi.json`), rules admin (`/api/v1/rules/{reload,rollback,
+//! redo}`), and the report API (`/api/v1/report/{summary,recent,trend}`,
+//! registered only when `report.api_enabled`).
 
 // The monolith split (P3-1): each endpoint family lives in its own file,
 // all sharing the module root's imports via `use super::*`. Nothing moved

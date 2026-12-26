@@ -383,14 +383,12 @@ model_path = "models/zephyrscan-v1.onnx"
 #     High detection (more FPs):  0.3 ~ 0.4
 #     Balanced:                   0.5
 #     Low FPs (may miss):         0.7 ~ 0.8
-# NOTE: the shipped model (models/zephyrscan-v1-metrics.json) selected 0.05
-# on its validation split. Installing that model without aligning this
-# threshold changes behaviour away from the measured 99.7%/0.33% — set
-# ai_threshold to the value in the model's metrics file.
-# NOTE: the shipped model (models/zephyrscan-v1.onnx) was trained and
-# calibrated with a threshold of 0.05 — see models/README.md and the
-# metrics file. 0.5 is the placeholder for an operator-supplied model.
-ai_threshold = 0.5
+# NOTE (M9): the shipped model was calibrated with a threshold of 0.05
+# (see models/zephyrscan-v1-metrics.json). This example ships 0.05 so that
+# installing the default model reproduces the published 99.7% / 0.33%
+# behaviour; operators supplying their own model must read the threshold
+# from THAT model's metrics file.
+ai_threshold = 0.05
 
 # AI fast mode
 #   Type:    Boolean

@@ -56,7 +56,9 @@ pub(crate) async fn feedback_submit(
                         StatusCode::SERVICE_UNAVAILABLE,
                         Json(json!({
                             "error": "feedback persistence is enabled but the write failed",
-                            "detail": format!("{e}"),
+                            // L1 (development-stage-findings): no internal
+                            // error detail to callers; the log has it.
+                            "detail": "feedback persistence failed",
                         })),
                     )
                         .into_response();
