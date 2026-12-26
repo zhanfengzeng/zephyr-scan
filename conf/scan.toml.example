@@ -99,6 +99,12 @@ precheck_on_error = "skip"
 #     false  — Skip L1, rely only on L2/L3
 #   Default: true
 rules_enabled = true
+# Compile the third-party `imported/` rule library (~6,000 community rules:
+# APT, crime, exploit families) alongside the curated set (V1). Incompatible
+# files are skipped individually and counted in the load log — the engine
+# always starts. OFF by default: measure the scan cost on YOUR traffic
+# before enabling (the added rules make every scan measurably slower).
+#rules_imported_enabled = false
 
 # Rules directory
 #   Type:    String (path)

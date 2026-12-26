@@ -108,6 +108,88 @@ impl RuleEngine {
         Self::from_file_list(entries)
     }
 
+    /// Curated set (strict) plus the third-party `imported/` library
+    /// compiled FAULT-TOLERANTLY, file by file (V1).
+    ///
+    /// The curated rules keep the whole-set contract: one broken file fails
+    /// the load loudly. The imported library cannot have that contract —
+    /// ~750 upstream files of varying yara-x compatibility — so each file
+    /// compiles independently and a failure is skipped with a warning and
+    /// counted in the load log. The engine always comes up.
+    pub fn from_curated_plus_imported(curated: &Path, imported: &Path) -> Result<Self> {
+        let mut curated_files = Vec::new();
+        collect_yar_files(curated, &mut curated_files)?;
+        let mut imported_files = Vec::new();
+        collect_yar_files(imported, &mut imported_files)?;
+
+        let mut compiler = yara_x::Compiler::new();
+        let mut sources = Vec::new();
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+
+        // Curated first, strict: read/compile failure aborts the load.
+        for path in &curated_files {
+            let source = Self::read_rule(path)?;
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(source.as_bytes());
+            compiler.add_source(source.as_str()).map_err(|e| {
+                Error::Other(anyhow::anyhow!("curated rule {}: {e}", path.display()))
+            })?;
+            sources.push(path.clone());
+        }
+
+        // Imported, tolerant: skip and count.
+        let mut skipped = 0usize;
+        let mut compiled = 0usize;
+        for path in &imported_files {
+            let Ok(source) = Self::read_rule(path) else {
+                skipped += 1;
+                continue;
+            };
+            match compiler.add_source(source.as_str()) {
+                Ok(_) => {
+                    hasher.update(path.to_string_lossy().as_bytes());
+                    hasher.update(source.as_bytes());
+                    sources.push(path.clone());
+                    compiled += 1;
+                }
+                Err(err) => {
+                    skipped += 1;
+                    tracing::warn!(
+                        file = %path.display(),
+                        error = %err,
+                        "imported rule file incompatible, skipped"
+                    );
+                }
+            }
+        }
+        tracing::info!(
+            curated = curated_files.len(),
+            imported_compiled = compiled,
+            imported_skipped = skipped,
+            "rule set compiled (imported library tolerant)"
+        );
+
+        let rules = compiler.build();
+        let rule_count = rules.iter().count();
+        let version = hex_lower(&hasher.finalize());
+        let version = version[..16].to_string();
+
+        Ok(Self {
+            rules,
+            scan_timeout: Some(std::time::Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS)),
+            rule_count,
+            sources,
+            version,
+        })
+    }
+
+    /// Read one rule file (shared by the strict and tolerant paths).
+    fn read_rule(path: &Path) -> Result<String> {
+        std::fs::read_to_string(path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("cannot read {}: {e}", path.display())))
+    }
+
     /// Compile exactly the given rule files — no directory walk, no
     /// surprise neighbours.
     ///
@@ -254,8 +336,9 @@ fn collect_yar_files(dir: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
 
         if path.is_dir() {
-            // Skip the "imported" directory — it contains third-party rules
-            // that may not be compatible with yara-x.
+            // Skip the "imported" directory — it joins the compile only via
+            // the explicit opt-in path (V1: from_curated_plus_imported),
+            // never through a plain recursive walk.
             if path.file_name().is_some_and(|n| n == "imported") {
                 continue;
             }
@@ -510,6 +593,22 @@ pub fn reload_global(dir: &Path, ioc_dir: &Path) -> Result<usize> {
 /// must never weaken existing protection. Returns the new rule count.
 ///
 /// The replacement engine inherits the currently configured scan timeout.
+/// Reload with the curated set plus the fault-tolerant imported library
+/// (V1) — same atomic-swap and history semantics as [`reload_global`].
+pub fn reload_curated_plus_imported(
+    curated: &Path,
+    imported: &Path,
+    ioc_dir: &Path,
+) -> Result<usize> {
+    let timeout = current_scan_timeout();
+    let new_engine =
+        RuleEngine::from_curated_plus_imported(curated, imported)?.with_scan_timeout(timeout);
+    let installed = install_global_engine(new_engine)?;
+    // Intelligence moves with the signatures, exactly as in reload_global.
+    let _ = crate::pipeline::ioc::load_global(ioc_dir);
+    Ok(installed)
+}
+
 pub fn reload_global_dirs(dirs: &[&Path], ioc_dir: &Path) -> Result<usize> {
     let timeout = current_scan_timeout();
     let new_engine = RuleEngine::from_dirs(dirs)?.with_scan_timeout(timeout);
@@ -725,6 +824,49 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V1: the fault-tolerant compile skips incompatible imported files
+    /// and still produces a working engine.
+    #[test]
+    fn curated_plus_imported_compiles_fault_tolerantly() {
+        let curated = std::path::Path::new("zephyr-scan-signatures/yara");
+        let imported = std::path::Path::new("zephyr-scan-signatures/yara/imported");
+        if !curated.exists() {
+            eprintln!("skipping: signature repo not present");
+            return;
+        }
+        let engine = RuleEngine::from_curated_plus_imported(curated, imported)
+            .expect("engine compiles with the imported library");
+        // Curated rules are always present.
+        assert!(
+            engine.rule_count() >= 20,
+            "curated rules loaded: {}",
+            engine.rule_count()
+        );
+        // The imported library contributes thousands when enabled.
+        assert!(
+            engine.rule_count() > 1000,
+            "imported library joined the compile: {} rules",
+            engine.rule_count()
+        );
+    }
+
+    /// V1: the plain recursive walk still EXCLUDES imported — the opt-in
+    /// must be the only path that pulls it in.
+    #[test]
+    fn plain_walk_excludes_imported() {
+        let dir = std::path::Path::new("zephyr-scan-signatures/yara");
+        if !dir.exists() {
+            eprintln!("skipping: signature repo not present");
+            return;
+        }
+        let engine = RuleEngine::from_dir(dir).expect("curated-only compiles");
+        assert!(
+            engine.rule_count() < 100,
+            "plain walk must not include the imported library: {} rules",
+            engine.rule_count()
+        );
+    }
 
     #[test]
     fn clean_payload_matches_nothing() {

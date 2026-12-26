@@ -278,6 +278,13 @@ pub struct ScanConfig {
     pub precheck_on_error: PrecheckErrorPolicy,
     /// Run the L1 rule engine.
     pub rules_enabled: bool,
+    /// Compile the `imported/` third-party rule library alongside the
+    /// curated rules (V1). ~6,000 community rules (APT/crime/exploit
+    /// families) at a measurable scan-cost; incompatible files are SKIPPED
+    /// individually (counted in the load log) — one broken upstream rule
+    /// can never take the engine down. Off by default: deployments opt in
+    /// after measuring the latency budget on their own traffic.
+    pub rules_imported_enabled: bool,
     /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
     pub rules_dir: PathBuf,
     /// Enable IOC (hash) matching. When on, the payload's MD5/SHA-1/SHA-256 is
@@ -509,6 +516,7 @@ impl Default for ScanConfig {
             precheck_timeout_ms: 5000,
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
+            rules_imported_enabled: false,
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
             ioc_enabled: true,
             ioc_dir: PathBuf::from("./zephyr-scan-signatures/hashes"),

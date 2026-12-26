@@ -129,7 +129,18 @@ async fn main() -> Result<()> {
     if settings.scan.rules_enabled {
         let scan_timeout =
             zephyr_scan::pipeline::rules::timeout_from_ms(settings.scan.rules_scan_timeout_ms);
-        match zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir) {
+        // V1: the imported third-party library joins under its opt-in —
+        // fault-tolerant compile, real scan cost, off by default.
+        let engine_result = if settings.scan.rules_imported_enabled {
+            let imported = settings.scan.rules_dir.join("imported");
+            zephyr_scan::pipeline::rules::RuleEngine::from_curated_plus_imported(
+                &settings.scan.rules_dir,
+                &imported,
+            )
+        } else {
+            zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir)
+        };
+        match engine_result {
             Ok(engine) => {
                 let engine = engine.with_scan_timeout(scan_timeout);
                 tracing::info!(
@@ -155,8 +166,11 @@ async fn main() -> Result<()> {
             let rules_dir = settings.scan.rules_dir.clone();
             let ioc_dir = settings.scan.ioc_dir.clone();
             let interval = settings.scan.rules_reload_interval_secs;
+            let rules_use_imported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                settings.scan.rules_imported_enabled,
+            ));
             tokio::spawn(async move {
-                rules_hot_reload_task(rules_dir, ioc_dir, interval).await;
+                rules_hot_reload_task(rules_dir, ioc_dir, interval, rules_use_imported).await;
             });
             tracing::info!(interval_secs = interval, "YARA rules hot-reload enabled");
         }
@@ -622,7 +636,12 @@ async fn main() -> Result<()> {
 ///
 /// Monitors the rules directory for changes and reloads rules when needed.
 /// On compilation failure the old engine is preserved unchanged.
-async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_secs: u64) {
+async fn rules_hot_reload_task(
+    rules_dir: PathBuf,
+    ioc_dir: PathBuf,
+    interval_secs: u64,
+    rules_use_imported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     // P3-5: the full fingerprint (count + bytes + mtime) — deletions and
     // in-place shrinks change it, where max-mtime alone never dropped.
     let mut last_fp = rules_fingerprint(&rules_dir);
@@ -637,7 +656,19 @@ async fn rules_hot_reload_task(rules_dir: PathBuf, ioc_dir: PathBuf, interval_se
                 dir = %rules_dir.display(),
                 "YARA rules changed, reloading"
             );
-            match zephyr_scan::pipeline::rules::reload_global(&rules_dir, &ioc_dir) {
+            // V1: the opt-in is read per reload attempt — flipping the
+            // flag and touching a rule file re-shapes the engine.
+            let use_imported = rules_use_imported.load(std::sync::atomic::Ordering::SeqCst);
+            let reload_result = if use_imported {
+                zephyr_scan::pipeline::rules::reload_curated_plus_imported(
+                    &rules_dir,
+                    &rules_dir.join("imported"),
+                    &ioc_dir,
+                )
+            } else {
+                zephyr_scan::pipeline::rules::reload_global(&rules_dir, &ioc_dir)
+            };
+            match reload_result {
                 Ok(count) => {
                     tracing::info!(rules = count, "YARA rules hot-reloaded");
                     last_fp = current_fp;
