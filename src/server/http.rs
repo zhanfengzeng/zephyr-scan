@@ -2604,6 +2604,11 @@ mod tests {
         settings.llm.enabled = true;
         settings.llm.endpoint = "http://127.0.0.1:9/v1/chat/completions".to_string();
         settings.llm.timeout_secs = 2;
+        // Isolate TENANT semantics from fail-closed: the dead LLM endpoint is
+        // a stage error, and the (default-on) escalation would block every
+        // scan regardless of tenant — a different contract, pinned by its
+        // own test below.
+        settings.scan.fail_closed_on_stage_error = false;
         settings
     }
 
@@ -2631,6 +2636,35 @@ mod tests {
             "tenant shadow mode must apply on the L3 path"
         );
         assert_eq!(body["shadowed"], true);
+    }
+
+    /// Positive (S0): stage-error escalation is an ENGINE FACT, not a policy
+    /// rehearsal — with L3 enabled but unreachable and the escalation on
+    /// (the default), even a shadow-mode tenant gets Error/Block. The
+    /// payload was not fully judged; shadow mode rehearses policy outcomes,
+    /// not engine outages.
+    #[tokio::test]
+    async fn stage_error_escalates_even_for_shadowed_tenant() {
+        let mut settings = tenancy_settings(true);
+        settings.llm.enabled = true;
+        settings.llm.endpoint = "http://127.0.0.1:9/v1/chat/completions".to_string();
+        settings.llm.timeout_secs = 2;
+        // fail_closed_on_stage_error stays at its default: true.
+        let res = app_with(settings)
+            .oneshot(authed_request(
+                "POST",
+                "/api/v1/scan",
+                None,
+                Some("shadowed"),
+                eicar_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["verdict"], "error", "body: {body}");
+        assert_eq!(body["action"], "block");
+        assert_eq!(body["shadowed"], false);
     }
 
     /// Negative (R1): with the deep path active, a tenant WITHOUT overrides

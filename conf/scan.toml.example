@@ -329,6 +329,19 @@ stream_early_max_bytes = 1048576
 #            large payloads or slow L3 (sandbox/LLM) paths.
 request_deadline_ms = 30000
 
+# Fail-closed escalation for stage errors and timeouts
+#   Type:    Boolean
+#   Default: true
+#   Meaning: A stage that could not finish judging (rule-engine error or
+#            timeout, inference failure, degraded LLM/sandbox call) escalates
+#            the WHOLE scan to Verdict::Error (block). This is the published
+#            contract ("never fails open"). Escalation ignores shadow_mode:
+#            an engine outage is a fact, not a policy rehearsal.
+#   false:   Stage errors stay visible Warn findings and the scan lands in
+#            Monitor — for operators with a trusted, redundant upstream.
+#            Measure with shadow_mode before choosing this.
+fail_closed_on_stage_error = true
+
 # ICAP maximum Preview size
 #   Type:    Integer
 #   Unit:    Bytes

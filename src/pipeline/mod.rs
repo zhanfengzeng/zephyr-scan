@@ -262,7 +262,26 @@ fn run_budgeted(
     path_prefix: Option<&str>,
     budget: &std::sync::Arc<ScanBudget>,
 ) -> ScanReport {
-    run_at_depth(req, cfg, depth, path_prefix, budget)
+    let mut report = run_at_depth(req, cfg, depth, path_prefix, budget);
+    escalate_stage_errors(&mut report, cfg);
+    report
+}
+
+/// Strict fail-closed escalation (S0/D1): a stage that errored or timed out
+/// did not finish judging this payload — delivering it is a policy decision,
+/// not a default. Called from BOTH run() (so sync, batch, async and the CDR
+/// re-scan inherit it) and the tail of run_deep (whose L3 findings are added
+/// after the inner run() returns). Escalation ignores shadow mode
+/// deliberately: "could not judge" is an engine fact, not a policy outcome
+/// being rehearsed. Operators who prefer Monitor can set
+/// scan.fail_closed_on_stage_error = false.
+fn escalate_stage_errors(report: &mut ScanReport, cfg: &crate::config::ScanConfig) {
+    if cfg.fail_closed_on_stage_error && report_has_stage_error(&report.findings) {
+        report.verdict = Verdict::Error;
+        report.action = Action::Block;
+        report.shadowed = false;
+        report.score = 1.0;
+    }
 }
 
 /// Core scan entry, carrying the archive recursion depth and the entry path
@@ -744,16 +763,9 @@ pub async fn run_deep(
     report.action = decision.action;
     report.shadowed = decision.shadowed;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
-
-    // D1: strict fail-closed escalation (opt-in). A stage that errored or
-    // timed out did not finish judging this payload; delivering it anyway is
-    // a policy decision, not a default. See scan.fail_closed_on_stage_error.
-    if cfg.fail_closed_on_stage_error && report_has_stage_error(&report.findings) {
-        report.verdict = Verdict::Error;
-        report.action = Action::Block;
-        report.shadowed = false;
-        report.score = 1.0;
-    }
+    // L3 findings were appended after the inner run() returned, so the
+    // shared escalation inside run() has not seen them — apply it here too.
+    escalate_stage_errors(&mut report, cfg);
     report
 }
 
@@ -761,13 +773,29 @@ pub async fn run_deep(
 /// "this payload looks malicious". Under `fail_closed_on_stage_error` these
 /// escalate the scan to `Verdict::Error`.
 fn report_has_stage_error(findings: &[Finding]) -> bool {
-    const STAGE_ERROR_RULES: [&str; 6] = [
+    // Content verdicts (ai.classifier, llm.classifier, sandbox.malicious,
+    // llm.prompt_injection_suspected) are NOT stage errors — they are the
+    // engine judging, successfully. ai.coverage_truncated is deliberately
+    // excluded too: it notes that windowed inference saw the head only, and
+    // blocking every large document by default would trade honesty for an
+    // outage; the scanned-window verdict stands and the note is visible.
+    const STAGE_ERROR_RULES: [&str; 16] = [
+        "rules.scan_error",
         "rules.scan_timeout",
         "ai.model_missing",
+        "ai.inference_error",
         "ai.inference_timeout",
         "ai.input_error",
+        "ai.output_error",
+        "ai.lock_error",
         "llm.request_error",
+        "llm.http_error",
+        "llm.parse_error",
         "llm.verdict_parse_error",
+        "llm.empty_response",
+        "llm.init_error",
+        "sandbox.timeout",
+        "sandbox.error",
     ];
     findings
         .iter()
@@ -1000,12 +1028,15 @@ mod tests {
 
     // ── R5: fail-closed escalation (D1) ─────────────────────────────────
 
-    /// Switch (D1): with the escalation off (the default), a stage-timeout
-    /// finding lands in Monitor, not Error — existing behaviour preserved.
+    /// Switch (S0): escalation is ON by default — the README contract. With
+    /// it explicitly OFF, a stage-timeout finding is visible but lands in
+    /// Monitor: the operator opted into delivering-through-degradation.
     #[test]
-    fn stage_error_stays_monitor_when_escalation_off() {
-        let cfg = crate::config::ScanConfig::default();
-        assert!(!cfg.fail_closed_on_stage_error);
+    fn stage_error_defaults_to_escalation_and_can_be_disabled() {
+        assert!(
+            crate::config::ScanConfig::default().fail_closed_on_stage_error,
+            "the published contract is fail-closed by default"
+        );
         let findings = vec![Finding::new(
             Engine::Rule,
             "rules.scan_timeout",
@@ -1014,13 +1045,14 @@ mod tests {
         )];
         assert!(!report_has_stage_error(&[]));
         assert!(report_has_stage_error(&findings));
-        // The verdict path itself is exercised by the escalation test below;
-        // here the predicate and the default are the contract.
     }
 
-    /// Positive (D1): with the escalation on, a rules timeout escalates the
-    /// whole scan to Error/Block — the engine could not finish judging, so
-    /// the payload is not delivered.
+    /// Positive (S0): with the escalation on (the default), a stage error
+    /// escalates the whole scan to Error/Block — the engine could not finish
+    /// judging, so the payload is not delivered. The escalation now lives in
+    /// run() itself, so the SYNCHRONOUS path (this test) exercises it too;
+    /// previously only run_deep escalated, leaving sync/batch/async/CDR
+    /// releasing degraded payloads.
     #[test]
     fn stage_error_escalates_to_block_when_enabled() {
         let cfg = crate::config::ScanConfig {
@@ -1043,17 +1075,28 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Clean);
     }
 
-    /// Positive (D1): every degradation finding named in the predicate is
-    /// recognised; an ordinary warn finding is not.
+    /// Positive (S0): every degradation finding named in the predicate is
+    /// recognised; an ordinary warn finding and the content-verdict ids are
+    /// not (A1 closed the missed-id list).
     #[test]
     fn stage_error_predicate_knows_its_rules() {
         for id in [
+            "rules.scan_error",
             "rules.scan_timeout",
             "ai.model_missing",
+            "ai.inference_error",
             "ai.inference_timeout",
             "ai.input_error",
+            "ai.output_error",
+            "ai.lock_error",
             "llm.request_error",
+            "llm.http_error",
+            "llm.parse_error",
             "llm.verdict_parse_error",
+            "llm.empty_response",
+            "llm.init_error",
+            "sandbox.timeout",
+            "sandbox.error",
         ] {
             let findings = vec![Finding::new(Engine::Rule, id, Severity::Warn, "x")];
             assert!(report_has_stage_error(&findings), "{id} must escalate");

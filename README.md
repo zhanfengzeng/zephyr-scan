@@ -17,14 +17,14 @@ Layered threat detection for structured documents and binaries — served over I
 
 ## 🤔 Why ZephyrScan
 
-Gateways are where untrusted content enters your network — email, web downloads, API uploads, integration traffic. Most scanners built for this job are signature-only engines from the 2000s: slow, blind to document-structure attacks, and bolted onto proxies with glue code.
+Gateways are where untrusted content enters your network — email, web downloads, API uploads, integration traffic. Open-source options for that seat are thin: ICAP-capable scanners are mostly commercial, and signature-only tools see documents as opaque bytes, blind to entity attacks and injection carried in the structure itself.
 
 ZephyrScan is a modern alternative, built for the gateway from the ground up:
 
 - **Speaks your protocols** — native ICAP (RFC 3507) and HTTP, no proxy software required
 - **Understands documents** — parses XML, HL7, and JSON to catch injection, entity attacks, and structural abuse that byte-matching misses
 - **Understands binaries too** — PE/ELF structure, archives, Office macros, PDF threats
-- **Never fails open** — errors, timeouts, and uncertainty all block, including at the TLS layer: a configured certificate that will not load stops the process instead of serving plaintext
+- **Never fails open** — a stage that errors or times out escalates the scan to `Error`/block (on by default; `scan.fail_closed_on_stage_error = false` degrades to a visible warn for operators with a trusted upstream), and a configured TLS certificate that will not load stops the process instead of serving plaintext
 - **Can clean, not just block** — optional CDR rebuilds a document without its active content, and only delivers it once a full re-scan proves it clean
 
 ## ✨ Highlights
@@ -32,9 +32,9 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🧬 Layered detection** — YARA rules, structural heuristics, ONNX inference, LLM analysis, optional sandbox
 - **🔌 Gateway native** — ICAP + HTTP, streaming scan with early verdict
 - **📦 Binary aware** — PE/ELF heuristics, recursive archive unpacking (ZIP/TAR/GZIP/7z), VBA macros, PDF threats
-- **🛡️ Fail-closed** — anything not explicitly clean is blocked
+- **🛡️ Fail-closed** — stage errors and timeouts block by default; degraded verdicts are visible findings, never silence
 - **🧼 Disarm and reconstruct (CDR)** — strip scripts, macros, XXE and PDF actions, then deliver the rebuilt copy only if it re-scans clean
-- **⚡ Fast and light** — 10 MB scanned in under 100 ms, ~22 MB RSS, single binary
+- **⚡ Fast and light** — 10 MB scanned in ~190 ms end-to-end (p50, full detector stack), single binary
 - **🔥 Hot-reload** — update YARA rules at runtime without restarting; optionally distributed to every node as a signed bundle
 - **📡 SIEM native** — CEF, LEEF and RFC 5424 Syslog export over UDP/TCP, on a bounded queue so a dead collector can never stall a scan
 - **📈 SLO alerting** — p99 latency, error-rate and block-rate objectives with cooldown and no cold-start paging
@@ -56,7 +56,8 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 
 L1 + L1.5 on by default. L2 ships a reproducible training recipe
 (`scripts/build_dataset.py` → `scripts/train_model.py`; measured 99.7% detection /
-0.22% FP on a held-out synthetic corpus — see [models/README.md](models/README.md))
+0.33% FP on a held-out synthetic corpus — see [models/README.md](models/README.md)
+for the exact configuration, corpus size and reproduction commands)
 and is enabled by pointing `scan.model_path` at the trained artifact. L3 layers
 are optional.
 

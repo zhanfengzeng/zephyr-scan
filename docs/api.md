@@ -101,6 +101,15 @@ Scan a raw payload.
 
 **Response** — always `200` when scanning completes, even for blocking verdicts. Callers inspect the `verdict` field. Transport-layer failures use 4xx/5xx.
 
+**Stage errors**: a stage that could not finish judging (rule-engine error or
+timeout, inference failure, degraded LLM/sandbox call) escalates the whole
+scan to `verdict: "error"` with `action: "block"` — on by default
+(`scan.fail_closed_on_stage_error`, see `conf/scan.toml.example`). With the
+switch off, stage errors remain visible `warn` findings and the scan lands in
+`monitor`. The escalation applies to every channel (sync, async, batch, CDR
+re-scan) and ignores shadow mode: an engine outage is a fact, not a policy
+rehearsal.
+
 ```json
 {
   "id": "18f3a1c0b2d4e5f6-1",

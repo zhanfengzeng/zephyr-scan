@@ -388,16 +388,16 @@ pub struct ScanConfig {
     /// archive level and decode view. Per-layer budgets compound otherwise;
     /// this is the ceiling that actually bounds a bomb.
     pub max_request_bytes: usize,
-    /// Fail-closed escalation for stage errors and timeouts (D1).
+    /// Fail-closed escalation for stage errors and timeouts (S0/D1).
     ///
-    /// Off by default (compatibility): a `rules.scan_timeout`,
-    /// `ai.inference_timeout`, `ai.model_missing` or `llm.*` degradation
-    /// finding contributes to the score like any Warn and usually lands in
-    /// Monitor. When true, any of those findings escalates the whole scan to
-    /// `Verdict::Error` (Block) — the strict reading of invariant 1: an
-    /// engine that could not finish judging must not deliver the payload.
-    /// Enable together with shadow_mode first to measure the business cost:
-    /// every degraded scan becomes a blocked one.
+    /// ON by default: a `rules.scan_timeout`, `ai.inference_timeout`,
+    /// `ai.model_missing` or `llm.*`/`sandbox.*` degradation finding
+    /// escalates the whole scan to `Verdict::Error` (Block) — the strict
+    /// reading of invariant 1: an engine that could not finish judging must
+    /// not deliver the payload. This is the README's contract; setting it to
+    /// false degrades stage errors to Monitor (findings stay visible), which
+    /// some operators prefer behind a trusted, redundant upstream — measure
+    /// with shadow_mode before choosing that.
     pub fail_closed_on_stage_error: bool,
     /// Tiered action ladder. The verdict maps to an action:
     /// - `clean` → `allow`
@@ -507,7 +507,7 @@ impl Default for ScanConfig {
             ai_drift_threshold_delta: 0.25,
             feedback_enabled: true,
             feedback_persistence: false,
-            fail_closed_on_stage_error: false,
+            fail_closed_on_stage_error: true,
             max_request_bytes: 128 * 1024 * 1024,
             ai_max_windows: 2048,
             policy_version: "1".to_string(),
