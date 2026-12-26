@@ -84,6 +84,12 @@ pub fn from_report_with_hash(
         max_severity,
         engines,
         payload_hash: payload_hash.to_string(),
+        // V2: the full explanation persists with the record — the audit
+        // trail answers "why" without re-scanning.
+        explain: report
+            .explain
+            .as_ref()
+            .map(|e| serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string())),
     }
 }
 

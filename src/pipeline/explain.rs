@@ -87,6 +87,52 @@ pub struct ActionTrace {
     pub shadowed: bool,
 }
 
+/// Compact explanation digest for the SIEM export (V2): layer statuses
+/// plus the evidence that drove the score, with weights. Deliberately
+/// small — SIEM lines are per-event, not per-scan-report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiemDigest {
+    /// "layer:status" pairs, e.g. "rules:ran_hit=2".
+    pub layers: Vec<String>,
+    /// Top contributing rule ids with weights, heaviest first, capped.
+    pub evidence: Vec<String>,
+    /// Whether a Critical short-circuited the fusion.
+    pub critical_short_circuit: bool,
+    /// What the exception list pardoned (rule ids).
+    pub suppressed: Vec<String>,
+}
+
+impl VerdictExplanation {
+    /// Derive the SIEM digest (top-4 evidence by weight).
+    pub fn siem_digest(&self) -> SiemDigest {
+        let mut evidence: Vec<(f32, String)> = self
+            .contributing
+            .iter()
+            .map(|c| (c.weight, format!("{}={:.1}", c.rule_id, c.weight)))
+            .collect();
+        evidence.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        SiemDigest {
+            layers: self
+                .layers
+                .iter()
+                .map(|l| match &l.status {
+                    LayerStatus::RanNoHit => format!("{}:ran_no_hit", l.layer),
+                    LayerStatus::RanHit { findings } => format!("{}:ran_hit={}", l.layer, findings),
+                    LayerStatus::Off { flag } => format!("{}:off({})", l.layer, flag),
+                })
+                .collect(),
+            evidence: evidence.into_iter().take(4).map(|(_, e)| e).collect(),
+            critical_short_circuit: self.fusion.critical_short_circuit,
+            suppressed: self
+                .suppressed
+                .iter()
+                .map(|s| s.rule_id.clone())
+                .take(4)
+                .collect(),
+        }
+    }
+}
+
 /// The complete explanation attached to a ScanReport.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerdictExplanation {

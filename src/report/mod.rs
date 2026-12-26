@@ -62,6 +62,11 @@ pub struct ScanRecord {
     pub engines: String,
     /// Payload SHA-256 (hex). Used to correlate identical payloads.
     pub payload_hash: String,
+    /// Verdict explanation as compact JSON (V2): contributing evidence
+    /// with weights, layer outcomes, suppression list. Absent on records
+    /// written before the field existed.
+    #[serde(default)]
+    pub explain: Option<String>,
 }
 
 /// Summary statistics.
@@ -184,6 +189,7 @@ mod tests {
             max_severity: "critical".to_string(),
             engines: "ai,rule".to_string(),
             payload_hash: "deadbeef".to_string(),
+            explain: None,
         }
     }
 

@@ -144,6 +144,11 @@ pub struct SiemEvent {
     pub body_size: usize,
     pub cache_hit: bool,
     pub elapsed_ms: u64,
+    /// Verdict explanation digest (V2): the layer outcomes and the top
+    /// contributing rule ids with their fusion weights — enough for a SIEM
+    /// analyst to see WHY without pulling the full report. Never contains
+    /// payload bytes.
+    pub explain: Option<crate::pipeline::explain::SiemDigest>,
 }
 
 impl SiemEvent {
@@ -173,6 +178,8 @@ impl SiemEvent {
             body_size,
             cache_hit,
             elapsed_ms: report.elapsed_ms,
+            // V2: the explanation digest rides with the event.
+            explain: report.explain.as_ref().map(|e| e.siem_digest()),
         }
     }
 
@@ -284,6 +291,7 @@ cn3Label=elapsedMs cn3={} \
 cf1Label=score cf1={:.3} \
 flexString1Label=shadowed flexString1={} \
 flexString2Label=cacheHit flexString2={} \
+flexString3Label=explain flexString3={} \
 act={} outcome={}",
         escape_cef_header(&cfg.vendor),
         escape_cef_header(&cfg.product),
@@ -303,9 +311,27 @@ act={} outcome={}",
         event.score,
         event.shadowed,
         event.cache_hit,
+        event.explain.as_ref().map(digest_str).unwrap_or_default(),
         action_str(event.action),
         verdict_str(event.verdict),
     )
+}
+
+/// Render the explanation digest as one compact string for SIEM lines
+/// (V2): `rules:ran_hit=2|ai:off(scan.ai_enabled)||rule.a=1.0,rule.b=0.4`.
+/// Empty digests render empty; callers skip the field then.
+fn digest_str(digest: &crate::pipeline::explain::SiemDigest) -> String {
+    let mut parts = vec![digest.layers.join("|")];
+    if !digest.evidence.is_empty() {
+        parts.push(digest.evidence.join(","));
+    }
+    if digest.critical_short_circuit {
+        parts.push("critical_short_circuit".to_string());
+    }
+    if !digest.suppressed.is_empty() {
+        parts.push(format!("suppressed={}", digest.suppressed.join(",")));
+    }
+    parts.join("||")
 }
 
 /// Render QRadar LEEF 2.0 with a tab-delimited attribute list.
@@ -316,7 +342,7 @@ pub fn render_leef(event: &SiemEvent, cfg: &SiemConfig) -> String {
     format!(
         "LEEF:2.0|{}|{}|{}|{}|0x09|\
 devTime={}	scanId={}	tenant={}	source={}	format={}	verdict={}	action={}	shadowed={}	score={:.3}	\
-findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}",
+findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}	explain={}",
         escape_leef(&cfg.vendor),
         escape_leef(&cfg.product),
         escape_leef(&cfg.product_version),
@@ -335,6 +361,7 @@ findingCount={}	ruleIds={}	bodySize={}	cacheHit={}	elapsedMs={}",
         event.body_size,
         event.cache_hit,
         event.elapsed_ms,
+        event.explain.as_ref().map(digest_str).unwrap_or_default(),
     )
 }
 
@@ -353,7 +380,7 @@ pub fn render_syslog(event: &SiemEvent, cfg: &SiemConfig) -> String {
     let sd = format!(
         "[zephyrscan@32473 id=\"{}\" tenant=\"{}\" source=\"{}\" format=\"{}\" verdict=\"{}\" action=\"{}\" \
 shadowed=\"{}\" score=\"{:.3}\" findingCount=\"{}\" bodySize=\"{}\" cacheHit=\"{}\" elapsedMs=\"{}\" \
-ruleIds=\"{}\"]",
+ruleIds=\"{}\" explain=\"{}\"]",
         escape_sd(&event.id),
         escape_sd(&event.tenant),
         escape_sd(event.source),
@@ -367,6 +394,7 @@ ruleIds=\"{}\"]",
         event.cache_hit,
         event.elapsed_ms,
         escape_sd(&event.rule_ids.join(",")),
+        escape_sd(&event.explain.as_ref().map(digest_str).unwrap_or_default()),
     );
 
     format!(
@@ -671,6 +699,53 @@ mod tests {
             false,
             "acme",
         )
+    }
+
+    /// V2: the explanation digest rides from ScanReport through from_scan
+    /// into all three wire formats.
+    #[test]
+    fn explain_digest_renders_in_all_formats() {
+        let mut rep = report(Verdict::Malicious, Action::Block);
+        rep.explain = Some(crate::pipeline::explain::VerdictExplanation {
+            contributing: vec![crate::pipeline::explain::ContributingFinding {
+                engine: Engine::Rule,
+                rule_id: "r.one".into(),
+                severity: Severity::Critical,
+                weight: 1.0,
+                occurrences: 1,
+            }],
+            suppressed: vec![],
+            fusion: crate::pipeline::explain::FusionTrace {
+                score: 1.0,
+                suspect_threshold: 0.3,
+                block_threshold: 0.8,
+                critical_short_circuit: true,
+                raw_findings: 1,
+                distinct_evidence: 1,
+            },
+            layers: vec![crate::pipeline::explain::LayerOutcome {
+                layer: "rules".into(),
+                status: crate::pipeline::explain::LayerStatus::RanHit { findings: 1 },
+            }],
+            action: crate::pipeline::explain::ActionTrace {
+                verdict: Verdict::Malicious,
+                action: Action::Block,
+                shadowed: false,
+            },
+        });
+        let ev = SiemEvent::from_scan(&rep, Source::Http, "xml", 128, false, "acme");
+        let digest = ev.explain.as_ref().expect("digest attached");
+
+        let cef = render_cef(&ev, &cfg(SiemFormat::Cef));
+        assert!(cef.contains("r.one=1.0"), "CEF carries evidence: {cef}");
+        assert!(cef.contains("rules:ran_hit=1"), "{cef}");
+
+        let leef = render_leef(&ev, &cfg(SiemFormat::Leef));
+        assert!(leef.contains("explain=rules:ran_hit=1"), "{leef}");
+
+        let syslog = render_syslog(&ev, &cfg(SiemFormat::Syslog));
+        assert!(syslog.contains("critical_short_circuit"), "{syslog}");
+        let _ = digest;
     }
 
     /// Positive: CEF output has the seven header fields and the extensions.
