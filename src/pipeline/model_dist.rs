@@ -461,6 +461,10 @@ pub fn sync_from_dir(dir: &Path, cfg: &ModelDistConfig, threshold: f32) -> Model
     // The swap itself: a single Arc write. Scans in flight keep the old
     // model; scans after this point get the new one.
     crate::pipeline::analyzer::replace_global(candidate);
+    // A new model changes what verdicts a payload gets; cached verdicts from
+    // the previous model must not outlive the swap (same rule as rule-set
+    // hot reload).
+    crate::cache::bump_policy_generation();
     INSTALLED_SEQUENCE.store(bundle.manifest.sequence, Ordering::SeqCst);
     if let Err(e) = write_watermark(&watermark_path, bundle.manifest.sequence) {
         // The model is installed and live; a failed watermark only weakens

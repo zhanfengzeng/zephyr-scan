@@ -59,8 +59,21 @@ static BLOCKLIST: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 /// Returns the number of digests loaded. Missing files are skipped with a
 /// warning; malformed lines are ignored. Called at startup and from the
 /// rules-reload path, so the intelligence moves with the signatures.
+///
+/// **Never weakens on a filesystem miss**: if nothing could be read (the
+/// directory is absent, transiently unmounted), the previously loaded set
+/// stays — reloading into an empty blocklist would silently drop every
+/// known-bad digest, which is a detection-disablement event, not a reload.
 pub fn load_global(dir: &Path) -> usize {
     let set = load_dir(dir);
+    if set.is_empty() {
+        tracing::warn!(
+            dir = %dir.display(),
+            previous = loaded_count(),
+            "IOC directory yielded no digests; keeping the previously loaded blocklist"
+        );
+        return loaded_count();
+    }
     let n = set.len();
     if let Ok(mut slot) = BLOCKLIST.write() {
         *slot = Some(set);
@@ -239,6 +252,30 @@ mod tests {
     #[test]
     fn empty_payload_is_safe() {
         assert!(match_payload(b"", &cfg()).is_empty());
+    }
+
+    /// Positive (A4): a reload that finds no digests keeps the previous
+    /// blocklist — losing every known-bad hash to a filesystem miss is a
+    /// detection-disablement event, not a reload.
+    #[test]
+    fn reload_from_empty_dir_keeps_previous_set() {
+        let dir = std::env::temp_dir().join("zephyr_ioc_missing_dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Load once from a dir with one digest.
+        let with_hash = std::env::temp_dir().join("zephyr_ioc_with_hash");
+        std::fs::create_dir_all(&with_hash).unwrap();
+        std::fs::write(
+            with_hash.join("sha256.txt"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        let n = load_global(&with_hash);
+        assert!(n >= 1, "hash loaded");
+        let before = loaded_count();
+        // Reload from a missing dir: count must not drop to zero.
+        let kept = load_global(&dir);
+        assert_eq!(kept, before, "empty reload keeps the previous set");
+        std::fs::remove_dir_all(&with_hash).ok();
     }
 
     /// Negative: non-hex input, and hex of NO real algorithm length, are

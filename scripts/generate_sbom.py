@@ -190,12 +190,26 @@ def main() -> None:
     args = parser.parse_args()
 
     metadata = run_cargo_metadata(offline=not args.online)
+    degraded = False
     if metadata is None:
         # cargo metadata unavailable (e.g. incomplete offline registry cache) —
-        # fall back to the local Cargo.lock, which is always complete.
-        print("note: cargo metadata unavailable, falling back to Cargo.lock", file=sys.stderr)
+        # fall back to the local Cargo.lock, which is always complete for
+        # names+versions, but carries NO licenses and NO dependency graph.
+        # The degradation is recorded IN the document (properties), not only
+        # on stderr: a consumer must be able to tell a full SBOM from a
+        # names-only one without watching CI logs.
+        print("warning: cargo metadata unavailable; Cargo.lock fallback used — "
+              "licenses and dependency relationships are absent in this SBOM",
+              file=sys.stderr)
         metadata = parse_cargo_lock(Path("Cargo.lock"))
+        degraded = True
     sbom = build_sbom(metadata)
+    if degraded:
+        sbom.setdefault("properties", []).append({
+            "name": "zephyrscan:sbom:degraded",
+            "value": "cargo-metadata-unavailable; cargo-lock-fallback; "
+                     "no-license-data; no-dependency-graph",
+        })
 
     out_path = Path(args.output)
     if out_path.parent and not out_path.parent.exists():

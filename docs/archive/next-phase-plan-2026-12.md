@@ -1,3 +1,4 @@
+> **ARCHIVED 2026-12-26 — executed to completion; see `docs/release-plan.md` for the successor.**
 > **执行状态(2026-12-26)**:S0 已由 P1 推送关闭;R1–R8 全部完成并验证
 > (提交 720f492,756 测试通过,语料门禁 88.0%/0.00% PASS);O1–O6 全部完成
 > (提交 e66d34e,705 测试通过);U1–U6 按有界切片完成并记录取舍

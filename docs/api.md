@@ -72,6 +72,8 @@ Engine status and configuration summary.
 ```json
 {
   "version": "0.1.0",
+  "policy_version": "1",
+  "policy_generation": 3,
   "rules_enabled": true,
   "ai_enabled": false,
   "ai_model_version": "zephyrscan-v1",
@@ -87,6 +89,21 @@ Engine status and configuration summary.
   "cache_enabled": false
 }
 ```
+
+`policy_version` is the operator-set label (`scan.policy_version`);
+`policy_generation` is the internal counter that rotates cache keys on every
+config reload, rule hot-reload or model swap — compare it across nodes to
+confirm they serve under the same live policy.
+
+**Newer scan knobs** (full documentation in `conf/scan.toml.example`):
+`max_request_bytes` (request-level decompression/decode ceiling, default
+128 MiB), `ai_max_windows` (L2 window cap; text beyond it raises
+`ai.coverage_truncated`), `stream_early_max_bytes` (streaming early-verdict
+scan cap), `fail_closed_on_stage_error` (default true — see the scan
+endpoint section). Model distribution (`[model_dist]`, verified bundles
+with persisted replay watermark) is documented in
+`conf/model_dist.toml.example` and `docs/architecture.md` → *Model
+Distribution*.
 
 ### `POST /api/v1/scan`
 
