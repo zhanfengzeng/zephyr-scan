@@ -579,7 +579,11 @@ pub fn reload_global(dir: &Path, ioc_dir: &Path) -> Result<usize> {
     // Intelligence moves with the signatures: the IOC blocklist reloads on
     // the same trigger (the hash files live beside the rules). A failed IOC
     // load keeps the previous set — same never-weaken contract as the rules.
-    let n = crate::pipeline::ioc::load_global(ioc_dir);
+    let n = {
+        let n = crate::pipeline::ioc::load_global(ioc_dir);
+        let m = crate::pipeline::ioc::load_string_iocs(ioc_dir);
+        n + m
+    };
     tracing::debug!(ioc_hashes = n, "IOC blocklist refreshed with the rules");
     Ok(installed)
 }
@@ -605,7 +609,11 @@ pub fn reload_curated_plus_imported(
         RuleEngine::from_curated_plus_imported(curated, imported)?.with_scan_timeout(timeout);
     let installed = install_global_engine(new_engine)?;
     // Intelligence moves with the signatures, exactly as in reload_global.
-    let _ = crate::pipeline::ioc::load_global(ioc_dir);
+    let _ = {
+        let n = crate::pipeline::ioc::load_global(ioc_dir);
+        let m = crate::pipeline::ioc::load_string_iocs(ioc_dir);
+        n + m
+    };
     Ok(installed)
 }
 
@@ -620,7 +628,11 @@ pub fn reload_global_dirs(dirs: &[&Path], ioc_dir: &Path) -> Result<usize> {
         .lock()
         .map_err(|_| Error::Other(anyhow::anyhow!("rule history lock poisoned")))?;
     let installed = history.install(&mut guard, new_engine);
-    let _ = crate::pipeline::ioc::load_global(ioc_dir);
+    let _ = {
+        let n = crate::pipeline::ioc::load_global(ioc_dir);
+        let m = crate::pipeline::ioc::load_string_iocs(ioc_dir);
+        n + m
+    };
     Ok(installed)
 }
 

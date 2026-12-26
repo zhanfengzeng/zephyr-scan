@@ -496,6 +496,16 @@ fn run_at_depth(
         }
     }
 
+    // Stage 4.6 — string IOC matching (V4): URLs/domains/IPs from the
+    // blocklist against the extracted text and field values. Hash IOCs
+    // (stage 4.1) identify exact payloads; these identify REFERENCES to
+    // known-bad infrastructure.
+    if cfg.ioc_enabled {
+        if let Some(parsed) = &parsed_opt {
+            findings.extend(ioc::match_strings(&parsed.text, &parsed.values, cfg));
+        }
+    }
+
     // Stage 5 — policy decision: exceptions, fusion, tiered action, shadow.
     let decision = verdict::decide(&mut findings, cfg);
     let explanation = explain::VerdictExplanation::derive(

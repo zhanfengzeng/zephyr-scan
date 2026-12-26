@@ -180,7 +180,9 @@ async fn main() -> Result<()> {
     // no hash matches, never a startup failure.
     if settings.scan.ioc_enabled {
         let count = zephyr_scan::pipeline::ioc::load_global(&settings.scan.ioc_dir);
-        tracing::info!(hashes = count, dir = %settings.scan.ioc_dir.display(), "IOC blocklist loaded");
+        let strings = zephyr_scan::pipeline::ioc::load_string_iocs(&settings.scan.ioc_dir);
+        tracing::info!(hashes = count,
+            string_iocs = strings, dir = %settings.scan.ioc_dir.display(), "IOC blocklist loaded");
     }
 
     // Load AI model. A model that fails to load must not fail open —

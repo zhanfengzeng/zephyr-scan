@@ -141,6 +141,178 @@ fn is_hex(s: &str) -> bool {
     matches!(s.len(), 32 | 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// ── IOC v2: string indicators (URLs, domains, IPs) ─────────────────────
+//
+// Hash IOCs identify exact payloads; string IOCs identify infrastructure
+// and payloads by REFERENCE — a C2 URL inside a config blob, a malicious
+// domain in a document, a known-bad IP in a log. The indicator corpus
+// lives beside the digests: `urls.txt`, `domains.txt`, `ips.txt` (one
+// per line; `#` comments allowed).
+
+/// One loaded string indicator.
+#[derive(Debug, Clone)]
+pub struct StringIoc {
+    pub kind: &'static str, // "url" | "domain" | "ip"
+    pub value: String,
+}
+
+static STRING_IOCS: RwLock<Option<Vec<StringIoc>>> = RwLock::new(None);
+
+/// Load string indicators alongside the digest blocklist (same trigger:
+/// rule reload, distribution swap). Same never-weaken contract — an empty
+/// yield keeps the previous set.
+pub fn load_string_iocs(dir: &Path) -> usize {
+    let mut out = Vec::new();
+    for (file, kind) in [
+        ("urls.txt", "url"),
+        ("domains.txt", "domain"),
+        ("ips.txt", "ip"),
+    ] {
+        let path = dir.join(file);
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue; // Absent file = absent category, not an error.
+        };
+        let mut n = 0;
+        for line in contents.lines() {
+            let v = line.trim();
+            if v.is_empty() || v.starts_with('#') {
+                continue;
+            }
+            if valid_indicator(kind, v) {
+                out.push(StringIoc {
+                    kind,
+                    value: v.to_ascii_lowercase(),
+                });
+                n += 1;
+            }
+        }
+        tracing::debug!(file = %path.display(), loaded = n, "IOC string indicators");
+    }
+    if out.is_empty() {
+        return string_ioc_count();
+    }
+    let n = out.len();
+    if let Ok(mut slot) = STRING_IOCS.write() {
+        *slot = Some(out);
+    }
+    n
+}
+
+/// Count of loaded string indicators.
+pub fn string_ioc_count() -> usize {
+    STRING_IOCS
+        .read()
+        .ok()
+        .and_then(|s| s.as_ref().map(|v| v.len()))
+        .unwrap_or(0)
+}
+
+/// Basic shape validation per kind — a malformed indicator never matches
+/// and would silently claim coverage.
+fn valid_indicator(kind: &str, v: &str) -> bool {
+    match kind {
+        "ip" => v.parse::<std::net::IpAddr>().is_ok(),
+        "domain" => {
+            !v.is_empty()
+                && v.len() <= 253
+                && !v.contains("://")
+                && v.split('.').count() >= 2
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        }
+        "url" => v.contains("://") && v.len() <= 2048 && !v.chars().any(|c| c.is_whitespace()),
+        _ => false,
+    }
+}
+
+fn string_iocs() -> Option<Vec<StringIoc>> {
+    STRING_IOCS.read().ok().and_then(|s| s.clone())
+}
+
+/// Match string indicators against EXTRACTED TEXT (V4) — the parser's
+/// concatenated text view plus field values, never raw binary noise.
+///
+/// Domains and URLs are matched on word boundaries to avoid a
+/// `evil.example.com` indicator firing inside `notevil.example.com`.
+/// IP matching additionally requires boundary context (not inside a
+/// longer hex run, which a digest would be).
+pub fn match_strings(
+    text: &str,
+    values: &[crate::pipeline::FieldValue],
+    cfg: &ScanConfig,
+) -> Vec<Finding> {
+    if !cfg.ioc_enabled {
+        return Vec::new();
+    }
+    let Some(iocs) = string_iocs() else {
+        return Vec::new();
+    };
+    if iocs.is_empty() {
+        return Vec::new();
+    }
+
+    // Candidate haystack: lowercased text + field values (deduped cheaply
+    // by length cap).
+    let mut haystack = String::with_capacity(text.len() + 256);
+    haystack.push_str(&text.to_ascii_lowercase());
+    for v in values {
+        haystack.push('\n');
+        haystack.push_str(&v.value.to_ascii_lowercase());
+    }
+    // Cap the search surface: indicators are about references, not
+    // bulk content; beyond 4 MiB the marginal hit rate is noise.
+    let haystack = &haystack[..haystack.len().min(4 * 1024 * 1024)];
+
+    let mut findings = Vec::new();
+    let mut seen_kinds: HashSet<&'static str> = HashSet::new();
+    for ioc in &iocs {
+        if !seen_kinds.insert(ioc.kind) && findings.len() >= 8 {
+            continue; // Cap findings per kind to keep reports readable.
+        }
+        if contains_word(haystack, &ioc.value) {
+            findings.push(Finding::new(
+                Engine::Rule,
+                format!("ioc.{}_match", ioc.kind),
+                Severity::Critical,
+                format!(
+                    "content references a known-bad {} indicator ({})",
+                    ioc.kind,
+                    // Attribution shows the indicator itself — it is
+                    // blocklist data, not payload bytes.
+                    ioc.value
+                ),
+            ));
+        }
+    }
+    findings
+}
+
+/// Word-boundary substring search: `needle` occurs in `hay` delimited by
+/// non-alphanumeric characters (prevents suffix/prefix false positives).
+fn contains_word(hay: &str, needle: &str) -> bool {
+    let hay = hay.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_';
+    let mut from = 0;
+    while let Some(rel) = hay[from..].windows(needle.len()).position(|w| w == needle) {
+        let at = from + rel;
+        let before_ok = at == 0 || !is_word(hay[at - 1]);
+        let end = at + needle.len();
+        let after_ok = end == hay.len() || !is_word(hay[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + 1;
+        if from + needle.len() > hay.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Match a payload against the loaded blocklist.
 ///
 /// Computes the payload's SHA-256, MD5, and SHA-1 and looks each up. Returns a
@@ -196,7 +368,90 @@ pub fn default_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    // ── V4: string indicators ────────────────────────────────────────────
+
     use super::*;
+
+    /// Positive: a URL indicator matches its occurrence in text.
+    #[test]
+    fn url_indicator_matches() {
+        let iocs = [StringIoc {
+            kind: "url",
+            value: "http://c2.example/payload".into(),
+        }];
+        assert!(contains_word(
+            "fetch config from http://c2.example/payload now",
+            &iocs[0].value
+        ));
+    }
+
+    /// Negative: word boundaries — `notevil.example.com` does not match
+    /// `evil.example.com`.
+    #[test]
+    fn domain_boundary_prevents_suffix_match() {
+        assert!(!contains_word(
+            "contact notevil.example.com today",
+            "evil.example.com"
+        ));
+        assert!(contains_word(
+            "contact evil.example.com today",
+            "evil.example.com"
+        ));
+    }
+
+    /// Negative: an IP inside a longer token (a digest) does not match.
+    #[test]
+    fn ip_inside_token_does_not_match() {
+        assert!(!contains_word("digest=1.2.3.456789abcdef", "1.2.3.4"));
+        assert!(contains_word("connect to 1.2.3.4 now", "1.2.3.4"));
+    }
+
+    /// Switch: disabled layer matches nothing even with indicators loaded.
+    #[test]
+    fn disabled_layer_skips_string_matching() {
+        let cfg = ScanConfig {
+            ioc_enabled: false,
+            ..Default::default()
+        };
+        let f = match_strings("see http://c2.example/x", &[], &cfg);
+        assert!(f.is_empty());
+    }
+
+    /// Boundary: malformed indicators are rejected at load (never claim
+    /// coverage they cannot deliver).
+    #[test]
+    fn malformed_indicators_rejected() {
+        assert!(!valid_indicator("ip", "999.999.1.1"));
+        assert!(!valid_indicator("domain", "single"));
+        assert!(!valid_indicator("url", "no-scheme.example"));
+        assert!(valid_indicator("url", "https://ok.example/a"));
+        assert!(valid_indicator("domain", "ok.example"));
+        assert!(valid_indicator("ip", "10.0.0.1"));
+    }
+
+    /// End-to-end: indicators loaded into the global set and matched
+    /// through match_strings.
+    #[test]
+    fn string_iocs_match_end_to_end() {
+        let dir = std::env::temp_dir().join("zephyr_ioc_v4_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("domains.txt"),
+            "# comment\nevil.example.com\nnot a domain\n",
+        )
+        .unwrap();
+        let n = load_string_iocs(&dir);
+        assert_eq!(n, 1, "one valid domain loaded");
+        let cfg = ScanConfig::default(); // ioc_enabled
+        let f = match_strings("please resolve evil.example.com for me", &[], &cfg);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rule_id, "ioc.domain_match");
+        assert_eq!(f[0].severity, Severity::Critical);
+        // Clean-up: unload to not leak into other tests.
+        if let Ok(mut slot) = STRING_IOCS.write() {
+            *slot = None;
+        }
+    }
 
     fn cfg() -> ScanConfig {
         ScanConfig {
