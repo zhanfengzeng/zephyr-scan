@@ -39,3 +39,6 @@ fuzz/artifacts/
 fuzz/corpus/
 fuzz/coverage/
 fuzz/target/
+
+# Internal decision notes — never committed (see docs/release-plan.md S3)
+.workbuddy/
