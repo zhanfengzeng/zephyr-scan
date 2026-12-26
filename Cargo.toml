@@ -7,6 +7,21 @@ description = "Content-security scanning engine for gateways: ICAP/HTTP, layered
 license = "Apache-2.0"
 repository = "https://github.com/zhanfengzeng/zephyr-scan"
 readme = "README.md"
+# Package hygiene: ship the engine, not the workshop. .skills/ carries
+# third-party agent skill files, docs/ and tests/ live on GitHub.
+exclude = [
+    ".skills",
+    ".github",
+    ".agents",
+    ".cursor",
+    ".claude",
+    "docs",
+    "tests",
+    "scripts",
+    "fuzz",
+    "prompts",
+    "zephyr-scan-project-brief.md",
+]
 keywords = ["security", "scanner", "gateway", "icap", "cdr"]
 categories = ["network-programming"]
 
@@ -108,6 +123,10 @@ hyper = "1"
 # generate throwaway material inside a temp dir at test time — never at runtime,
 # so the binary carries no certificate-generation code.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[package.metadata.docs.rs]
+all-features = true
+cargo-args = ["--cfg", "docsrs"]
 
 [profile.release]
 opt-level = 3
