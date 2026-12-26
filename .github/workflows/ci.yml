@@ -83,6 +83,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features
 
+      # Direction A1/A2: the public numbers must agree with docs/facts.json,
+      # and live docs must not carry rotting line-number anchors.
+      - name: Facts consistency (docs vs facts.json)
+        run: python3 scripts/facts.py --check
+      - name: Anchor hygiene (no src/*.rs:NNN in live docs)
+        run: python3 scripts/check_anchors.py
+
       - name: Build
         run: cargo build --locked --verbose
 

@@ -1,0 +1,8 @@
+{
+  "anchor": "2026-12-27 main (audit-fix series)",
+  "detection_frac": "267/300",
+  "detection_pct": 89.0,
+  "fp_frac": "0/900",
+  "fp_pct": 0.0,
+  "tests": 854
+}

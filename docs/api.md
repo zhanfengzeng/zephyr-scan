@@ -69,6 +69,15 @@ protects both probes where a deployment wants that.
 
 Engine status and configuration summary.
 
+### `GET /api/v1/capabilities`
+
+Machine-readable declaration of what this engine can and cannot judge:
+format table (structured / heuristic / unpack / reject), live stage
+switches, resource limits, and the egress posture of every
+outbound-capable layer. Derived from the live configuration — a reload
+is reflected on the next request. Consumers should prefer this over
+hardcoding assumptions from the README.
+
 ```json
 {
   "version": "0.1.0",

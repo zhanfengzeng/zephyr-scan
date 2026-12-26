@@ -24,6 +24,7 @@ mod tasks_api;
 mod tests;
 
 // Re-export so route registration (below) and the tests keep their paths.
+pub(crate) use crate::server::capabilities::capabilities as capabilities_handler;
 pub(crate) use feedback::*;
 pub(crate) use misc_api::*;
 pub(crate) use openapi::*;
@@ -56,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/capabilities", get(capabilities_handler))
         .route("/metrics", get(metrics))
         .route("/api/v1/scan", post(scan))
         .route("/api/v1/scan/async", post(scan_async))

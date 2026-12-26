@@ -20,6 +20,7 @@ pub(crate) fn openapi_spec() -> serde_json::Value {
             "/health": { "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } },
             "/ready": { "get": { "summary": "Readiness probe (draining / rules gate)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Not ready" } } } },
             "/metrics": { "get": { "summary": "Prometheus metrics", "responses": { "200": { "description": "Text exposition" } } } },
+            "/api/v1/capabilities": { "get": { "summary": "Engine capability declaration (formats, stages, limits, egress posture), derived from the live configuration", "responses": { "200": { "description": "JSON declaration" } } } },
             "/api/v1/status": { "get": { "summary": "Engine status", "responses": { "200": { "description": "OK" } } } },
             "/api/v1/scan": {
                 "post": {

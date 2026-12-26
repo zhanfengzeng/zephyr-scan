@@ -185,7 +185,7 @@ curl -X POST http://localhost:8080/api/v1/scan \
 the engine refuses to vouch for is not delivered (see
 [docs/demo.md](docs/demo.md) for a clean-vs-blocked pair).
 
-ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdict` from the JSON body.
+ICAP callers receive `204` (clean) or `403` (blocked); HTTP callers read `verdict` from the JSON body. `GET /api/v1/capabilities` declares what the engine can and cannot judge — formats, live stages, limits, and the egress posture — derived from the running configuration.
 
 ## 📡 Interfaces
 
@@ -243,7 +243,7 @@ running engine.
 | False positives, default stack | **0.00%** (0/900) | as above | as above |
 | 10 MB XML scan latency | **186.9 ms** p50 (217 ms p95) — `886be7d` baseline, pending re-measure | full detector stack, no cache | `python3 scripts/benchmark.py --gate` |
 | Throughput | **2,274 req/s** at 100 concurrent — `886be7d` baseline, pending re-measure | as above | as above |
-| Unit + integration tests | **848 passing / 0 failed** | `--all-features` | `cargo test` |
+| Unit + integration tests | **854 passing / 0 failed** | `--all-features` | `cargo test` |
 | Line coverage floor | **75% enforced** (77.07% measured at `886be7d`, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these

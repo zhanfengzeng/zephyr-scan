@@ -995,6 +995,30 @@ pub async fn run_deep(
     finalize_deep(report, cfg, started)
 }
 
+/// The full verdict policy applied to a finding set, INCLUDING the
+/// fail-closed stage-error escalation — the same sequence `run` applies
+/// at its exit. Public so the invariant can be property-tested over
+/// arbitrary finding sets (direction B1).
+pub fn decide_with_escalation(
+    findings: &mut Vec<Finding>,
+    cfg: &crate::config::ScanConfig,
+) -> (Verdict, crate::pipeline::Action) {
+    let decision = verdict::decide(findings, cfg);
+    let mut probe = ScanReport {
+        id: String::new(),
+        verdict: decision.verdict,
+        score: decision.score,
+        findings: std::mem::take(findings),
+        elapsed_ms: 0,
+        cached: false,
+        action: decision.action,
+        shadowed: decision.shadowed,
+    };
+    escalate_stage_errors(&mut probe, cfg);
+    *findings = std::mem::take(&mut probe.findings);
+    (probe.verdict, probe.action)
+}
+
 /// Findings that mean "this stage could not finish judging" rather than
 /// "this payload looks malicious". Under `fail_closed_on_stage_error` these
 /// escalate the scan to `Verdict::Error`.

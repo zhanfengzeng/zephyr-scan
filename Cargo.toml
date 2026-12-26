@@ -118,6 +118,7 @@ anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"
+proptest = "1"
 hyper = "1"
 # Self-signed certificates for the TLS integration tests. Only ever used to
 # generate throwaway material inside a temp dir at test time — never at runtime,

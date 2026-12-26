@@ -192,6 +192,36 @@ const RESTART_REASONS: &[(&str, &str)] = &[
 ];
 
 /// The reason a setting cannot be reloaded, if it is one of them.
+/// The restart-required setting names (test/property surface, B1).
+#[doc(hidden)]
+pub fn restart_required_names() -> &'static [&'static str] {
+    RESTART_REQUIRED
+}
+
+/// The JSON value of a setting addressed by a RESTART_REQUIRED name
+/// (wildcard names yield their whole section). Returns `Null` for
+/// unknown names (B1 property surface).
+#[doc(hidden)]
+pub fn setting_json(settings: &Settings, name: &str) -> serde_json::Value {
+    let v = serde_json::to_value(settings).unwrap_or(serde_json::Value::Null);
+    let mut node = &v;
+    // "server.max_concurrency" -> ["server", "max_concurrency"];
+    // "siem.enabled" likewise; "tls.*" -> ["tls"].
+    let parts: Vec<&str> = name.split('.').collect();
+    let parts: Vec<&str> = if parts.last() == Some(&"*") {
+        parts[..parts.len() - 1].to_vec()
+    } else {
+        parts
+    };
+    for part in parts {
+        match node.get(part) {
+            Some(next) => node = next,
+            None => return serde_json::Value::Null,
+        }
+    }
+    node.clone()
+}
+
 pub fn restart_reason(name: &str) -> Option<&'static str> {
     RESTART_REASONS
         .iter()

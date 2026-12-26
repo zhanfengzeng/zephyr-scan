@@ -1,5 +1,6 @@
 //! Network frontends.
 
+pub mod capabilities;
 pub mod http;
 pub mod icap;
 pub mod ratelimit;

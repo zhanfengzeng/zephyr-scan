@@ -196,6 +196,57 @@ async fn revoked_key_fails_after_settings_swap() {
 }
 
 #[tokio::test]
+async fn capabilities_endpoint_declares_engine_shape() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), u32::MAX as usize)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["formats"]["rar"], "reject");
+    assert_eq!(v["formats"]["cab"], "reject");
+    assert_eq!(v["formats"]["lnk"], "reject");
+    assert_eq!(v["formats"]["zip"], "unpack");
+    assert_eq!(v["formats"]["xml"], "structured");
+    assert_eq!(v["stages"]["llm"], "off");
+    assert_eq!(v["stages"]["sandbox"], "off");
+    assert_eq!(v["limits"]["max_nodes"], 200_000);
+    assert_eq!(v["limits"]["max_depth"], 128);
+    assert_eq!(v["egress"]["llm"], "opt_in");
+}
+
+/// C1 switch: enabling the LLM stage flips the declared stage and egress
+/// posture — the declaration is live, not baked.
+#[tokio::test]
+async fn capabilities_reflect_live_settings() {
+    let mut settings = Settings::default();
+    settings.llm.enabled = true;
+    let res = app_with(settings)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(res.into_body(), u32::MAX as usize)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["stages"]["llm"], "on");
+    assert_eq!(v["egress"]["llm"], "enabled");
+}
+
+#[tokio::test]
 async fn health_returns_ok() {
     let res = app()
         .oneshot(

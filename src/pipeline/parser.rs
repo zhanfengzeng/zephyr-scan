@@ -103,10 +103,10 @@ impl Parsed {
 
 /// Hard cap on visited nodes, independent of byte size. Protects against
 /// payloads that are small on the wire but explode into huge node counts.
-const MAX_NODES: usize = 200_000;
+pub const MAX_NODES: usize = 200_000;
 
 /// Hard cap on nesting depth.
-const MAX_DEPTH: usize = 128;
+pub const MAX_DEPTH: usize = 128;
 
 /// Hard cap on extracted text (bytes). Limits memory when a document is
 /// mostly text rather than structure.

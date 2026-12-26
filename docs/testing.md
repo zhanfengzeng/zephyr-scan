@@ -70,7 +70,7 @@ zephyr-scan/
             └── xxe_passwd.xml        # XXE file read
 ```
 
-**Current totals: 848 tests passing / 0 failed** (lib + integration,
+**Current totals: 854 tests passing / 0 failed** (lib + integration,
 `--all-features`, 2026-12-27 main). This is the number the README's
 Measured Results table carries; per-file counts below stay for navigation.
 Batch history moved to the appendix at the end of this file.
@@ -365,6 +365,19 @@ assertions, so the bound now fails the build rather than a test.
 | `test_tls.rs` | 9 | Inbound TLS end to end over a real socket against the real router: a TLS client gets a real HTTP response; under mTLS a client with a certificate from the configured CA is accepted; a client that does not trust the CA is refused; **an mTLS listener refuses a client presenting no certificate**; **an mTLS listener refuses a valid certificate signed by an untrusted CA**; a plaintext client gets no plaintext 200 from the TLS port; the plaintext listener still works with TLS off (the shipped default); a silent client is dropped when the handshake bound expires and increments `zephyrscan_tls_handshake_failures_total`; mTLS with TLS 1.3 required still serves a conforming client |
 | `test_cache_backends.rs` | 5 | Real-backend round-trips (P1-7), skipped without `ZEPHYRSCAN_TEST_REDIS_URL`/`ZEPHYRSCAN_TEST_DB_URL` and run in CI against redis+postgres service containers: Redis set/get, custom-table relational round-trip (P0-7 regression), TTL expiry invisibility (P1-5), singleflight over a real manager, report tenant scoping (P1-4) |
 | `test_corpus_regression.rs` | 11 | Corpus walked from disk rather than a hard-coded list, so a new fixture is asserted automatically; every malicious sample blocks; detection pinned at 100% with the corpus size pinned; every malicious sample produces an attributable finding; no clean sample is flagged (FP floor zero) with the corpus size pinned; both floors asserted together; disabling rules must not increase detection; empty-payload boundary; **the shipped defaults add no false positives on a battery of realistic benign content**; an encoded threat is caught by default; turning decode off loses that detection |
+
+## Property Tests
+
+`tests/property_invariants.rs` states the non-negotiable invariants over
+arbitrary inputs (direction B1), so an implementation drift fails without
+anyone thinking to test the new boundary:
+
+| Property | Invariant | Cases |
+|---|---|---|
+| `prop_stage_error_always_escalates` | Any finding set containing a stage-error id escalates to Error/Block under the default policy | 256 |
+| `prop_merge_freezes_every_restart_required_field` | For ANY current/candidate pair, every restart-required setting in the merged config equals the running one — reload never half-applies | 128 |
+| `prop_parser_respects_node_and_depth_limits` | Arbitrarily nested/large XML never exceeds `MAX_NODES`/`MAX_DEPTH` | 128 |
+| `prop_finding_messages_never_quote_payload` | No finding message quotes a marker carried by an arbitrary binary payload | 64 |
 
 ## Test Sample Descriptions
 
