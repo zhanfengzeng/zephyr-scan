@@ -773,6 +773,7 @@ mod tests {
             cached: false,
             action: pipeline::Action::Allow,
             shadowed: false,
+            explain: None,
         }
     }
 }

@@ -141,6 +141,7 @@ mod tests {
             cached: false,
             action: crate::pipeline::Action::Monitor,
             shadowed: false,
+            explain: None,
         }
     }
 
@@ -198,6 +199,7 @@ mod tests {
             cached: false,
             action: crate::pipeline::Action::Allow,
             shadowed: false,
+            explain: None,
         };
         let record = from_report(&report, Source::Http, "json", 16, false);
         assert_eq!(record.max_severity, "none");

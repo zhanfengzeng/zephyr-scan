@@ -575,6 +575,7 @@ mod tests {
             cached: false,
             action,
             shadowed: action == Action::Monitor && verdict == Verdict::Malicious,
+            explain: None,
         }
     }
 
@@ -628,6 +629,7 @@ mod tests {
             cached: false,
             action: crate::pipeline::Action::Allow,
             shadowed: false,
+            explain: None,
         };
         for ms in [1u64, 7, 30, 200, 3_000, 40_000] {
             m.record(&mk(ms), false);

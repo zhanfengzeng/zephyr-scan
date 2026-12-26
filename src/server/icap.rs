@@ -1807,6 +1807,7 @@ mod tests {
             cached: false,
             action: crate::pipeline::Action::Block,
             shadowed: false,
+            explain: None,
         }
     }
 }

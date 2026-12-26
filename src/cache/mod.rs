@@ -439,6 +439,7 @@ mod tests {
             cached: false,
             action: crate::pipeline::Action::Allow,
             shadowed: false,
+            explain: None,
         }
     }
 

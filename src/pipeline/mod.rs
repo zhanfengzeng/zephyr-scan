@@ -15,6 +15,7 @@ pub mod binary;
 pub mod binary_heuristic;
 pub mod cdr;
 pub mod decode;
+pub mod explain;
 pub mod feedback;
 pub mod heuristic;
 pub mod ioc;
@@ -174,6 +175,12 @@ pub struct ScanReport {
     pub action: Action,
     /// True when shadow mode suppressed enforcement (recorded only).
     pub shadowed: bool,
+    /// Why the verdict is what it is (C2): contributing evidence with
+    /// weights, pardoned findings, the fusion arithmetic, layer outcomes.
+    /// `None` on reports produced before the field existed (cache
+    /// back-compat) or by fail-closed stubs.
+    #[serde(default)]
+    pub explain: Option<explain::VerdictExplanation>,
 }
 
 impl ScanReport {
@@ -207,6 +214,7 @@ impl ScanReport {
             cached: false,
             action: Action::Block,
             shadowed: false,
+            explain: None,
         }
     }
 }
@@ -490,6 +498,15 @@ fn run_at_depth(
 
     // Stage 5 — policy decision: exceptions, fusion, tiered action, shadow.
     let decision = verdict::decide(&mut findings, cfg);
+    let explanation = explain::VerdictExplanation::derive(
+        &findings,
+        findings.len(),
+        cfg,
+        decision.verdict,
+        decision.action,
+        decision.shadowed,
+    )
+    .with_layers(cfg, &findings);
 
     ScanReport {
         id: req.id.clone(),
@@ -500,6 +517,7 @@ fn run_at_depth(
         cached: false,
         action: decision.action,
         shadowed: decision.shadowed,
+        explain: Some(explanation),
     }
 }
 
@@ -546,6 +564,7 @@ fn run_binary(
             cached: false,
             action: decision.action,
             shadowed: decision.shadowed,
+            explain: None,
         };
     }
 
@@ -571,6 +590,7 @@ fn run_binary(
             cached: false,
             action: decision.action,
             shadowed: decision.shadowed,
+            explain: None,
         };
     }
 
@@ -645,6 +665,7 @@ fn run_binary(
                     cached: false,
                     action: decision.action,
                     shadowed: decision.shadowed,
+                    explain: None,
                 };
             }
 
@@ -805,6 +826,15 @@ fn run_binary(
 
     // Policy decision: exceptions, fusion, tiered action, shadow.
     let decision = verdict::decide(&mut findings, cfg);
+    let explanation = explain::VerdictExplanation::derive(
+        &findings,
+        findings.len(),
+        cfg,
+        decision.verdict,
+        decision.action,
+        decision.shadowed,
+    )
+    .with_layers(cfg, &findings);
 
     ScanReport {
         id: req.id.clone(),
@@ -815,6 +845,7 @@ fn run_binary(
         cached: false,
         action: decision.action,
         shadowed: decision.shadowed,
+        explain: Some(explanation),
     }
 }
 
@@ -1013,6 +1044,7 @@ pub fn decide_with_escalation(
         cached: false,
         action: decision.action,
         shadowed: decision.shadowed,
+        explain: None,
     };
     escalate_stage_errors(&mut probe, cfg);
     *findings = std::mem::take(&mut probe.findings);
@@ -1467,6 +1499,51 @@ mod tests {
         // analyzer is a no-op on empty text — verdict stays Clean, nothing
         // was derived from the binary and nothing was sent.
         assert_eq!(report.verdict, Verdict::Clean);
+    }
+
+    /// C2: a real scan carries a full explanation — contributing evidence
+    /// with weights, layer outcomes, and the fusion arithmetic.
+    #[test]
+    fn explain_documents_the_verdict() {
+        let cfg = ScanConfig::default();
+        let report = run(&req("<root><child/></root>"), &cfg);
+        let ex = report
+            .explain
+            .as_ref()
+            .expect("clean scan explains itself too");
+        assert_eq!(ex.action.verdict, Verdict::Clean);
+        assert!(ex.contributing.is_empty());
+        assert!(ex.layers.iter().any(|l| l.layer == "rules"
+            && matches!(l.status, crate::pipeline::explain::LayerStatus::RanNoHit)));
+
+        // A rejected-by-precheck body short-circuits through
+        // ScanReport::failed — which carries NO explanation by design
+        // (the single pipeline.error finding IS the explanation).
+        let report = run(&req("<!DOCTYPE r [<!ENTITY a 'x'>]><r>&a;</r>"), &cfg);
+        assert_eq!(report.verdict, Verdict::Error);
+        assert!(
+            report.explain.is_none(),
+            "the fail-closed stub explains itself"
+        );
+    }
+
+    /// C2 switch: the exception list surfaces WHAT was pardoned.
+    #[test]
+    fn explain_lists_suppressed_findings() {
+        let cfg = ScanConfig {
+            exception_rule_prefixes: vec!["xml.doctype".to_string()],
+            ..Default::default()
+        };
+        let mut findings = vec![Finding::new(
+            Engine::Parser,
+            "xml.doctype.declared",
+            Severity::Critical,
+            "x",
+        )];
+        let (v, a) = decide_with_escalation(&mut findings, &cfg);
+        let ex = explain::VerdictExplanation::derive(&findings, findings.len(), &cfg, v, a, false);
+        assert_eq!(ex.suppressed.len(), 1, "the pardoned finding is listed");
+        assert_eq!(ex.suppressed[0].prefix, "xml.doctype");
     }
 
     fn req(body: &str) -> ScanRequest {

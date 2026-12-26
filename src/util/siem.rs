@@ -658,6 +658,7 @@ mod tests {
             cached: false,
             action,
             shadowed: false,
+            explain: None,
         }
     }
 

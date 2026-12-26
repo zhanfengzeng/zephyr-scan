@@ -351,6 +351,7 @@ mod tests {
             cached: false,
             action: Action::Quarantine,
             shadowed: false,
+            explain: None,
         };
         // Mirrors the sample construction in record().
         let is_block = matches!(report.action, Action::Block | Action::Quarantine);
@@ -370,6 +371,7 @@ mod tests {
             cached: false,
             action,
             shadowed: false,
+            explain: None,
         }
     }
 
