@@ -46,6 +46,26 @@ reproduction command. Don't add an absolute claim ("never", "always",
 "all") that the default configuration does not exercise — that contract is
 enforced socially here and by the release checklist.
 
+## Where to start
+
+Small, well-scoped, one-hour tasks that are genuinely useful (labelled
+`good first issue` when filed):
+
+1. **Corpus fixtures** — a new malicious/benign sample with its four test
+   categories (`tests/test_samples/`, see `docs/testing.md`). Every sample
+   makes the gates stricter.
+2. **Decode normalisations** — the view layer currently handles base64/hex/
+   percent; UTF-16 and HTML-entity views are sketched in
+   `src/pipeline/decode.rs` and not implemented. Bounded, test-heavy work.
+3. **Rules** — the `zephyr-scan-signatures` repo takes YARA rules for
+   document/binary families; the corpus gate measures their effect.
+4. **Docs numbers refresh** — run the gates on your hardware, PR the
+   Measured Results row additions (methodology matters more than the value).
+
+Larger ideas (CDR ladder, PDF object-graph parsing) are tracked in issues —
+read `docs/architecture.md` → *Accepted Limitations* first; some "missing
+features" are deliberate decisions with the reasoning written down.
+
 ## Commits
 
 Conventional Commits (`feat(scope): ...`, `fix(scope): ...`), subject in
