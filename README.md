@@ -139,6 +139,7 @@ for f in conf/*.toml.example; do cp "$f" "${f%.example}"; done
 ./target/release/zephyr-scan --config conf/zephyrscan.toml
 ```
 
+A 30-second transcript (clean vs blocked) is in [docs/demo.md](docs/demo.md).
 The example config listens on `127.0.0.1` with **no authentication and no
 TLS** — safe on a loopback. Before any network-reachable use, configure
 ACL/API keys (`conf/acl.toml.example`) and TLS (`conf/tls.toml.example`);
@@ -230,9 +231,29 @@ The O(n²) streaming early-verdict fix (10 MiB p50 1905 → 187 ms) is written
 up in [docs/benchmark.md](docs/benchmark.md) — the kind of regression a
 single-chunk benchmark cannot see and a chunked network upload pays.
 
+## 🙋 Known Limitations
+
+Stated up front; the full list with reasoning lives in
+[docs/architecture.md](docs/architecture.md#accepted-limitations), and
+security-relevant ones additionally in [SECURITY.md](SECURITY.md).
+
+1. **ICAP is plaintext** by design — terminate TLS for it in a sidecar.
+   Inbound HTTP TLS/mTLS is supported; certificate hot-reload and
+   OCSP/CRL revocation checks are not.
+2. **PDF and OLE/VBA analysis is heuristic-first** (lossy string views plus
+   targeted decompression), not a full object-graph parse.
+3. **The L2 model is trained on a synthetic corpus** — the measured 99.7%
+   is generalization across generated variants, not a field-tested rate
+   against real attacker tooling.
+4. **Callback deliveries follow redirects** (async-scan `callback_url`);
+   keep the channel disabled (default) or pointed only at hosts you
+   control. See SECURITY.md.
+5. **RAR archives are rejected, not unpacked** (fail-closed); 7z, ZIP, TAR
+   and GZIP are unpacked recursively under a request-level budget.
+
 ## 📚 Signatures
 
-Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — 760+ YARA rules, 3,000+ hashes.
+Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — ~6,000 YARA rules across 758 files, ~3,000 IOC hashes (counted from the repo).
 
 ```toml
 [scan]

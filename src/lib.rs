@@ -1,4 +1,9 @@
-//! ZephyrScan — AI-powered content security scanning engine.
+//! ZephyrScan — a content-security scanning engine for gateways.
+//!
+//! Speaks ICAP and HTTP natively, parses XML/HL7/JSON documents and common
+//! binary containers, and layers YARA rules, structural heuristics, ONNX
+//! inference and optional LLM/sandbox analysis into one fail-closed verdict
+//! with CDR (content disarm and reconstruction) on top.
 //!
 //! The crate is organized into five top-level modules:
 //!

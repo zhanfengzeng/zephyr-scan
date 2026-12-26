@@ -429,6 +429,15 @@ pub fn merge(current: &Settings, mut candidate: Settings) -> Settings {
     candidate.cache.enabled = current.cache.enabled;
     candidate.cache.redis = current.cache.redis.clone();
     candidate.cache.persistence = current.cache.persistence.clone();
+    // The exporter/client/window built once at startup: their
+    // constructor-facing fields must survive the merge exactly like the
+    // listener settings above, or /api/v1/status would report values the
+    // process is not using.
+    candidate.siem.addr = current.siem.addr.clone();
+    candidate.siem.transport = current.siem.transport;
+    candidate.siem.format = current.siem.format;
+    candidate.sandbox.endpoint = current.sandbox.endpoint.clone();
+    candidate.slo.window = current.slo.window;
     candidate
 }
 
@@ -1110,6 +1119,24 @@ mod tests {
 
     /// Positive: `plan` reports exactly the settings declared restart-required.
     ///
+    /// Positive (A2): the merge restores the startup-fixed siem/sandbox/slo
+    /// fields from the running config, so a candidate edit to them cannot
+    /// leak into /api/v1/status.
+    #[test]
+    fn merge_restores_the_startup_fixed_fields() {
+        let current = settings();
+        let mut candidate = current.clone();
+        candidate.siem.addr = "elsewhere:514".into();
+        candidate.siem.transport = crate::util::siem::SiemTransport::Tcp;
+        candidate.sandbox.endpoint = "http://elsewhere:8090".into();
+        candidate.slo.window += 500;
+        let merged = merge(&current, candidate);
+        assert_eq!(merged.siem.addr, current.siem.addr);
+        assert_eq!(merged.siem.transport, current.siem.transport);
+        assert_eq!(merged.sandbox.endpoint, current.sandbox.endpoint);
+        assert_eq!(merged.slo.window, current.slo.window);
+    }
+
     /// Each one is changed in isolation and must be named. This is what stops a
     /// setting being listed as "needs a restart" while the code quietly applies
     /// it, or the reverse — being silently ignored with nothing said.

@@ -3,11 +3,11 @@ name = "zephyr-scan"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "AI-powered content security scanning engine for XML/HL7/document content"
+description = "Content-security scanning engine for gateways: ICAP/HTTP, layered detection (YARA, heuristics, ONNX, LLM), CDR"
 license = "Apache-2.0"
 repository = "https://github.com/zhanfengzeng/zephyr-scan"
 readme = "README.md"
-keywords = ["security", "scanner", "icap", "hl7", "xml"]
+keywords = ["security", "scanner", "gateway", "icap", "cdr"]
 categories = ["network-programming"]
 
 [lib]
@@ -100,12 +100,6 @@ url = "2"
 # --- errors ---
 thiserror = "2"
 anyhow = "1"
-
-# --- 推迟到后续阶段（见 docs/architecture.md） ---
-# Phase 2/3: rule engine
-# yara-x = "0.13"
-# Phase 3: AI inference
-# ort = { version = "2.0", features = ["load-dynamic"] }
 
 [dev-dependencies]
 tempfile = "3"
