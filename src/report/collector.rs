@@ -90,6 +90,29 @@ pub fn from_report_with_hash(
             .explain
             .as_ref()
             .map(|e| serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string())),
+        // W1: the coverage vector's compact form persists for trend queries.
+        coverage: if report.coverage.is_empty() {
+            None
+        } else {
+            Some(
+                report
+                    .coverage
+                    .iter()
+                    .map(|fc| {
+                        format!(
+                            "{}:{}",
+                            fc.family,
+                            fc.examined_by
+                                .iter()
+                                .map(|(l, r)| format!("{l}:{r}"))
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            )
+        },
     }
 }
 

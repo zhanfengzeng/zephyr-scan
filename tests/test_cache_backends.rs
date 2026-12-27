@@ -203,6 +203,7 @@ async fn report_queries_are_tenant_scoped() {
         body_size: 10,
         max_severity: "none".to_string(),
         explain: None,
+        coverage: None,
         engines: String::new(),
         payload_hash: format!("hash-{marker}-{tenant}"),
     };

@@ -57,7 +57,9 @@ impl ReportStore {
                 engines TEXT NOT NULL DEFAULT '',
                 payload_hash VARCHAR(64) NOT NULL DEFAULT '',
                 tenant VARCHAR(64) NOT NULL DEFAULT 'default',
-                explain TEXT
+                explain TEXT,
+                coverage TEXT,
+                coverage TEXT
             )",
         )
         .execute(&self.pool)
@@ -75,6 +77,10 @@ impl ReportStore {
             "ALTER TABLE scan_records ADD COLUMN tenant VARCHAR(64) NOT NULL DEFAULT 'default'",
             // V2: the verdict explanation persists with the record.
             "ALTER TABLE scan_records ADD COLUMN explain TEXT",
+            "ALTER TABLE scan_records ADD COLUMN coverage TEXT",
+            // W1: the coverage vector persists per scan — the trend
+            // endpoint's data source.
+            "ALTER TABLE scan_records ADD COLUMN coverage TEXT",
         ] {
             sqlx::query(column).execute(&self.pool).await.ok();
         }
@@ -146,8 +152,8 @@ impl ReportStore {
             "INSERT INTO scan_records
                 (id, timestamp, source, format, verdict, score, finding_count,
                  rule_ids, cache_hit, precheck_rejected, elapsed_ms, body_size,
-                 max_severity, engines, payload_hash, tenant, explain)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 max_severity, engines, payload_hash, tenant, explain, coverage)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.timestamp)
@@ -166,6 +172,7 @@ impl ReportStore {
         .bind(&record.payload_hash)
         .bind(&record.tenant)
         .bind(&record.explain)
+        .bind(&record.coverage)
         .execute(&self.pool)
         .await
         .map_err(|e| crate::Error::Other(anyhow::anyhow!("failed to insert report record: {e}")))?;
@@ -413,6 +420,7 @@ impl ReportStore {
                     .try_get::<String, _>("tenant")
                     .unwrap_or_else(|_| "default".to_string()),
                 explain: row.try_get("explain").ok(),
+                coverage: row.try_get("coverage").ok(),
                 id: row.get("id"),
                 timestamp: row.get("timestamp"),
                 source: row.get("source"),

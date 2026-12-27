@@ -67,6 +67,8 @@ pub struct ScanRecord {
     /// written before the field existed.
     #[serde(default)]
     pub explain: Option<String>,
+    #[serde(default)]
+    pub coverage: Option<String>,
 }
 
 /// Summary statistics.
@@ -190,6 +192,7 @@ mod tests {
             engines: "ai,rule".to_string(),
             payload_hash: "deadbeef".to_string(),
             explain: None,
+            coverage: None,
         }
     }
 
