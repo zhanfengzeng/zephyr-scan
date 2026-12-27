@@ -25,6 +25,7 @@ mod tests;
 
 // Re-export so route registration (below) and the tests keep their paths.
 pub(crate) use crate::server::capabilities::capabilities as capabilities_handler;
+pub(crate) use crate::server::deep_health::*;
 pub(crate) use crate::server::diff::scan_diff as scan_diff_pub;
 pub(crate) use crate::server::ops::*;
 pub(crate) use feedback::*;
@@ -88,7 +89,10 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/rules/test", post(rules_test))
             .route("/api/v1/config/drift", get(config_drift))
             .route("/api/v1/alerts/status", get(alerts_status))
-            .route("/api/v1/scan/diff", post(scan_diff_pub));
+            .route("/api/v1/scan/diff", post(scan_diff_pub))
+            .route("/health/deep", get(deep_health))
+            .route("/api/v1/rules/lint", get(rules_lint))
+            .route("/api/v1/audit/verify", get(audit_verify))
     }
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`

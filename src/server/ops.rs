@@ -184,6 +184,40 @@ pub(crate) async fn rules_test(
         .into_response()
 }
 
+// ── Y3: Rule lint ─────────────────────────────────────────────────────
+
+/// GET /api/v1/rules/lint — quality check on the loaded rule set.
+pub(crate) async fn rules_lint() -> impl IntoResponse {
+    axum::Json(crate::pipeline::rules::lint())
+}
+
+// ── Y5: Audit chain verification ─────────────────────────────────────
+
+/// GET /api/v1/audit/verify — walk the tamper-evident audit chain.
+/// Returns the chain length and whether verification passed.
+pub(crate) async fn audit_verify() -> impl IntoResponse {
+    let (len, result, recent) = match crate::util::audit_chain::global_chain().lock() {
+        Ok(chain) => (
+            chain.len(),
+            chain.verify(),
+            chain
+                .links()
+                .iter()
+                .rev()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
+        Err(_) => (0, Err(0), Vec::new()),
+    };
+    axum::Json(serde_json::json!({
+        "chain_length": len,
+        "verified": result.is_ok(),
+        "break_at": result.err(),
+        "recent": recent,
+    }))
+}
+
 // ── X3: Alerts status ─────────────────────────────────────────────────
 
 /// GET /api/v1/alerts/status — the webhook alert configuration.

@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod capabilities;
+pub mod deep_health;
 pub mod diff;
 pub mod http;
 pub mod icap;

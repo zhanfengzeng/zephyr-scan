@@ -85,6 +85,69 @@ impl IpRateLimiter {
 /// Cleanup threshold for the bucket map (see [`IpRateLimiter::allow`]).
 const MAX_TRACKED_IPS: usize = 65_536;
 
+/// Y4: per-tenant rate limiter — same token-bucket mechanism as the
+/// per-IP limiter, keyed on the resolved tenant instead of the peer
+/// address. Deployments with shared egress IPs get per-tenant fairness.
+pub struct TenantRateLimiter {
+    buckets: Mutex<HashMap<String, Bucket>>,
+}
+
+impl TenantRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether a request from `tenant` is admissible under `limit_per_min`.
+    /// `0` disables (always admissible). Works identically to the IP
+    /// limiter's semantics, including lazy cleanup.
+    pub fn allow(&self, tenant: &str, limit_per_min: u32) -> bool {
+        if limit_per_min == 0 {
+            return true;
+        }
+        let Ok(mut buckets) = self.buckets.lock() else {
+            return true; // lock poisoning disables the limit, not the service
+        };
+        let now = Instant::now();
+        let capacity = f64::from(limit_per_min);
+        let refill_per_sec = capacity / 60.0;
+
+        if buckets.len() > MAX_TRACKED_IPS {
+            buckets.retain(|_, b| now.duration_since(b.updated).as_secs() < 120);
+        }
+
+        let bucket = buckets.entry(tenant.to_string()).or_insert(Bucket {
+            allowance: capacity,
+            updated: now,
+        });
+        let elapsed = now.duration_since(bucket.updated).as_secs_f64();
+        bucket.allowance = (bucket.allowance + elapsed * refill_per_sec).min(capacity);
+        bucket.updated = now;
+
+        if bucket.allowance >= 1.0 {
+            bucket.allowance -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for TenantRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process-wide tenant limiter (Y4).
+static TENANT_LIMITER: std::sync::OnceLock<TenantRateLimiter> = std::sync::OnceLock::new();
+
+/// The shared tenant limiter instance.
+pub fn tenant_global() -> &'static TenantRateLimiter {
+    TENANT_LIMITER.get_or_init(TenantRateLimiter::new)
+}
+
 /// The process-wide limiter shared by every HTTP request.
 static LIMITER: std::sync::OnceLock<IpRateLimiter> = std::sync::OnceLock::new();
 

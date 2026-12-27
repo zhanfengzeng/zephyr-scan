@@ -18,6 +18,7 @@ pub mod coverage;
 pub mod decode;
 pub mod explain;
 pub mod feedback;
+pub mod fuzzy;
 pub mod heuristic;
 pub mod ioc;
 pub mod llm;
