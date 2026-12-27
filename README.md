@@ -50,10 +50,9 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **📊 Coverage transparency** — every scan carries a coverage vector (which attack families were examined, by which layer); `GET /api/v1/coverage/trend` shows whether blind spots are shrinking over time
 - **🛡️ Trust-tiered rules** — provenance labels (curated / distributed / imported / unknown) on every finding; imported rules default to observe mode; `GET /api/v1/rules/reputation` ranks rules by effectiveness
 - **🌐 Multi-language injection defense** — 25 prompt-injection markers in English, Chinese, Russian, Arabic — always-on, no LLM needed; a base defense layer, not an optional feature
-- **🧬 Fuzzy hashing** — variant detection beyond exact SHA-256: n-gram similarity identifies payload VARIANTS (the same malware with a changed timestamp), not just identical bytes
-- **🔐 Tamper-evident audit chain** — every security-relevant event is HMAC-SHA-256 chained to the previous entry; `GET /api/v1/audit/verify` detects any tampering
+- **🔐 Tamper-evident audit chain** — security-relevant events (rule reloads, auth rejections) are HMAC-SHA-256 chained; `GET /api/v1/audit/verify` detects tampering (process-lifetime scope; key from deployment config)
 - **🏥 Deep health checks** — `GET /health/deep` reports per-dependency status (rules, IOC, AI model, cache, report store, alerts)
-- **📋 Quarantine storage** — encrypted-at-rest payload storage with TTL expiry and size caps; `GET /api/v1/quarantine/list` for inspection
+- **📋 Quarantine storage** — obfuscated-at-rest (XOR) payload storage with TTL expiry and size caps; `GET /api/v1/quarantine/list` for inspection
 - **⚡ Webhook alerts** — push malicious/error verdicts as HMAC-signed webhooks; non-blocking, never fails a scan
 
 ## 🧬 Detection Layers
