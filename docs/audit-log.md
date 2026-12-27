@@ -56,3 +56,8 @@ over the DERIVED name list.
 | 5-version round | V4-V5 | Always-on injection probe, monitor-with-expiry window | fixed | `18ba670` |
 
 | W-round (2026-12-27) | W1-W5 | Coverage persistence, escape attribution, families JSON, IOC correlation, LLM evidence | fixed | `b054f41` |
+
+| X-round (2026-12-27) | X1+X7+X10 | Scan replay, rule sandbox, config drift | fixed | `b930441` |
+| X-round | X3 | Webhook alert system | fixed | `2983d87` |
+| X-round | X2+X5+X6 | Per-stage timings, ClamAV import, scan diffing | fixed | `7b2ca4f` |
+| X-round | X4+X8+X9 | Policy DSL, TI feed ingestion, batch streaming | fixed | `ff08cbf` |
