@@ -15,6 +15,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+/// Audit-chain settings (P0-A). The HMAC key binds the process-global
+/// tamper-evident chain; see `src/util/audit_chain.rs`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AuditConfig {
+    /// HMAC-SHA256 key for the audit chain. Empty (default) = the built-in
+    /// constant: the chain still detects casual tampering, but does not
+    /// protect against an attacker who has read the source (documented in
+    /// SECURITY.md). Set via config or env `ZEPHYR_AUDIT__CHAIN_KEY`.
+    #[serde(default)]
+    pub chain_key: String,
+}
+
 /// Fully resolved runtime configuration.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Settings {
@@ -36,6 +48,11 @@ pub struct Settings {
     pub report: ReportConfig,
     #[serde(default)]
     pub quarantine: crate::server::quarantine::QuarantineConfig,
+    /// Audit chain (P0-A). Whole section is startup-frozen: the chain
+    /// key is bound once and re-keying mid-process would invalidate every
+    /// prior entry.
+    #[serde(default)]
+    pub audit: AuditConfig,
     #[serde(default)]
     pub acl: AclConfig,
     #[serde(default)]

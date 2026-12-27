@@ -87,6 +87,16 @@ impl AuditChain {
         &self.links
     }
 
+    /// Test-only: rewrite a recorded event in place, simulating an edit of
+    /// the stored audit log (P0-C). The re-write does NOT recompute the
+    /// hash — that is exactly what real tampering looks like to `verify`.
+    #[cfg(test)]
+    pub(crate) fn tamper_for_test(&mut self, seq: u64) {
+        if let Some(link) = self.links.iter_mut().find(|l| l.seq == seq) {
+            link.event = "TAMPERED".to_string();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.links.len()
     }
@@ -96,10 +106,23 @@ impl AuditChain {
     }
 }
 
-/// The process-global audit chain (Y5). Keyed with a deployment-specific
-/// secret; for now a derived constant (a full deployment story would use
-/// a proper key file or KMS).
 static GLOBAL_CHAIN: std::sync::OnceLock<std::sync::Mutex<AuditChain>> = std::sync::OnceLock::new();
+
+/// P0-A: initialize the global audit chain with a deployment-provided key.
+/// Called from main() at startup. An empty key falls back to the built-in
+/// constant — the chain still works, but does not protect against an
+/// attacker who has read the source (documented in SECURITY.md).
+pub fn init_global_chain(key: &[u8]) {
+    let effective = if key.is_empty() {
+        b"zephyrscan-audit-chain-v1".to_vec()
+    } else {
+        key.to_vec()
+    };
+    // If the chain already exists, keep it — the hash chain must stay
+    // append-only; changing the key mid-process would invalidate every
+    // prior entry.
+    let _ = GLOBAL_CHAIN.set(std::sync::Mutex::new(AuditChain::new(effective)));
+}
 
 /// Access the global audit chain for appending events.
 pub fn global_chain() -> &'static std::sync::Mutex<AuditChain> {

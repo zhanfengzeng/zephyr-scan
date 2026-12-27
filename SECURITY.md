@@ -72,3 +72,21 @@ The quarantine store (`server/quarantine.rs`) obfuscates payloads at rest
 with XOR, not encryption. XOR prevents casual inspection but does not
 resist a determined attacker who obtains the storage volume. A full
 AES-GCM implementation with a managed key is the correct fix.
+
+## Known Risk: Audit Chain Key Defaults to a Built-In Constant
+
+The tamper-evident audit chain (`util/audit_chain.rs`) is keyed with
+`audit.chain_key` (env `ZEPHYR_AUDIT__CHAIN_KEY`). When that setting is
+empty — the shipped default — a built-in constant is used instead. Anyone
+who has read this source can then recompute the entire chain and forge
+valid-looking entries. Set a high-entropy key (e.g. `openssl rand -hex
+32`) before relying on the chain for compliance evidence. The chain is
+also process-lifetime scoped: it lives in memory and does not survive a
+restart, so events that must outlive the process belong in SIEM export.
+
+## Known Risk: Quarantine/Audit At-Rest Material Is Not Centrally Managed
+
+Neither the XOR obfuscation key nor the audit chain key integrates with a
+KMS or secret manager; both are plain config values. Deployments with a
+managed-secret story should inject them via environment variables and
+restrict config-file read access accordingly.

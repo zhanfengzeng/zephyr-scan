@@ -1,0 +1,41 @@
+# =============================================================================
+#  ZephyrScan — Audit chain
+# =============================================================================
+#
+#  Security-relevant events (rule reloads and failed attempts, auth
+#  rejections) are recorded in a tamper-evident hash chain: each entry is
+#  HMAC-SHA-256-signed over the previous entry's hash, so removing or
+#  editing any entry breaks every later verification.
+#  GET /api/v1/audit/verify walks the chain and reports where, if
+#  anywhere, it breaks.
+#
+#  The key
+#  -------
+#  chain_key is the HMAC key binding the chain. With the empty default a
+#  built-in constant is used: the chain still detects casual tampering,
+#  but anyone who has read the source can recompute the whole chain and
+#  forge entries. For a real deployment, set a high-entropy secret here
+#  or via the environment (ZEPHYR_AUDIT__CHAIN_KEY) — generate one with,
+#  for example:
+#
+#      openssl rand -hex 32
+#
+#  The key is bound once at startup: a config reload changes nothing
+#  until restart (re-keying a live chain would invalidate every prior
+#  entry, so reload deliberately refuses to apply it).
+#
+#  Scope note: the chain lives in process memory for its lifetime. It is
+#  the compliance view of "what security-relevant things happened", not
+#  a persistent audit log — pair it with SIEM export (siem.toml.example)
+#  for events that must survive a restart.
+# =============================================================================
+
+[audit]
+
+# HMAC-SHA-256 key for the audit chain
+#   Type:    String
+#   Default: "" (built-in constant — see the key discussion above)
+#   Meaning: High-entropy secret; hex from `openssl rand -hex 32` is a
+#            reasonable shape. Empty keeps the built-in constant and the
+#            reduced guarantees described above.
+chain_key = ""

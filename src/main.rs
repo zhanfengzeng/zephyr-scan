@@ -126,6 +126,9 @@ async fn main() -> Result<()> {
 
     // Load YARA rule corpus. A corpus that fails to compile is a deployment
     // error — fail loudly rather than silently running with weaker rules.
+    // P0-A: audit chain key from deployment config.
+    zephyr_scan::util::audit_chain::init_global_chain(settings.audit.chain_key.as_bytes());
+
     // E4: observe mode from live config (default ON — imported rules
     // record, they do not block, until the operator escalates trust).
     zephyr_scan::pipeline::rules::set_observe_mode(settings.scan.imported_rules_observe);

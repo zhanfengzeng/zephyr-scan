@@ -197,6 +197,13 @@ const SECTION_POLICIES: &[(&str, Policy)] = &[
         },
     ),
     (
+        "audit",
+        Policy::FrozenSection {
+            reason: "the chain key is bound once at startup; re-keying mid-process would invalidate every prior entry",
+            live: &[],
+        },
+    ),
+    (
         "reload",
         Policy::FrozenSection {
             reason: "the reload watcher is built once, at startup",
@@ -666,6 +673,9 @@ pub fn merge(current: &Settings, mut candidate: Settings) -> Settings {
     candidate.model_dist = current.model_dist.clone();
     candidate.sandbox.endpoint = current.sandbox.endpoint.clone();
     candidate.slo.window = current.slo.window;
+    // P0-A: the chain is keyed at startup and is append-only; a reloaded
+    // key must never silently re-bind it.
+    candidate.audit = current.audit.clone();
     candidate
 }
 
@@ -1402,6 +1412,7 @@ mod tests {
                 "rules_dist.*" => candidate.rules_dist.interval_secs += 1,
                 "model_dist.*" => candidate.model_dist.interval_secs += 1,
                 "quarantine.*" => candidate.quarantine.enabled = !candidate.quarantine.enabled,
+                "audit.*" => candidate.audit.chain_key = "rekeyed-at-runtime".into(),
                 "tls.*" => candidate.tls.handshake_timeout_ms += 1,
 
                 "logging.*" => candidate.logging.level = "trace".into(),

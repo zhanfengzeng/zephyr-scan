@@ -26,6 +26,10 @@ pub(crate) async fn rules_reload(State(state): State<AppState>) -> impl IntoResp
             // management action — it belongs in the audit stream, not only
             // the operational log.
             tracing::info!(target: "audit", event = "rules.reload", rules = count, dir = %dir.display());
+            // P0-B: the audit CHAIN, not just the log — rule changes alter
+            // the verdict semantics of every later scan, so they must be
+            // answerable from the tamper-evident stream.
+            crate::util::audit_chain::audit("rules.reload");
             tracing::info!(rules = count, dir = %dir.display(), "rule engine hot-reloaded");
             (
                 StatusCode::OK,
@@ -33,7 +37,11 @@ pub(crate) async fn rules_reload(State(state): State<AppState>) -> impl IntoResp
             )
         }
         Err(err) => {
-            tracing::error!(error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
+            tracing::error!(target: "audit", event = "rules.reload_failed", error = %err, dir = %dir.display(), "rule reload failed, keeping old engine");
+            // P0-B: failures belong in the chain too — without them the
+            // chain can only prove the success path, and operations cannot
+            // tell "nothing was attempted" from "someone tried and failed".
+            crate::util::audit_chain::audit("rules.reload_failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 // L1: fixed message — the error detail (paths, causes) stays in
@@ -53,6 +61,7 @@ pub(crate) async fn rules_rollback() -> impl IntoResponse {
         Ok(version) => {
             let count = pipeline::rules::rule_count();
             tracing::info!(target: "audit", event = "rules.rollback", version = %version, rules = count);
+            crate::util::audit_chain::audit("rules.rollback");
             tracing::info!(version = %version, rules = count, "rule engine rolled back");
             (
                 StatusCode::OK,
@@ -60,7 +69,8 @@ pub(crate) async fn rules_rollback() -> impl IntoResponse {
             )
         }
         Err(err) => {
-            tracing::warn!(error = %err, "rule rollback failed");
+            tracing::warn!(target: "audit", event = "rules.rollback_failed", error = %err, "rule rollback failed");
+            crate::util::audit_chain::audit("rules.rollback_failed");
             (
                 StatusCode::CONFLICT,
                 // L1: fixed message — the error detail (paths, causes) stays in
@@ -77,6 +87,7 @@ pub(crate) async fn rules_redo() -> impl IntoResponse {
         Ok(version) => {
             let count = pipeline::rules::rule_count();
             tracing::info!(target: "audit", event = "rules.redo", version = %version, rules = count);
+            crate::util::audit_chain::audit("rules.redo");
             tracing::info!(version = %version, rules = count, "rule engine redone");
             (
                 StatusCode::OK,
@@ -84,7 +95,8 @@ pub(crate) async fn rules_redo() -> impl IntoResponse {
             )
         }
         Err(err) => {
-            tracing::warn!(error = %err, "rule redo failed");
+            tracing::warn!(target: "audit", event = "rules.redo_failed", error = %err, "rule redo failed");
+            crate::util::audit_chain::audit("rules.redo_failed");
             (
                 StatusCode::CONFLICT,
                 // L1: fixed message — the error detail (paths, causes) stays in

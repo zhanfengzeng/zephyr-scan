@@ -273,22 +273,22 @@ pub(crate) async fn rules_lint() -> impl IntoResponse {
 
 /// GET /api/v1/audit/verify — walk the tamper-evident audit chain.
 /// Returns the chain length and whether verification passed.
-pub(crate) async fn audit_verify() -> impl IntoResponse {
-    let (len, result, recent) = match crate::util::audit_chain::global_chain().lock() {
-        Ok(chain) => (
-            chain.len(),
-            chain.verify(),
-            chain
-                .links()
-                .iter()
-                .rev()
-                .take(10)
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
-        Err(_) => (0, Err(0), Vec::new()),
-    };
-    axum::Json(serde_json::json!({
+/// Render the `/api/v1/audit/verify` response for a given chain
+/// (P0-C). The endpoint and the tests share this one function, so the
+/// response shape the tests pin is the shape the endpoint serves — it
+/// cannot drift between "internal algorithm verified" and "what the
+/// operator actually sees".
+pub(crate) fn audit_verify_json(chain: &crate::util::audit_chain::AuditChain) -> serde_json::Value {
+    let len = chain.len();
+    let result = chain.verify();
+    let recent = chain
+        .links()
+        .iter()
+        .rev()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>();
+    serde_json::json!({
         "chain_length": len,
         // P0-1: an empty chain is NOT "verified" — "never recorded" is
         // distinguishable from "recorded and intact". null ≠ true.
@@ -296,7 +296,18 @@ pub(crate) async fn audit_verify() -> impl IntoResponse {
         "state": if len == 0 { "empty" } else if result.is_ok() { "intact" } else { "tampered" },
         "break_at": result.err(),
         "recent": recent,
-    }))
+    })
+}
+
+pub(crate) async fn audit_verify() -> impl IntoResponse {
+    // A poisoned lock renders like an empty chain: chain_length 0,
+    // verified null, state "empty" — never "intact", which would be the
+    // fail-open direction for a verification endpoint.
+    let json = match crate::util::audit_chain::global_chain().lock() {
+        Ok(chain) => audit_verify_json(&chain),
+        Err(_) => audit_verify_json(&crate::util::audit_chain::AuditChain::new(Vec::new())),
+    };
+    axum::Json(json)
 }
 
 // ── X3: Alerts status ─────────────────────────────────────────────────
@@ -441,4 +452,84 @@ pub(crate) async fn config_drift(State(state): State<AppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+// ── P0-C: audit_verify response-shape tests ───────────────────────────
+//
+// The chain's internal algorithm is tested in `src/util/audit_chain.rs`;
+// these pin the OPERATOR-VISIBLE shape. `empty_chain_verifies` once
+// froze the wrong semantics into a test and survived two audit rounds —
+// the fix is only real if the endpoint's response cannot regress the
+// same way.
+#[cfg(test)]
+mod audit_verify_tests {
+    use super::*;
+    use crate::util::audit_chain::AuditChain;
+
+    fn chain_with(events: &[&str]) -> AuditChain {
+        let mut chain = AuditChain::new(b"ops-test-key".to_vec());
+        for event in events {
+            chain.append(event);
+        }
+        chain
+    }
+
+    /// Positive: a recorded, intact chain reports `verified: true` and
+    /// `state: "intact"` — the ordinary case.
+    #[test]
+    fn intact_chain_reports_true_and_intact() {
+        let json = audit_verify_json(&chain_with(&[
+            "rules.reload",
+            "auth.api_key_rejected",
+            "rules.rollback",
+        ]));
+        assert_eq!(json["chain_length"], 3);
+        assert_eq!(json["verified"], serde_json::Value::Bool(true));
+        assert_eq!(json["state"], "intact");
+        assert_eq!(json["break_at"], serde_json::Value::Null);
+        // The most recent event is surfaced first.
+        assert_eq!(json["recent"][0]["event"], "rules.rollback");
+        assert_eq!(json["recent"].as_array().map(Vec::len), Some(3));
+    }
+
+    /// Boundary: an empty chain reports `verified: null` (NOT true) and
+    /// `state: "empty"` — "nothing was ever recorded" stays
+    /// distinguishable from "recorded and intact". This is the P0-1
+    /// semantic; this test is what stops a future refactor from quietly
+    /// reporting `true` on a chain no event ever touched.
+    #[test]
+    fn empty_chain_reports_null_not_true() {
+        let json = audit_verify_json(&chain_with(&[]));
+        assert_eq!(json["chain_length"], 0);
+        assert_eq!(json["verified"], serde_json::Value::Null);
+        assert_eq!(json["state"], "empty");
+        assert_eq!(json["break_at"], serde_json::Value::Null);
+        assert_eq!(json["recent"].as_array().map(Vec::len), Some(0));
+    }
+
+    /// Negative: a tampered chain reports `verified: false`,
+    /// `state: "tampered"`, and `break_at` pointing at the first link
+    /// whose recorded hash no longer matches — the operator's pointer
+    /// into where the log was edited.
+    #[test]
+    fn tampered_chain_reports_false_with_break_point() {
+        let mut chain = chain_with(&["e1", "e2", "e3"]);
+        chain.tamper_for_test(2);
+        let json = audit_verify_json(&chain);
+        assert_eq!(json["chain_length"], 3);
+        assert_eq!(json["verified"], serde_json::Value::Bool(false));
+        assert_eq!(json["state"], "tampered");
+        assert_eq!(json["break_at"], 2);
+    }
+
+    /// Boundary: the `recent` window is capped at 10 links — a long-lived
+    /// process must not return an unbounded array.
+    #[test]
+    fn recent_window_is_capped_at_ten() {
+        let events: Vec<String> = (0..25).map(|i| format!("event-{i}")).collect();
+        let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+        let json = audit_verify_json(&chain_with(&refs));
+        assert_eq!(json["chain_length"], 25);
+        assert_eq!(json["recent"].as_array().map(Vec::len), Some(10));
+    }
 }

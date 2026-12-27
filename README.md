@@ -50,7 +50,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **📊 Coverage transparency** — every scan carries a coverage vector (which attack families were examined, by which layer); `GET /api/v1/coverage/trend` shows whether blind spots are shrinking over time
 - **🛡️ Trust-tiered rules** — provenance labels (curated / distributed / imported / unknown) on every finding; imported rules default to observe mode; `GET /api/v1/rules/reputation` ranks rules by effectiveness
 - **🌐 Multi-language injection defense** — 25 prompt-injection markers in English, Chinese, Russian, Arabic — always-on, no LLM needed; a base defense layer, not an optional feature
-- **🔐 Tamper-evident audit chain** — security-relevant events (rule reloads, auth rejections) are HMAC-SHA-256 chained; `GET /api/v1/audit/verify` detects tampering (process-lifetime scope; key from deployment config)
+- **🔐 Tamper-evident audit chain** — security-relevant events (rule reloads, rollbacks, redos — success and failure — and auth rejections) are HMAC-SHA-256 chained; `GET /api/v1/audit/verify` detects tampering (process-lifetime scope; key from `audit.chain_key` in the config — the empty default is a built-in constant and does not protect against an attacker who has read the source)
 - **🏥 Deep health checks** — `GET /health/deep` reports per-dependency status (rules, IOC, AI model, cache, report store, alerts)
 - **📋 Quarantine storage** — obfuscated-at-rest (XOR) payload storage with TTL expiry and size caps; `GET /api/v1/quarantine/list` for inspection
 - **⚡ Webhook alerts** — push malicious/error verdicts as HMAC-signed webhooks; non-blocking, never fails a scan
