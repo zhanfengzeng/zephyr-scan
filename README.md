@@ -45,11 +45,11 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **♻️ Live policy reload** — change thresholds, ACLs, RBAC keys and tenant policy without a restart, on SIGHUP or file change; a config that fails to parse or validate is refused and the running one is kept
 - **🔎 Transparent verdicts** — every scan carries an `explain` section: the evidence that drove the score with fusion weights, what the exception list pardoned, which layers ran without a hit; `GET /api/v1/capabilities` declares what the engine can and cannot judge, derived from the live configuration
 - **🧭 String IOCs** — besides payload-hash blocklists, match URLs, domains and IPs from the indicator corpus against extracted document text (word-boundary matching, no substring false positives)
-- **📚 Opt-in rule library** — ~28,000 community YARA rules (5 mirrors incl. YARA Forge) behind `scan.rules_imported_enabled`, compiled fault-tolerantly; community rules run in **observe mode** (they record, they cannot block — an explicit fusion contract)
+- **📚 Opt-in rule library** — 28,000+ community YARA rules (5 mirrors) behind `scan.rules_imported_enabled`, compiled fault-tolerantly; community rules run in **observe mode** (they record, they cannot block — an explicit fusion contract)
 - **🔍 Active adversarial probe** — `POST /api/v1/scan?mutation_probe=N` generates N semantic-equivalence variants of your payload and reports which mutations would escape detection: the attacker's question, asked before the attacker arrives
 - **📊 Coverage transparency** — every scan carries a coverage vector (which attack families were examined, by which layer); `GET /api/v1/coverage/trend` shows whether blind spots are shrinking over time
 - **🛡️ Trust-tiered rules** — provenance labels (curated / distributed / imported / unknown) on every finding; imported rules default to observe mode; `GET /api/v1/rules/reputation` ranks rules by effectiveness
-- **🌐 Multi-language injection defense** — 30 prompt-injection markers in English, Chinese, Russian, Arabic — always-on, no LLM needed; a base defense layer, not an optional feature
+- **🌐 Multi-language injection defense** — 25 prompt-injection markers in English, Chinese, Russian, Arabic — always-on, no LLM needed; a base defense layer, not an optional feature
 
 ## 🧬 Detection Layers
 
@@ -153,6 +153,15 @@ Each stage may append findings; the verdict stage fuses them into a final decisi
 | ❌ `error` | Stage failure — always blocks (fail-closed) |
 
 ## 🚀 Quick Start
+
+> **⚠️ Before you build**: the full rule set lives in a separate repository.
+> Clone it **before starting** — without it the engine runs on 24 built-in
+> signatures only (the log will note the fallback).
+>
+> ```bash
+> git clone https://github.com/zhanfengzeng/zephyr-scan-signatures.git
+> ```
+> Place it at `./zephyr-scan-signatures` next to the engine repo.
 
 ```bash
 cargo build --release
@@ -295,7 +304,7 @@ security-relevant ones additionally in [SECURITY.md](SECURITY.md).
 
 ## 📚 Signatures
 
-Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — ~6,000 YARA rules across 758 files, ~3,000 IOC hashes (counted from the repo).
+Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — 1,694 YARA files (28,175 compiled rules) and 144,050 IOC entries across 5 community mirrors. See that repo's README for current counts.
 
 ```toml
 [scan]

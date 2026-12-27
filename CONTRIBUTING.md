@@ -13,7 +13,7 @@ cargo build
 cargo test
 ```
 
-Rust toolchain: stable, MSRV 1.80. The engine runs (and its tests pass)
+Rust toolchain: stable, MSRV 1.89. The engine runs (and its tests pass)
 without any external services — Redis/Postgres are optional integrations.
 
 ## The non-negotiable invariants

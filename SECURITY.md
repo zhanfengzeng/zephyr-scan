@@ -65,3 +65,10 @@ In scope: everything in this repository and the
 detection-disablement channel — signing-key handling reports are welcome).
 Out of scope: the deployments around the engine (proxies, sidecars,
 secret managers).
+
+## Known Risk: Quarantine Storage Obfuscation
+
+The quarantine store (`server/quarantine.rs`) obfuscates payloads at rest
+with XOR, not encryption. XOR prevents casual inspection but does not
+resist a determined attacker who obtains the storage volume. A full
+AES-GCM implementation with a managed key is the correct fix.
