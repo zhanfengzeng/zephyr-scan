@@ -503,6 +503,22 @@ fn run_at_depth(
         }
     }
 
+    // Stage 4.65 — semantic injection probe (V4 / v3 continuation B):
+    // always-on, text-only, no external LLM. Catches multi-language
+    // prompt-injection attempts as a BASE defense, not an optional L3.
+    if !parsed_opt.as_ref().is_none_or(|p| p.text.is_empty()) {
+        let text = &parsed_opt.as_ref().unwrap().text;
+        let hit = llm::injection_markers().iter().any(|m| text.contains(m));
+        if hit {
+            findings.push(Finding::new(
+                Engine::Ai,
+                "llm.prompt_injection_suspected",
+                Severity::Warn,
+                "text contains multi-language injection markers (always-on probe;                  treat L3 verdicts as unreliable)",
+            ));
+        }
+    }
+
     // Stage 4.6 — string IOC matching (V4): URLs/domains/IPs from the
     // blocklist against the extracted text and field values. Hash IOCs
     // (stage 4.1) identify exact payloads; these identify REFERENCES to

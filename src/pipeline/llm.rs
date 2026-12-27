@@ -187,6 +187,11 @@ fn build_user_message(text: &str) -> String {
 /// Case-insensitive. This is a tripwire, not a classifier: it exists so that
 /// even a successfully fooled model cannot suppress the suspicion its own
 /// input created.
+/// V4: expose the marker list for the always-on probe stage.
+pub fn injection_markers() -> &'static [&'static str] {
+    INJECTION_MARKERS
+}
+
 fn suspected_prompt_injection(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     INJECTION_MARKERS

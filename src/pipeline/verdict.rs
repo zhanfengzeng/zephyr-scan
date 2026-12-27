@@ -55,6 +55,8 @@ pub struct Decision {
     pub action: Action,
     /// True when shadow mode suppressed enforcement (action recorded only).
     pub shadowed: bool,
+    /// V5: when the score is near-block but under — a watch window.
+    pub monitor_window_secs: Option<u64>,
 }
 
 /// Whether a finding came from an observe-tier rule (E5): the rule layer
@@ -184,11 +186,20 @@ pub fn decide(findings: &mut [Finding], cfg: &ScanConfig) -> Decision {
         (action, false)
     };
 
+    // V5: monitor window — score in the upper suspicious band triggers
+    // an observation hint (allow now, escalate on repetition).
+    let monitor_window = if score >= cfg.block_threshold * 0.75 && score < cfg.block_threshold {
+        Some(7 * 24 * 3600)
+    } else {
+        None
+    };
+
     Decision {
         verdict,
         score,
         action,
         shadowed,
+        monitor_window_secs: monitor_window,
     }
 }
 
