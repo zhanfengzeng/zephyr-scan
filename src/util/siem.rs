@@ -735,6 +735,7 @@ mod tests {
                 shadowed: false,
             },
             coverage_compact: Vec::new(),
+            stage_timings: Vec::new(),
         });
         let ev = SiemEvent::from_scan(&rep, Source::Http, "xml", 128, false, "acme");
         let digest = ev.explain.as_ref().expect("digest attached");

@@ -53,6 +53,7 @@ use crate::server::AppState;
 /// Lifecycle state of an asynchronous scan task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)] // design choice
 pub enum TaskStatus {
     /// Accepted, not yet started.
     Pending,
@@ -126,6 +127,7 @@ pub struct BatchResult {
 /// Outcome of a single batch item.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)] // Report variant carries a full ScanReport by design
 pub enum BatchOutcome {
     Report(ScanReport),
     Error(String),

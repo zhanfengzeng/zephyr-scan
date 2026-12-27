@@ -107,6 +107,9 @@ pub struct SiemDigest {
     /// F1: coverage vector in compact form, capped for SIEM line length.
     #[serde(default)]
     pub coverage: Vec<String>,
+    /// X2: per-stage timing summary ("rules:12ms|parser:3ms|…").
+    #[serde(default)]
+    pub timings: String,
 }
 
 impl VerdictExplanation {
@@ -137,6 +140,12 @@ impl VerdictExplanation {
                 .take(4)
                 .collect(),
             coverage: self.coverage_compact.iter().take(6).cloned().collect(),
+            timings: self
+                .stage_timings
+                .iter()
+                .map(|(s, ms)| format!("{s}:{ms}ms"))
+                .collect::<Vec<_>>()
+                .join("|"),
         }
     }
 }
@@ -154,6 +163,10 @@ pub struct VerdictExplanation {
     /// F1: compact coverage strings for the SIEM digest.
     #[serde(default)]
     pub coverage_compact: Vec<String>,
+    /// X2: per-stage wall-clock timings (milliseconds) — the operator's
+    /// answer to "where does my scan time go?"
+    #[serde(default)]
+    pub stage_timings: Vec<(String, u64)>,
 }
 
 impl VerdictExplanation {
@@ -241,6 +254,7 @@ impl VerdictExplanation {
                 shadowed,
             },
             coverage_compact: Vec::new(), // F1: filled by the caller
+            stage_timings: Vec::new(),    // X2: filled by the caller
         }
     }
 

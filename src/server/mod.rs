@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod capabilities;
+pub mod diff;
 pub mod http;
 pub mod icap;
 pub mod ops;

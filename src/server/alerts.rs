@@ -73,7 +73,7 @@ pub fn fire_if_matching(report: &crate::pipeline::ScanReport, tenant: &str) {
         return;
     }
     let verdict_str = format!("{:?}", report.verdict).to_lowercase();
-    if !cfg.on_verdicts.iter().any(|v| *v == verdict_str) {
+    if !cfg.on_verdicts.contains(&verdict_str) {
         return;
     }
 
