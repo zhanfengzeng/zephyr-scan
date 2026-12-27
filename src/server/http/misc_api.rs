@@ -110,6 +110,17 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "rules_loaded": pipeline::rules::rule_count(),
         "rules_backend": pipeline::rules::backend(),
         "rules_version": pipeline::rules::global_version(),
+        // D1: per-source manifest — counts and a content digest per trust
+        // tier, so an operator can see not just "rules changed" but WHICH
+        // trust tier changed and by how much.
+        "rules_tiers": pipeline::rules::global_tier_manifest()
+            .into_iter()
+            .map(|(tier, count, digest)| json!({
+                "tier": tier.as_str(),
+                "rules": count,
+                "digest": digest,
+            }))
+            .collect::<Vec<_>>(),
         "rules_history": pipeline::rules::history_len(),
         "ioc_enabled": scan.ioc_enabled,
         "ioc_loaded": pipeline::ioc::loaded_count(),

@@ -713,6 +713,7 @@ mod tests {
                 severity: Severity::Critical,
                 weight: 1.0,
                 occurrences: 1,
+                source: "rule".to_string(),
             }],
             suppressed: vec![],
             fusion: crate::pipeline::explain::FusionTrace {

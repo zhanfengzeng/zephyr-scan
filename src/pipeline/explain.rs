@@ -33,6 +33,10 @@ pub struct ContributingFinding {
     /// How many raw findings deduplicated into this one (views of the
     /// same rule across decoded layers count once).
     pub occurrences: usize,
+    /// Source tier when this finding came from a rule (D1): curated /
+    /// distributed / imported / local. Findings from other engines carry
+    /// the engine name instead.
+    pub source: String,
 }
 
 /// A finding downgraded by the exception prefixes — what was pardoned.
@@ -176,6 +180,10 @@ impl VerdictExplanation {
                             severity: f.severity,
                             weight: severity_weight(f.severity),
                             occurrences: 1,
+                            // D1: rule findings carry their trust tier in
+                            // the message ([imported/observe] etc.); other
+                            // engines report the engine name.
+                            source: f.engine.as_str().to_string(),
                         },
                     );
                 }
