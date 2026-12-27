@@ -343,6 +343,59 @@ active-content vector dropped, human-readable content preserved — through
 the same mandatory re-scan gate. Off by default: the decline-is-final
 behaviour is the conservative default.
 
+## Quarantine Storage (Y6)
+
+Quarantined payloads are stored (XOR-obfuscated) with TTL expiry:
+
+```toml
+# conf/cdr.toml (or the main config)
+[quarantine]
+enabled = true
+dir = "/var/lib/zephyrscan/quarantine"
+ttl_secs = 604800          # 7 days
+max_bytes = 1073741824      # 1 GiB
+obfuscation_key = "your-secret-here"
+```
+
+**Security note**: XOR is not encryption. It prevents casual inspection
+but not a determined attacker. For sensitive deployments, mount the
+quarantine directory on an encrypted volume.
+
+## Webhook Alerts (X3)
+
+Push notifications when a scan verdict crosses the alert threshold:
+
+```toml
+# conf/zephyrscan.toml
+[alerts]
+enabled = true
+url = "https://your-siem.example.com/hook"
+hmac_key = "your-signing-key"
+on_verdicts = ["malicious", "error"]
+```
+
+The alert body is HMAC-SHA-256 signed (same key derivation as rule
+distribution). Delivery is non-blocking — a failed webhook never fails
+the scan.
+
+## Custom Policy Rules (X4)
+
+```json
+// conf/policies.json
+[
+  {
+    "name": "oversized_attachment",
+    "severity": "warn",
+    "when": { "field": "attachment.data", "length_above": 500000 }
+  },
+  {
+    "name": "shortener_in_message",
+    "severity": "critical",
+    "when": { "field_regex": "body|content", "value_contains": "http://bit.ly/" }
+  }
+]
+```
+
 ## Multi-Tenant Deployment
 
 Two independent switches, both off by default. See `conf/rbac.toml.example` and

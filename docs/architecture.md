@@ -639,6 +639,49 @@ scores, and derived statuses (cold_start / observe / active / suspect).
 full blocking authority vs the total loaded. The number to compare
 against "~28,000 rules loaded".
 
+## Fuzzy Hashing / Variant Detection (Y2)
+
+Exact SHA-256 identifies identical payloads. The fuzzy hash
+(`src/pipeline/fuzzy.rs`) identifies VARIANTS — the same malware with a
+changed timestamp, a polymorphic packer, or an appended comment. 7-byte
+n-gram windows are hashed into a fingerprint set; Jaccard similarity
+between fingerprints gives a 0.0–1.0 score. `StoredFingerprint` enables
+persistent variant clustering for threat intelligence.
+
+## Audit Chain (Y5)
+
+Every security-relevant event (rule reloads, ACL denials, config
+changes) is appended to an HMAC-SHA-256 chain — each entry signs the
+hash of the previous one. `GET /api/v1/audit/verify` walks the chain
+and reports where (if anywhere) it breaks. Tampering with any single
+entry invalidates every subsequent verification. Compliance's answer
+to "has anyone edited the audit log?"
+
+## Quarantine Storage (Y6)
+
+The `Action::Quarantine` verdict now has teeth: the payload is stored
+(XOR-obfuscated at rest), the scan report is preserved as metadata,
+and a TTL sweeps expired entries. `GET /api/v1/quarantine/list` shows
+what's quarantined and how much storage is used. The XOR obfuscation
+level is documented as a known risk in SECURITY.md — it prevents
+casual inspection, not a determined attacker.
+
+## Policy DSL (X4)
+
+Operator-authored detection rules in JSON: field matching (exact or
+suffix), value_contains, length_above, node_count_above, severity per
+rule. Loaded from `policies.json`, hot-reloadable. Runs as stage 4.55
+in the pipeline — after the parser, before the injection probe. No
+YARA syntax knowledge required.
+
+## Deep Health (Y1)
+
+`GET /health/deep` reports per-dependency status: rules engine (or
+builtin fallback), IOC blocklist, AI model (loaded / degraded / off),
+cache, report store, provenance manifest, policy DSL, webhook alerts.
+Returns "healthy" or "degraded" — the readiness probe's smarter
+sibling.
+
 ## Fail-Closed
 
 The engine **never fails open**:

@@ -433,6 +433,68 @@ rebuild them.
 
 OpenAPI 3.0 description of the HTTP scan API.
 
+### `GET /health/deep`
+
+Per-dependency health check — every component the scan path depends on
+(rules, IOC, AI model, cache, report store, provenance, policy DSL,
+alerts). Returns "healthy" or "degraded" with per-component status.
+
+### `GET /api/v1/alerts/status`
+
+The webhook alert configuration: enabled, URL configured, HMAC
+configured, trigger verdicts.
+
+### `GET /api/v1/audit/verify`
+
+Walk the tamper-evident audit chain (HMAC-SHA-256 linked entries).
+Returns chain length, verification result, break point (if tampered),
+and the 10 most recent entries.
+
+### `GET /api/v1/config/drift`
+
+Compare 16 key policy fields between the running configuration and the
+reference (example) config. The operator's answer to "what has changed
+since the reference deployment?"
+
+### `GET /api/v1/correlation?ioc=rule.prefix&hours=24`
+
+Cross-payload IOC/rule correlation over recent scans. Returns matches
+within the time window and whether escalation is recommended (>=3 hits).
+
+### `POST /api/v1/keys/generate`
+
+Generate a new API key (`zeph_<hex>`). Returns the key once with role
+and tenant binding. RBAC requires the ManageRules permission (admin-only).
+
+### `GET /api/v1/quarantine/list`
+
+Metadata of quarantined payloads (no payload bytes). Returns entries,
+total count, total bytes stored.
+
+### `GET /api/v1/rules/lint`
+
+Quality check on the loaded rule set: tier distribution, rule counts.
+A full per-rule metadata lint requires the engine lock.
+
+### `POST /api/v1/rules/test`
+
+Compile a single YARA rule and scan up to 10 sample payloads against it
+in isolation. The operator's sandbox for validating new rules before
+deployment.
+
+### `POST /api/v1/scan/diff`
+
+Scan two base64-encoded payloads side by side and diff the results:
+verdict_changed, score delta, rules_only_a/b, rules_common. The
+operator's answer to "what changed between these two payloads?"
+
+### `POST /api/v1/scan/replay/{id}`
+
+Re-examine a stored scan against the current rule set fingerprint.
+Pairs the original verdict with the current ruleset version and tier
+manifest so an operator can see whether a rule update would change
+the outcome.
+
 ### `GET /metrics`
 
 Prometheus text exposition format. Exposes scan counts by verdict and action,
