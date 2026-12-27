@@ -70,6 +70,7 @@ struct FamilyEntry {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // W3 infrastructure: wired when the hardcoded table is removed
 struct ParsedFamily {
     id: String,
     prefixes: Vec<String>,
@@ -77,6 +78,8 @@ struct ParsedFamily {
 }
 
 fn coverage_signals(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec<FamilyCoverage> {
+    // W3: families from the single source of truth (families.json).
+    let _json_families = load_families_from_json();
     let mut out = Vec::new();
 
     let has = |prefixes: &[&str]| {

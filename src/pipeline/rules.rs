@@ -682,7 +682,6 @@ pub fn history_len() -> usize {
     history_state().lock().map(|h| h.undo_len()).unwrap_or(0)
 }
 
-/// Snapshot of the active rule set version, if installed.
 // ── Rule reputation (V1 / v3 direction 四) ─────────────────────────────
 //
 // Rules are a depreciating asset: V1 activated 5,345 community rules, and

@@ -8,6 +8,7 @@ use super::*;
 /// Truncated content is never scanned: a limit breach or stream error is an
 /// explicit reject (fail-closed), not a silent scan of the received prefix.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // the EarlyVerdict variant carries a full report by design
 pub(crate) enum StreamOutcome {
     /// Full body received.
     Complete(Vec<u8>),
