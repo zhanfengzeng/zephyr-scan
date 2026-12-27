@@ -190,6 +190,8 @@ pub struct Sanitized {
     /// Verdict of the mandatory re-scan. Always [`Verdict::Clean`] for a
     /// `Sanitized` value — anything else becomes a decline.
     pub rescan_verdict: Verdict,
+    /// V3: why THIS disposition was chosen.
+    pub disposition_reason: String,
 }
 
 /// Result of a reconstruction attempt.
@@ -423,6 +425,11 @@ fn finish_via_rescan_gate(
         original_len: req.body.len(),
         sanitized_len: rebuilt.len(),
         bytes: rebuilt,
+        disposition_reason: format!(
+            "structural rebuild delivered ({} removals, re-scan {:?})",
+            removals.len(),
+            rescan.verdict
+        ),
         removals,
         rescan_verdict: rescan.verdict,
     })

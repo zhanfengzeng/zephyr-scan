@@ -17,7 +17,7 @@
 //! Budget-guarded (三4): variant count is capped, the payload size is
 //! capped, and the probe NEVER triggers L3 (no outbound calls).
 
-use crate::pipeline::{self, Finding, ScanRequest, Source};
+use crate::pipeline::{self, ScanRequest, Source};
 
 /// The probe result summary.
 #[derive(Debug, Clone, serde::Serialize)]

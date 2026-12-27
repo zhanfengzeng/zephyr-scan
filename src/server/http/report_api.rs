@@ -83,7 +83,11 @@ pub(crate) async fn coverage_trend(
             hits: h,
             examination_rate: if a > 0 { e as f64 / a as f64 } else { 0.0 },
             hit_rate: if e > 0 { h as f64 / e as f64 } else { 0.0 },
-            unexamined_rate: if a > 0 { 1.0 - (e as f64 / a as f64) } else { 0.0 },
+            unexamined_rate: if a > 0 {
+                1.0 - (e as f64 / a as f64)
+            } else {
+                0.0
+            },
         })
         .collect();
 

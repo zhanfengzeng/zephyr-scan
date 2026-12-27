@@ -189,7 +189,9 @@ fn build_user_message(text: &str) -> String {
 /// input created.
 fn suspected_prompt_injection(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    INJECTION_MARKERS.iter().any(|m| text.contains(m) || lower.contains(m))
+    INJECTION_MARKERS
+        .iter()
+        .any(|m| text.contains(m) || lower.contains(m))
 }
 
 /// Cap and strip the model's reason before it enters a finding. Findings

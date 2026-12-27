@@ -7,6 +7,15 @@ use super::*;
 /// Recompiles rules from `scan.rules_dir`.
 /// On compilation failure the old engine is preserved unchanged —
 /// an update must never weaken existing protection.
+/// GET /api/v1/rules/reputation (V1 四3): the rule reputation ranking.
+pub(crate) async fn rules_reputation() -> impl IntoResponse {
+    let ranking = crate::pipeline::rules::reputation();
+    axum::Json(serde_json::json!({
+        "total_tracked": ranking.len(),
+        "ranking": ranking,
+    }))
+}
+
 pub(crate) async fn rules_reload(State(state): State<AppState>) -> impl IntoResponse {
     let dir = state.settings().scan.rules_dir.clone();
     let ioc_dir = state.settings().scan.ioc_dir.clone();

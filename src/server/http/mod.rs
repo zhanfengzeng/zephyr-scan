@@ -70,6 +70,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/rules/reload", post(rules_reload))
+        .route("/api/v1/rules/reputation", get(rules_reputation))
         .route("/api/v1/rules/rollback", post(rules_rollback))
         .route("/api/v1/rules/redo", post(rules_redo));
 
@@ -79,7 +80,7 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/report/summary", get(report_summary))
             .route("/api/v1/report/recent", get(report_recent))
             .route("/api/v1/report/trend", get(report_trend))
-        .route("/api/v1/coverage/trend", get(coverage_trend));
+            .route("/api/v1/coverage/trend", get(coverage_trend));
     }
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`

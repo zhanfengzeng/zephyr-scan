@@ -68,11 +68,14 @@ from pathlib import Path
 # — measured on 100+ benign docs it is still well below the brief's 0.1%
 # aspiration, which a corpus of this size cannot resolve.
 
-CORE_FAMILIES = {
-    "xxe_file", "xxe_http", "entity_bomb", "xslt_exfil", "script",
-    "proto_pollution", "deser_gadget",
-}
-VARIANT_FAMILIES = {"sqli", "xss", "cmdi", "soap_injection", "traversal", "ssrf"}
+# V2 (二3): families derive from the single source of truth —
+# docs/families.json — so the gate and the runtime coverage vector can
+# never disagree about what exists.
+import json as _json
+with open(Path(__file__).resolve().parent.parent / "docs" / "families.json") as _f:
+    _FAMILIES = _json.load(_f)["families"]
+CORE_FAMILIES = {f["id"] for f in _FAMILIES if f["tier"] == "core"}
+VARIANT_FAMILIES = {f["id"] for f in _FAMILIES if f["tier"] == "variant"}
 
 GATE = {
     "min_detection_rate": 0.60,      # overall, malicious test docs, no-AI stack

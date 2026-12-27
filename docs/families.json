@@ -1,0 +1,201 @@
+{
+  "families": [
+    {
+      "id": "xxe_file",
+      "tier": "core",
+      "prefixes": [
+        "xml.xxe.file"
+      ],
+      "formats": [
+        "xml"
+      ]
+    },
+    {
+      "id": "xxe_http",
+      "tier": "core",
+      "prefixes": [
+        "xml.xxe.http"
+      ],
+      "formats": [
+        "xml"
+      ]
+    },
+    {
+      "id": "entity_bomb",
+      "tier": "core",
+      "prefixes": [
+        "xml.entity_bomb",
+        "precheck.dtd"
+      ],
+      "formats": [
+        "xml"
+      ]
+    },
+    {
+      "id": "xslt_exfil",
+      "tier": "core",
+      "prefixes": [
+        "xml.xslt"
+      ],
+      "formats": [
+        "xml"
+      ]
+    },
+    {
+      "id": "script",
+      "tier": "core",
+      "prefixes": [
+        "xml.script",
+        "heuristic.script"
+      ],
+      "formats": [
+        "xml",
+        "json"
+      ]
+    },
+    {
+      "id": "proto_pollution",
+      "tier": "core",
+      "prefixes": [
+        "proto_pollution",
+        "prototype"
+      ],
+      "formats": [
+        "json"
+      ]
+    },
+    {
+      "id": "deser_gadget",
+      "tier": "core",
+      "prefixes": [
+        "deser",
+        "deserialization"
+      ],
+      "formats": [
+        "json",
+        "xml"
+      ]
+    },
+    {
+      "id": "sqli",
+      "tier": "variant",
+      "prefixes": [
+        "sqli",
+        "sql_injection"
+      ],
+      "formats": [
+        "xml",
+        "json",
+        "hl7"
+      ]
+    },
+    {
+      "id": "xss",
+      "tier": "variant",
+      "prefixes": [
+        "xss"
+      ],
+      "formats": [
+        "xml",
+        "json"
+      ]
+    },
+    {
+      "id": "cmdi",
+      "tier": "variant",
+      "prefixes": [
+        "cmdi",
+        "cmd_injection",
+        "command_injection"
+      ],
+      "formats": [
+        "xml",
+        "json",
+        "hl7"
+      ]
+    },
+    {
+      "id": "traversal",
+      "tier": "variant",
+      "prefixes": [
+        "traversal",
+        "path_traversal"
+      ],
+      "formats": [
+        "xml",
+        "json",
+        "hl7"
+      ]
+    },
+    {
+      "id": "ssrf",
+      "tier": "variant",
+      "prefixes": [
+        "ssrf",
+        "url_fetch"
+      ],
+      "formats": [
+        "xml",
+        "json"
+      ]
+    },
+    {
+      "id": "soap_injection",
+      "tier": "variant",
+      "prefixes": [
+        "soap_injection"
+      ],
+      "formats": [
+        "xml"
+      ]
+    },
+    {
+      "id": "ioc_hash",
+      "tier": "core",
+      "prefixes": [
+        "ioc.hash_match"
+      ],
+      "formats": []
+    },
+    {
+      "id": "ioc_string",
+      "tier": "core",
+      "prefixes": [
+        "ioc.url_match",
+        "ioc.domain_match",
+        "ioc.ip_match"
+      ],
+      "formats": []
+    },
+    {
+      "id": "vba_macro",
+      "tier": "core",
+      "prefixes": [
+        "vba",
+        "macro"
+      ],
+      "formats": [
+        "ole",
+        "zip"
+      ]
+    },
+    {
+      "id": "pdf_active",
+      "tier": "core",
+      "prefixes": [
+        "pdf."
+      ],
+      "formats": [
+        "pdf"
+      ]
+    },
+    {
+      "id": "binary_anomaly",
+      "tier": "core",
+      "prefixes": [
+        "binary."
+      ],
+      "formats": []
+    }
+  ]
+}
