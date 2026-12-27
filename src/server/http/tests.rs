@@ -1816,3 +1816,268 @@ async fn read_body_streaming_returns_read_error() {
     let outcome = read_body_streaming(body, &cfg, None).await;
     assert!(matches!(outcome, StreamOutcome::ReadError(_)));
 }
+
+// ── Ops endpoints contract tests (P2, remediation-tracking-2026-12-28) ────
+//
+// The audit_verify endpoint got its own shape tests in ops.rs (shared
+// renderer); these pin the remaining operator-facing endpoints. The
+// contract pinned is what an operator sees: status code + response
+// shape, including the boundary and switch-off branches.
+
+/// Positive: a valid single rule compiles, fires on the matching sample,
+/// stays silent on the non-matching one, and the severity meta is
+/// surfaced per finding.
+#[tokio::test]
+async fn rules_test_fires_on_matching_sample_only() {
+    let res = app()
+        .oneshot(json_request(
+            "/api/v1/rules/test",
+            json!({
+                "rule_source": "rule ops_contract_test { strings: $a = \"ZEPHYR-OPS-TEST-MARKER\" condition: $a }",
+                "samples": [
+                    "clean document, no marker here",
+                    "prefix ZEPHYR-OPS-TEST-MARKER suffix"
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["rules_compiled"], 1);
+    assert_eq!(body["samples_tested"], 2);
+    assert_eq!(body["samples_matched"], 1);
+    assert_eq!(body["results"][0]["matched"], false);
+    assert_eq!(body["results"][1]["matched"], true);
+    assert_eq!(
+        body["results"][1]["findings"][0]["rule_id"],
+        "ops_contract_test"
+    );
+    // No severity meta declared -> the documented "warn" default.
+    assert_eq!(body["results"][1]["findings"][0]["meta_severity"], "warn");
+}
+
+/// Boundary: the sample list is bounded on both sides — zero samples and
+/// eleven samples are both a 400, not an empty or unbounded run.
+#[tokio::test]
+async fn rules_test_rejects_empty_and_oversized_sample_lists() {
+    for samples in [
+        serde_json::json!([]),
+        serde_json::json!((0..11).map(|i| i.to_string()).collect::<Vec<_>>()),
+    ] {
+        let res = app()
+            .oneshot(json_request(
+                "/api/v1/rules/test",
+                json!({ "rule_source": "rule r { condition: false }", "samples": samples }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "samples {samples}");
+    }
+}
+
+/// Negative: a rule that does not compile is a 422 with the compiler
+/// detail — the operator's sandbox must explain itself, not 500.
+#[tokio::test]
+async fn rules_test_reports_invalid_rule_as_422() {
+    let res = app()
+        .oneshot(json_request(
+            "/api/v1/rules/test",
+            json!({
+                "rule_source": "this is not yara",
+                "samples": ["anything"]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(res).await;
+    assert_eq!(body["error"], "rule compilation failed");
+    assert!(body["detail"].is_string());
+}
+
+/// Switch: quarantine disabled by default — the list endpoint still
+/// answers with its full shape rather than erroring, so a monitoring
+/// probe can rely on it in every deployment mode.
+#[tokio::test]
+async fn quarantine_list_answers_with_empty_shape_when_disabled() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/quarantine/list")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["entries"], 0);
+    assert!(body["list"].as_array().is_some_and(Vec::is_empty));
+    // The store-wide counters are process-global; assert their presence
+    // and type, not an exact value that other tests could shift.
+    assert!(body["total_stored"].is_u64());
+    assert!(body["total_bytes"].is_u64());
+}
+
+/// Positive: key generation returns a zeph_-prefixed CSPRNG key exactly
+/// once, with the documented default role and no tenant binding.
+#[tokio::test]
+async fn key_generate_returns_unique_prefixed_key() {
+    let res = app()
+        .oneshot(json_request("/api/v1/keys/generate", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = json_body(res).await;
+    let key = body["key"].as_str().expect("key present").to_string();
+    assert!(key.starts_with("zeph_"), "key {key}");
+    // 32 CSPRNG bytes as hex behind the prefix.
+    assert_eq!(key.len(), "zeph_".len() + 64);
+    assert!(key["zeph_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(body["role"], "scanner");
+    assert!(body["tenant"].is_null());
+
+    // Two generations never collide — that would mean the CSPRNG or the
+    // encoding is broken.
+    let second = json_body(
+        app()
+            .oneshot(json_request("/api/v1/keys/generate", json!({})))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(
+        second["key"].as_str(),
+        Some(key.as_str()),
+        "generated keys must be unique"
+    );
+}
+
+/// Boundary: an explicit role and tenant binding are echoed back — the
+/// operator copies them into rbac.toml alongside the key.
+#[tokio::test]
+async fn key_generate_echoes_role_and_tenant() {
+    let res = app()
+        .oneshot(json_request(
+            "/api/v1/keys/generate",
+            json!({ "role": "operator", "tenant": "acme" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = json_body(res).await;
+    assert_eq!(body["role"], "operator");
+    assert_eq!(body["tenant"], "acme");
+}
+
+/// Positive: the lint endpoint answers with the manifest-level report
+/// shape even when no engine is installed (total zero + the documented
+/// manifest-level warning), so it degrades instead of erroring.
+#[tokio::test]
+async fn rules_lint_reports_manifest_shape() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rules/lint")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert!(body["total_rules"].is_u64());
+    assert!(body["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+}
+
+/// Switch: alerts off by default — the status endpoint reports the
+/// configuration without leaking whether a URL or key is set beyond the
+/// boolean "configured" flags.
+#[tokio::test]
+async fn alerts_status_reports_disabled_defaults() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["url_configured"], false);
+    assert_eq!(body["hmac_configured"], false);
+    assert!(body["on_verdicts"].is_array());
+}
+
+/// Positive/boundary: against the shipped reference config, default
+/// settings drift by nothing — and the check reports how many fields it
+/// compared, so a silently shrinking drift surface is visible.
+#[tokio::test]
+async fn config_drift_reports_zero_against_reference_defaults() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config/drift")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    let checked = body["fields_checked"].as_u64().expect("fields_checked");
+    assert!(checked > 0, "an empty drift surface would gate nothing");
+    assert_eq!(body["fields_drifted"], 0);
+    assert_eq!(body["drift"].as_array().map(Vec::len), Some(0));
+}
+
+/// Positive: a changed policy field is named with both values — the
+/// endpoint's whole job is answering "what differs from the reference".
+#[tokio::test]
+async fn config_drift_names_the_changed_field() {
+    let mut settings = Settings::default();
+    settings.scan.block_threshold = 0.99;
+    let res = app_with(settings)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/config/drift")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["fields_drifted"], 1);
+    let drift = body["drift"]
+        .as_array()
+        .and_then(|d| d.first())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(drift["field"], "scan.block_threshold");
+    assert_eq!(drift["current"], "0.990");
+    assert_ne!(drift["current"], drift["reference"]);
+}
+
+/// Switch: scan replay without a report store (the default deployment)
+/// is a visible 503, not a fabricated replay — the endpoint refuses to
+/// answer a question it cannot answer honestly.
+#[tokio::test]
+async fn scan_replay_without_report_store_is_503() {
+    let res = app()
+        .oneshot(json_request(
+            "/api/v1/scan/replay/does-not-exist",
+            json!(null),
+        ))
+        .await
+        .unwrap();
+    // json_request is a POST builder; replay takes a path parameter and
+    // no body, so an empty-body POST is the right call shape here.
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_body(res).await;
+    assert_eq!(body["error"], "report store unavailable");
+}
