@@ -1,8 +1,10 @@
 {
   "anchor": "2026-12-27 main (signatures e6500de curated hardening)",
-  "detection_frac": "300/300",
-  "detection_pct": 100.0,
+  "corpus_detection_frac": "300/300",
+  "corpus_detection_pct": 100.0,
   "fp_frac": "0/900",
   "fp_pct": 0.0,
+  "holdout_detection_frac": null,
+  "holdout_detection_pct": null,
   "tests": 889
 }

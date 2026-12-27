@@ -273,8 +273,12 @@ command against a locally running engine.
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these
 numbers measure generalization to unseen *variants of the generated
-classes*, not field performance against real attacker tooling. Model-only
-metrics and the training/threshold methodology live in
+classes*, not field performance against real attacker tooling. The corpus
+and the curated rules were also hardened in the same development loop, so
+the 100.0% default-stack figure proves the regression gate holds, not
+field generalization; **no independently generated holdout exists yet**,
+and `docs/facts.json` keeps `holdout_detection_pct: null` until one does.
+Model-only metrics and the training/threshold methodology live in
 [models/README.md](models/README.md).
 
 ## ⚡ Performance History

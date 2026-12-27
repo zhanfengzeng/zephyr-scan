@@ -168,8 +168,10 @@ python scripts/evaluate_corpus.py --gate        # against a running engine
 | False positives (benign test docs) | ≤ 3% |
 | Corpus size floor | ≥ 30 malicious, ≥ 100 benign |
 
-**Measured baseline (default config, no AI model, held-out test bank):
-100.0% detection, 0.00% false positives (0/900 — README Measured Results).** All core families at 100%;
+**Measured baseline — default config, no AI model, on the corpus bank
+(disjoint from the L2 train split, but generated in the same development
+loop as the curated rules, so it proves the gate rather than field
+generalization; see README "Honest scope"): 100.0% detection, 0.00% false positives (0/900 — README Measured Results).** All core families at 100%;
 variant families between 47% and 82% — the gap the L2 model closes. **With
 the trained model installed (`scan.ai_enabled = true`): 99.7% detection,
 0.33% false positives (3/900)** — the AI layer's contribution lands almost
