@@ -53,7 +53,7 @@
 | # | 项 | 状态 | 证据 |
 |---|---|---|---|
 | 1 | README Quick Start 补签名库 clone 步骤 | ✅ 已闭合 | README 的 "⚠️ Before you build" 警示块，位置正是建议处 |
-| 2 | README 第 298 行签名库规模数字 | ✅ 已闭合 | 改为 1,694 文件 / 28,175 规则 / 144,050 IOC |
+| 2 | README 第 298 行签名库规模数字 | ✅ 已闭合 | 改为 1,694 文件 / 28,175 规则 / 144,050 IOC(时点记录;签名库 `9786585` 扩容后现为 3,261 / 35,792 / 173,431,以 README 为准)|
 | 3 | CI 拉签名库 | ✅ 已闭合（`1669761`） | 新增 `observe-gate` job：checkout + `rules_imported_enabled=true` 起服务 + 同一语料门禁 `--max-fp-rate 0`，另有"imported 层非空"断言防空转通过 |
 | 4 | CONTRIBUTING MSRV 1.80 → 1.89 | ✅ 已闭合 | 与 `Cargo.toml` / CI / `docs/deployment.md` 一致 |
 | 5 | `metrics.rs` 未使用字段 | ✅ 已闭合 | `stage_*_us` 已接入导出 |

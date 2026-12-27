@@ -99,9 +99,10 @@ precheck_on_error = "skip"
 #     false  — Skip L1, rely only on L2/L3
 #   Default: true
 rules_enabled = true
-# Compile the third-party `imported/` rule library (~28,000 community rules
-# from Neo23x0 signature-base, Yara-Rules, DailyIOC, Mandiant red-team and
-# YARA Forge mirrors) alongside the curated set (V1). Incompatible files
+# Compile the third-party `imported/` rule library (~35,800 community rules
+# from Neo23x0 signature-base, Yara-Rules, DailyIOC, Mandiant, Elastic,
+# ReversingLabs, Trellix ATR, Chronicle GCTI and YARA Forge mirrors)
+# alongside the curated set (V1). Incompatible files
 # are skipped individually and counted in the load log — the engine always
 # starts; the full library needs ~4 minutes of load time. OFF by default:
 # measure the scan cost on YOUR traffic before enabling. When ON, pair it

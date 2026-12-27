@@ -637,7 +637,7 @@ rates over recent scans). "Are our blind spots shrinking" is a query.
 scores, and derived statuses (cold_start / observe / active / suspect).
 `/api/v1/status` carries `rules_effective_trusted` — the subset with
 full blocking authority vs the total loaded. The number to compare
-against "~28,000 rules loaded".
+against "~35,800 rules loaded" (2026-12-28 signature set).
 
 ## Fuzzy Hashing / Variant Detection (Y2)
 

@@ -291,9 +291,10 @@ Operational notes:
 
 ### The imported rule library (V1)
 
-The signature repository ships ~28,000 community YARA rules (APT, crime,
+The signature repository ships ~35,800 community YARA rules (APT, crime,
 exploit families, red-team tooling, the 11.9k-rule YARA Forge family
-corpus) across five mirrors in `yara/imported/`. They are compiled
+corpus, Elastic endpoint detections) across eleven mirrors in
+`yara/imported/`. They are compiled
 **only** under the explicit opt-in, because they carry a real scan cost:
 
 ```toml
