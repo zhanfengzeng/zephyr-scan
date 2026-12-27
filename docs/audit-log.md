@@ -54,3 +54,5 @@ over the DERIVED name list.
 | Direction v3 | H1-H3 | Coverage trend endpoint, multi-language injection, trusted count | fixed | `5433dc9` |
 | 5-version round | V1-V3 | Rule reputation, families single-truth, CDR disposition | fixed | `d8d1e2f` |
 | 5-version round | V4-V5 | Always-on injection probe, monitor-with-expiry window | fixed | `18ba670` |
+
+| W-round (2026-12-27) | W1-W5 | Coverage persistence, escape attribution, families JSON, IOC correlation, LLM evidence | fixed | `b054f41` |
