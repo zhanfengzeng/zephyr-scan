@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod http;
 pub mod icap;
+pub mod ops;
 pub mod ratelimit;
 pub mod tasks;
 pub mod tls;

@@ -25,6 +25,7 @@ mod tests;
 
 // Re-export so route registration (below) and the tests keep their paths.
 pub(crate) use crate::server::capabilities::capabilities as capabilities_handler;
+pub(crate) use crate::server::ops::*;
 pub(crate) use feedback::*;
 pub(crate) use misc_api::*;
 pub(crate) use openapi::*;
@@ -81,7 +82,10 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/report/recent", get(report_recent))
             .route("/api/v1/report/trend", get(report_trend))
             .route("/api/v1/coverage/trend", get(coverage_trend))
-            .route("/api/v1/correlation", get(correlation_check));
+            .route("/api/v1/correlation", get(correlation_check))
+            .route("/api/v1/scan/replay/{id}", post(scan_replay))
+            .route("/api/v1/rules/test", post(rules_test))
+            .route("/api/v1/config/drift", get(config_drift));
     }
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`
@@ -391,7 +395,7 @@ fn cdr_allowed(settings: &crate::config::Settings, extensions: &axum::http::Exte
 }
 
 /// Open the report database.
-async fn open_report_store(
+pub(crate) async fn open_report_store(
     state: &AppState,
 ) -> Result<std::sync::Arc<report::store::ReportStore>, StatusCode> {
     // The shared, startup-connected pool (P1-8). The old helper opened a

@@ -99,11 +99,16 @@ precheck_on_error = "skip"
 #     false  — Skip L1, rely only on L2/L3
 #   Default: true
 rules_enabled = true
-# Compile the third-party `imported/` rule library (~6,000 community rules:
-# APT, crime, exploit families) alongside the curated set (V1). Incompatible
-# files are skipped individually and counted in the load log — the engine
-# always starts. OFF by default: measure the scan cost on YOUR traffic
-# before enabling (the added rules make every scan measurably slower).
+# Compile the third-party `imported/` rule library (~16,300 community rules
+# from Neo23x0 signature-base, Yara-Rules and DailyIOC mirrors) alongside
+# the curated set (V1). Incompatible files are skipped individually and
+# counted in the load log — the engine always starts. OFF by default:
+# measure the scan cost on YOUR traffic before enabling. When ON, pair it
+# with a scaled scan budget — at 16k rules the 1000 ms default times out
+# on ~4% of benign payloads (fail-closed, `rules.scan_timeout` findings);
+# 1500 ms measured clean on the reference corpus (93.5% at 2500 ms costs
+# request-deadline errors on deeply obfuscated samples, because the budget
+# is charged per decoded view).
 #rules_imported_enabled = false
 
 # Rules directory
