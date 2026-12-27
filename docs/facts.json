@@ -1,7 +1,7 @@
 {
-  "anchor": "2026-12-27 main (audit-fix series)",
-  "detection_frac": "298/300",
-  "detection_pct": 99.3,
+  "anchor": "2026-12-27 main (signatures e6500de curated hardening)",
+  "detection_frac": "300/300",
+  "detection_pct": 100.0,
   "fp_frac": "0/900",
   "fp_pct": 0.0,
   "tests": 889

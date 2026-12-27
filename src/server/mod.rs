@@ -119,6 +119,13 @@ impl AppState {
     pub async fn record_scan(&self, report: &crate::pipeline::ScanReport, ctx: ScanContext<'_>) {
         // X3: fire the webhook alert if the verdict matches the trigger list.
         crate::server::alerts::fire_if_matching(report, ctx.tenant);
+
+        // Z1: quarantine storage signal — the actual bytes are stored by
+        // the scan handler (which owns them before the pipeline consumes).
+        // Here we record the intent for observability.
+        if report.action == crate::pipeline::Action::Quarantine {
+            tracing::info!(id = %report.id, "quarantine verdict issued");
+        }
         let ScanContext {
             source,
             content_type,

@@ -1,0 +1,346 @@
+# ZephyrScan 能力宣称与实现脱节审查（2026-12-27）
+
+> **阶段**：开发阶段，暂不开源。
+> **基线**：`main` @ `c25616a`（X/Y 两轮共 19 个提交、+3,423 行，另有 3 个文件已修改未提交）。
+> **性质**：一次性审查快照。本文件是**问题清单**，不是方向建议，也不是路线图。修复完成后转入 `docs/audit-log.md` 记录。
+> **方法**：只读核对（逐模块可达性追踪 + 单元测试统计 + README 宣称比对 + `cargo check --all-targets`）；**未运行 `cargo test` / `clippy` / `fmt`，未修改任何代码**。
+> **前序**：`docs/open-source-readiness-2026-12-27.md` 提出的三项收尾已由 `f22fd95` 完整落实（README 的 "Before you build" 警示块、CI 签名库 checkout、MSRV 四处统一、brief 归档、注入标记数校正为 25）。本文件是那次评估之后的**新增**发现。
+
+## 0. 结论先行
+
+前三轮审查发现的都是**能力缺失**（做不出来的功能）。本轮发现的是一类**新问题**：
+
+> **README 宣称的能力，有三条要么不可达、要么语义失真。**
+
+具体而言，X/Y 两轮新增的 9 个模块、1,762 行代码中：
+
+| 状态 | 模块 | 行数 | 问题 |
+|---|---|---|---|
+| ❌ **不可达** | `src/pipeline/policy.rs`（policy DSL） | 189 | `policy::load` 无任何调用方；配置项不存在；`evaluate` 永远对空集合运行 |
+| ❌ **不可达** | `src/pipeline/fuzzy.rs`（模糊哈希） | 142 | 全模块仅一处 `pub mod fuzzy;` 声明；零调用方、零路由。**但 README 第 53 行为高亮宣传** |
+| ❌ **不可达** | `src/util/audit_chain.rs`（审计链） | 152 | `append` 无任何调用方 → 链长度恒为 0 → `verified` 恒为 `true`。**但 README 第 54 行宣称"检测任何篡改"** |
+| ⚠️ **配置脱节** | `src/server/quarantine.rs` | 232 | 三处调用点全用 `default()`（`enabled: false`）→ 隔离存储永不生效且无法配置。**README 第 56 行宣称 "encrypted-at-rest"**，而 XOR 键默认为空即明文 |
+| ⚠️ **零测试** | `ops` / `alerts` / `deep_health` / `diff` / `mutation` / `policy` | 1,047 | 违反 `AGENTS.md` 的"每次变更四类测试"硬性要求 |
+| ✅ **真实可用** | `mutation_probe` / `coverage` / `reputation` / 注入探针 / IOC 关联 / LLM 证据引用 / `rules_test` / `scan_replay` / `audit_chain` 算法本体 | — | 有真实接线，语义正确 |
+
+**最需要注意的一条**：`GET /api/v1/audit/verify` 在任何时刻都返回 `{"verified": true}`——**包括它从未记录过任何事件的时候**。这不是死代码的美观问题，是一个**永远报告"没问题"的可信度接口**。
+
+**判断**：工程骨架与治理水平已经很好（三轮方向文档的建议被高质量落实即是证据）。但**当前状态不适合直接开源**——不是缺功能，而是 README 有三条宣称经不起第一次点击。
+
+**处理原则**：每条能力二选一——**要么接上线，要么从 README 撤下**。撤下成本各约 10 分钟，接线成本 1–2 小时。**未完成的能力不宣传，比宣传一个空壳好。**
+
+---
+
+## 1. 审计链：一个永远说"没问题"的接口
+
+### 1.1 问题
+
+`src/util/audit_chain.rs` 的算法实现是**正确的**：
+
+- `src/util/audit_chain.rs::append` 计算 `SHA-256(prev_hash ‖ seq ‖ event ‖ timestamp)`；
+- `src/util/audit_chain.rs::verify` 从 `"genesis"` 起逐链校验，返回断链处的序号；
+- `GET /api/v1/audit/verify`（`src/server/ops.rs::audit_verify`）返回 `chain_length` / `verified` / `break_at` / `recent`。
+
+**但 `append` 没有任何调用方。**
+
+```
+$ grep -rn "audit_chain::" src/ --include="*.rs" | grep -v "^src/util/audit_chain.rs"
+src/server/ops.rs::audit_verify:    let (len, result, recent) = match crate::util::audit_chain::global_chain().lock() {
+```
+
+唯一引用是**读取**（`audit_verify` 端点本身）。全仓没有一处向链里写入事件。
+
+### 1.2 后果
+
+```
+$ curl /api/v1/audit/verify
+{"chain_length": 0, "verified": true, "break_at": null, "recent": []}
+```
+
+**在任何时候、任何攻击下，这个端点都报告"审计链完整"。** 它的语义是"我检查了 0 个事件，没发现问题"——但接口呈现的是"verified: true"，与"我记录并验证了所有安全事件"无法区分。
+
+而 README 第 54 行宣称：
+
+> **🔐 Tamper-evident audit chain** — every security-relevant event is HMAC-SHA-256 chained to the previous entry; `GET /api/v1/audit/verify` detects any tampering
+
+三处失真：
+1. "every security-relevant event" —— **没有任何事件被记录**；
+2. "HMAC-SHA-256" —— 实现用的是**裸 SHA-256**（`compute_hash` 里没有 HMAC 密钥参与），不是 HMAC；
+3. "detects any tampering" —— 链为空时无从检测。
+
+### 1.3 另一处：链是纯内存的
+
+`src/util/audit_chain.rs` 中没有任何 `fs::write` / 持久化调用——链只存在于进程内存，**重启即丢**。
+
+即使接线了，"tamper-evident" 也只在进程生命周期内成立。真正的篡改检测需要链落到不可回写的存储（append-only 日志、对象存储的 WORM 策略、或至少是文件 + 定期锚定）。
+
+### 1.4 建议
+
+**方案 A（推荐，2 小时）：接线。** 在真实的安全事件处调用 `append`——至少包括：配置热更被接受/被拒绝、规则集安装/回滚、认证失败、ACL 变更、限流触发、隔离写入。若接线，README 的措辞要同时改为 **"SHA-256"**（不是 HMAC，除非真引入密钥）并注明"进程内，重启清空"。
+
+**方案 B（10 分钟）：从 README 撤下这条宣称**，端点保留但明确返回 `chain_length: 0` 与 `verified: null`（而不是 `true`），并在响应里写明"审计链未启用"。
+
+**无论选哪个，`verified` 不应在链为空时返回 `true`。** 这是一个"未初始化 ≠ 通过"的语义漏洞——与项目自己的 fail-closed 原则同源。
+
+---
+
+## 2. 模糊哈希：142 行完整实现 + 5 个通过的测试 + 零调用方
+
+### 2.1 问题
+
+`src/pipeline/fuzzy.rs` 的实现质量不低：
+
+- `src/pipeline/fuzzy.rs::fingerprint` —— 7 字节窗口的 djb2 n-gram 指纹，超过 4096 个时按步长抽样封顶；
+- `src/pipeline/fuzzy.rs::similarity` —— 标准的 Jaccard（交/并）；
+- `src/pipeline/fuzzy.rs::StoredFingerprint` —— 序列化结构，带 `sha256` 精确身份与 `threshold`；
+- 5 个单元测试。
+
+**但它完全不可达：**
+
+```
+$ grep -rn "fuzzy" src/ --include="*.rs" | grep -v "^src/pipeline/fuzzy.rs"
+src/pipeline/mod.rs::fuzzy_declaration:pub mod fuzzy;
+```
+
+只有一行 `pub mod` 声明。`StoredFingerprint` 与 `payload_similarity` 在模块外零引用，HTTP 路由表里也没有对应端点（26 条路由逐条核对过）。
+
+而 **README 第 53 行**把它列为高亮能力：
+
+> **🧬 Fuzzy hashing** — variant detection beyond exact SHA-256: n-gram similarity identifies payload VARIANTS (the same malware with a changed timestamp), not just identical bytes
+
+### 2.2 一处技术隐患（供将来接线时注意）
+
+n-gram **集合**的 Jaccard 对长度差异敏感：变体通常比原样本长，其指纹集合的并集被拉大，**相似度会系统性偏低**。这意味着"改了几个字节的同族变体"可能因长度差而被判为不相似。
+
+这不是实现错误（Jaccard 用在集合上是对的），但它与 "ssdeep-style" 的直觉预期不同——真正的 ssdeep 用**块哈希 + 编辑距离**，对插入/删除的鲁棒性远高于集合 Jaccard。
+
+接线时应：a) 明确这是 n-gram Jaccard 而非 ssdeep；b) 阈值按载荷长度分档，或改用 ssdeep 的编辑距离语义。
+
+### 2.3 建议
+
+**方案 A（2 小时）：接线。** 最小形态——扫描时同时算 SHA-256 精确匹配与模糊指纹，在报告里给出"与近期某载荷相似度 0.87"；或提供 `GET /api/v1/similar/{sha256}` 查询已存指纹的近邻。需要指纹存储（报告库加一列，或独立的指纹索引）。
+
+**方案 B（10 分钟）：从 README 撤下**这条高亮。
+
+---
+
+## 3. Policy DSL：不可达 + 文档示例与实现语义不符
+
+### 3.1 问题一：不可达
+
+`src/pipeline/policy.rs`（189 行）实现了 JSON 形式的自定义检测规则 DSL：`PolicyRule` / `PolicyCondition`，支持字段名匹配（精确或后缀）、`value_contains` / `value_regex` / `length_above` / `node_count_above` 条件。
+
+**但 `policy::load` 没有调用方：**
+
+```
+$ grep -rn "policy::load" src/ --include="*.rs"
+src/server/deep_health.rs::deep_health:    let policy_count = crate::pipeline::policy::loaded_count();
+```
+
+唯一引用是**读计数**（deep health 端点）。`src/config/mod.rs` 里也没有 `policy_file` / `policy_dir` 之类的配置字段，`conf/*.toml.example` 里同样没有。
+
+所以 `src/pipeline/mod.rs` 里 `findings.extend(policy::evaluate(...))` 这一行**永远对空集合求值**——这条扩展点实际不存在。
+
+**README 未宣称这个能力**（grep `policy dsl` / `policies.json` 均零命中），所以对外没有失真，但 `docs/` 里若有描述则是错的。
+
+### 3.2 问题二：文档示例与实现语义不符
+
+`src/pipeline/policy.rs` 的模块文档给出的示例是：
+
+```json
+{
+  "name": "suspicious_url_in_message",
+  "severity": "critical",
+  "when": {
+    "field_regex": "body|content",
+    "value_contains": "http://bit.ly/"
+  }
+}
+```
+
+而实现是**子串匹配**，不是正则：
+
+```rust
+(_, Some(regex)) => {
+    // Lightweight: treat as substring match if not a valid regex.
+    value.name.contains(regex.as_str())
+}
+```
+
+```rust
+// value_regex: lightweight substring semantics (full regex needs
+// a regex crate; substring covers the common cases).
+if let Some(pat) = &c.value_regex {
+    if !value.value.contains(pat.as_str()) {
+```
+
+**字段名叫 `field_regex` / `value_regex`，文档示例给的是真正的正则语法 `"body|content"`，而实现找的是字面量字符串 `"body|content"`——该规则永不命中，且没有任何警告。**
+
+操作员按文档抄一份策略，会得到一条静默失效的规则。
+
+### 3.3 一处好消息
+
+这两个"正则"是**子串匹配**，因此**没有 ReDoS 风险**（这是我最初审查时的怀疑点，核实后确认安全）。如果将来改成真正的正则引擎，必须同步加上编译期复杂度检查或超时保护——`AGENTS.md` 的资源上限不变量同样适用于运营方提供的策略。
+
+### 3.4 建议
+
+**接线（2 小时）** 或 **撤下（10 分钟，但需同步删代码或标注未启用）**。若接线：
+- 加配置项 `scan.policy_file`（或 `policy_dir`），在启动与热更时调用 `policy::load`；
+- **把字段名改掉**（`field_pattern` / `value_pattern`）或把实现改成真正则 —— 二选一，不能留着"名字叫 regex、行为是 contains"；
+- 加载时对"看起来像正则但不是有效正则"的模式发警告；
+- 补四类测试（这是 `AGENTS.md` 的硬性要求）。
+
+---
+
+## 4. Quarantine：宣称 encrypted-at-rest，实际明文且永不生效
+
+### 4.1 问题
+
+`src/server/quarantine.rs` 的存储路径：
+
+```rust
+// Obfuscate at rest: XOR with the key (repeating).
+let key = cfg.obfuscation_key.as_bytes();
+let stored: Vec<u8> = if key.is_empty() {
+    body.to_vec()                       // ← 键为空即明文
+} else {
+    body.iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect()
+};
+```
+
+而 `QuarantineConfig::default()` 的 `obfuscation_key` 是 **空字符串** —— **默认明文落盘**。
+
+更关键的是**配置完全无效**：`store` 的第一句是
+
+```rust
+if !cfg.enabled {
+    return Err("quarantine disabled".to_string());
+}
+```
+
+而三处调用点全部硬编码 `default()`：
+
+- `src/server/http/scan.rs` 的扫描路径（`QuarantineConfig::default()`）；
+- `src/server/ops.rs::quarantine_list_handler`（`QuarantineConfig::default()`）；
+- 单元测试里的 `cfg(dir)` 辅助函数。
+
+`default()` 的 `enabled` 是 `false` → **每次 Quarantine 判定都会记一条 `quarantine store failed` 的 warn，实际什么都没存**。并且**没有任何配置项能启用它**（`src/config/mod.rs` 里没有 quarantine 相关的 section）。
+
+同时 `dir` 硬编码为 `/var/lib/zephyrscan/quarantine`——非容器环境下这个路径通常不存在也不该由进程创建。
+
+### 4.2 与 README 的直接矛盾
+
+README 第 56 行：
+
+> **📋 Quarantine storage** — encrypted-at-rest payload storage with TTL expiry and size caps; `GET /api/v1/quarantine/list` for inspection
+
+三个词与实现不符：
+
+| 宣称 | 实际 |
+|---|---|
+| **encrypted**-at-rest | XOR，且键默认为空 → **明文** |
+| TTL expiry | `ttl_secs` 默认 7 天，但 `src/server/quarantine.rs::purge_expired` **无任何调用方**（`src/main.rs` 的后台清扫只覆盖 cache 与 report store）→ **TTL 完全不生效** |
+| size caps | `max_bytes` 默认 0 = 不限 |
+
+### 4.3 建议
+
+**接线（1 小时）**：`src/config/mod.rs` 加 `quarantine` section（`enabled` / `dir` / `ttl_secs` / `max_bytes` / `obfuscation_key`），三处调用点改为从 `Settings` 取；`enabled` 默认 **true** 或至少跟随 `Action::Quarantine` 的启用状态；`dir` 默认改为相对路径或由配置显式指定。
+
+**措辞**：若保留 XOR，README 必须写 **"obfuscated at rest (XOR) — not encryption"**。这是安全产品，"encrypted" 这个词会被审计方按字面理解。`SECURITY.md` 已有的 quarantine XOR 风险条目要与实际启用状态一致（当前它写"已知风险"，但实际上该功能根本没启用）。
+
+---
+
+## 5. 六个模块零单元测试
+
+### 5.1 事实
+
+| 模块 | 行数 | `#[test]` 数 |
+|---|---|---|
+| `src/server/ops.rs` | 435 | **0** |
+| `src/server/alerts.rs` | 132 | **0** |
+| `src/server/deep_health.rs` | 116 | **0** |
+| `src/server/diff.rs` | 141 | **0** |
+| `src/pipeline/mutation.rs` | 223 | **0** |
+| `src/pipeline/policy.rs` | 189 | **0** |
+| `src/pipeline/fuzzy.rs` | 142 | 5 |
+| `src/server/quarantine.rs` | 232 | 3 |
+| `src/pipeline/ioc.rs` | — | 14 |
+
+`AGENTS.md` 的"Testing Requirements"是硬性要求：
+
+> Every new feature needs at least: Positive ≥1 / Negative ≥1 / Switch ≥1 / Boundary ≥1
+
+`ops.rs` 尤其值得注意——它承载 8 个 HTTP 端点（scan_replay / rules_test / quarantine_list / key_generate / rules_lint / audit_verify / alerts_status / config_drift），是 X 轮的主要产出，全部无测试。
+
+### 5.2 一个方法论提醒
+
+"有路由"不等于"被验证"。这些端点大多有输入校验与边界保护（如 `rules_test` 限制 1–10 个样本、`mutation` 的 `MAX_VARIANTS = 16` 与 1 MiB 载荷上限），说明作者是有意识写防护的——但**没有测试意味着这些边界没有被证明**。
+
+### 5.3 建议
+
+按 `AGENTS.md` 补齐四类测试。优先级：
+
+1. `ops.rs` 的 8 个端点（每个至少一条正向 + 一条边界）——这些是**对外 API 契约**；
+2. `mutation.rs`（探针是差异化能力，值得重点测）；
+3. `alerts.rs`（外部调用 → 必须测"不触发时绝不发请求"）；
+4. `diff.rs` / `deep_health.rs` / `policy.rs`。
+
+---
+
+## 6. 其它核对结论（无问题，记录以免重复审查）
+
+以下模块经核对**实现正确且有真实接线**，本轮不列为问题：
+
+| 模块 | 核对结论 |
+|---|---|
+| `mutation_probe` | 变体上限 16、载荷上限 1 MiB、仅 UTF-8 载荷；逃逸判定用 `report.should_block()`（真实阻断判定）而非 verdict 字符串比较；`lost_rules` 用集合差做归因 —— **正确** |
+| `rules_test` | 独立编译单条规则并对样本扫描，输入限 1–10 个 —— **可用**，是运营方的规则沙箱 |
+| `scan_replay` | **诚实的降级**：报告库不存载荷字节（符合"无载荷字节入日志/报告"的不变量），因此返回原判定 + 当前规则集指纹 + 明确提示"请重新提交载荷" —— **设计正确** |
+| `rules_lint` | 转发 `crate::pipeline::rules::lint()` —— 有实现 |
+| `audit_chain` 算法本体 | prev-hash 链 + verify 断链定位 —— **算法正确**（问题在未接线与措辞，不在算法） |
+| `deep_health` | 汇总各组件状态 —— 有实现 |
+| `alerts` | 由 `src/server/mod.rs::record_scan` 触发，`fire_if_matching` 按判定匹配 —— 有接线 |
+| `diff` | 扫描差异对比端点 —— 有路由 |
+| `policy::evaluate` 的安全性 | 所谓"regex"实为子串匹配，**无 ReDoS 风险** |
+| `fetch_ti_feeds.py` | 离线脚本、有超时、"只增不减"的块列表语义（`existing \|= new`，不删除既有条目）—— **可用** |
+
+---
+
+## 7. 执行顺序建议
+
+```
+P0 · 语义失真（对外可信度）—— 合计约 40 分钟
+  ├─ audit/verify：链为空时 verified 返回 null 而非 true
+  ├─ audit chain：接线 append 到真实安全事件，或撤下 README 宣称
+  │   （接线时措辞改 SHA-256 而非 HMAC，并注明进程内语义）
+  ├─ fuzzy hashing：接线并暴露端点，或撤下 README 宣称
+  └─ quarantine：README 的 "encrypted" 改为 "obfuscated (XOR)"，
+      或在真正启用且用密钥前先撤下这条宣称
+
+P1 · 功能可达性 —— 约 4 小时
+  ├─ quarantine 配置化：src/config/mod.rs 加 section，三处调用点改读 Settings
+  ├─ policy DSL：加配置项 + 接线 load，或明确标注未启用
+  │   （接线时字段名与语义必须一致：regex 就用真则，否则改名 pattern）
+  └─ mutation / alerts / diff / deep_health：补四类测试
+
+P2 · 验证补齐 —— 约 1 天
+  └─ ops.rs 的 8 个端点补契约测试（正向 + 边界）
+```
+
+**P0 的取舍原则**：每条能力二选一，接线或撤下。**撤下永远不算失败**——一个诚实的"这个能力还在开发中"比一个点开发现"verified: true"但链是空的要好。开源项目的信任来自"宣称的东西真的能用"，一次失真的宣传会抵消十项真能力。
+
+---
+
+## 8. 明确不建议
+
+1. **不要在接线这些模块的同时再加新功能。** X/Y 两轮已经铺开 12 个子系统，验证面没跟上。**当前的瓶颈是"宣称与实现对齐"，不是能力数量。**
+2. **不要用"文档说明这是实验性功能"来替代撤下或接线。** README 的高亮区是承诺清单，不是路线图——把未完成的东西放进高亮区，等于给出无法兑现的承诺。
+3. **不要保留"空实现但返回成功"的端点。** `verified: true`（链为空）与任何"降级但返回正常"的接口都是同一类问题：**用成功的外观掩盖没有做事**。这与项目自己的 fail-closed 原则直接冲突。
+4. **不要重新评估发布时机。** 本文件评估的是能力对齐，不是"要不要发"。对齐完成后，发布决策才有意义。
+5. **不要动已验证正确的部分。** mutation_probe 的边界、scan_replay 的诚实降级、audit_chain 的算法本体、TI feed 的只增不减语义——这些都是对的，不要顺手"重构"。
+
+---
+
+## 一句话
+
+X/Y 两轮把能力面从 5 个子系统铺到 17 个，但**验证面与宣称面没有跟上**：三个模块（含两个 README 高亮能力）完全不可达，quarantine 因默认配置而永不生效且宣称 "encrypted" 实为明文，六个模块零单元测试；**这一轮的问题不再是"做不到"，而是"说了但没做到"——而后者对开源项目的伤害更大，因为它出现在用户点击的第一个瞬间。**

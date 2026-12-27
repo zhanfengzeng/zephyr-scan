@@ -119,12 +119,14 @@ async fn dispatch(url: &str, hmac_key: &str, alert: &Alert) {
     match req.body(body).send().await {
         Ok(resp) if resp.status().is_success() => {
             tracing::info!(scan_id = %alert.scan_id, "alert delivered");
+            crate::util::metrics::global().record_alert_delivered();
         }
         Ok(resp) => {
             tracing::warn!(status = %resp.status(), scan_id = %alert.scan_id, "alert rejected");
         }
         Err(err) => {
             tracing::warn!(error = %err, scan_id = %alert.scan_id, "alert delivery failed");
+            crate::util::metrics::global().record_alert_failure();
         }
     }
 }

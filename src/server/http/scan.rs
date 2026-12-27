@@ -168,6 +168,9 @@ pub(crate) async fn scan(
     // The key is scoped to the tenant, because a verdict depends on the
     // policy it was computed under — two tenants must never share one.
     // G1: spawn the mutation probe (opt-in via ?mutation_probe=N).
+    if query.mutation_probe.is_some() {
+        crate::util::metrics::global().record_mutation_probe();
+    }
     let mutation_result = query.mutation_probe.map(|n| {
         let cfg_probe = cfg.clone();
         let ct = content_type.clone();
@@ -239,6 +242,33 @@ pub(crate) async fn scan(
         elapsed_ms = report.elapsed_ms,
         "scan completed"
     );
+
+    // Z1: quarantine storage — Action::Quarantine stores the payload.
+    // body_bytes has been moved into the pipeline; use the probe copy or
+    // re-derive from the request.
+    if report.action == crate::pipeline::Action::Quarantine {
+        // Use the original request's body (the pipeline cloned it, the
+        // original Bytes are still available via req.body).
+        let quarantine_body: Vec<u8> = req.body.to_vec();
+        let cfg = crate::server::quarantine::QuarantineConfig::default();
+        let rules: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| f.rule_id.clone())
+            .take(5)
+            .collect();
+        match crate::server::quarantine::store(
+            &quarantine_body,
+            &report.id,
+            &payload_hash,
+            &format!("{:?}", report.verdict).to_lowercase(),
+            &rules,
+            &cfg,
+        ) {
+            Ok(_) => tracing::info!(id = %report.id, "payload quarantined"),
+            Err(e) => tracing::warn!(id = %report.id, error = %e, "quarantine store failed"),
+        }
+    }
 
     state
         .record_scan(

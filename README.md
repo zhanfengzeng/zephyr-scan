@@ -265,7 +265,7 @@ command against a locally running engine.
 |---|---|---|---|
 | Detection, full stack (L1+L2) | **99.7%** (299/300) | `scan.ai_enabled = true`, model from `scripts/train_model.py`; held-out corpus bank (payloads/names unseen in training) | `python3 scripts/build_dataset.py && python3 scripts/train_model.py`, then serve + `python3 scripts/evaluate_corpus.py --corpus data/test` |
 | False positives, full stack | **0.33%** (3/900) | as above | as above |
-| Detection, default stack (L1+heuristics+decode, no model) | **99.3%** (298/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
+| Detection, default stack (L1+heuristics+decode, no model) | **100.0%** (300/300) | shipped `conf/*.toml.example` | `python3 scripts/evaluate_corpus.py --corpus data/test --gate` |
 | False positives, default stack | **0.00%** (0/900) | as above | as above |
 | 10 MB XML scan latency | **143.2 ms** p50 (144.5 ms p99) | full detector stack, no cache, release build | `python3 scripts/benchmark.py --gate` |
 | Throughput | **2,306 req/s** at 100 concurrent | as above | as above |
