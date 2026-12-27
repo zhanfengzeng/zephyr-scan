@@ -40,3 +40,9 @@ reported as `server.*` rather than five exact names — same behaviour,
 coarser report). The merge itself stays hand-written field assignments,
 guarded by the `prop_merge_freezes_every_restart_required_field` property
 over the DERIVED name list.
+
+| Direction v2 (2026-12-27) | D1 | Rule provenance tiers, observe mode, per-source manifest | fixed | `ff2d701` |
+| Direction v2 | D2 | NFKC normalization view (Unicode-obfuscation defense) | fixed | `abfa915` |
+| Direction v2 | D3 | Adversarial mutation corpus gate | fixed | `33db685` |
+| Direction v2 | D4 | FP attribution per detection engine | fixed | `1ecd173` |
+| Direction v2 | D5 | Runtime coverage profile (negative-information vector) | fixed | `9660231` |
