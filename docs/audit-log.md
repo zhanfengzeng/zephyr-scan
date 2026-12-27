@@ -46,3 +46,11 @@ over the DERIVED name list.
 | Direction v2 | D3 | Adversarial mutation corpus gate | fixed | `33db685` |
 | Direction v2 | D4 | FP attribution per detection engine | fixed | `1ecd173` |
 | Direction v2 | D5 | Runtime coverage profile (negative-information vector) | fixed | `9660231` |
+
+| Direction v3 (2026-12-27) | E1 | Provenance from compiler output (text parser deleted) | fixed | `86bd261` |
+| Direction v3 | E2-E6 | Unknown default, Distributed label, observe config, fusion contract, tiered attribution | fixed | `ba66bda` |
+| Direction v3 | F1-F2 | SIEM coverage + not_applicable third state | fixed | `b898b23` |
+| Direction v3 | G1 | Mutation probe (active adversarial self-testing) | fixed | `0b4ae8e` |
+| Direction v3 | H1-H3 | Coverage trend endpoint, multi-language injection, trusted count | fixed | `5433dc9` |
+| 5-version round | V1-V3 | Rule reputation, families single-truth, CDR disposition | fixed | `d8d1e2f` |
+| 5-version round | V4-V5 | Always-on injection probe, monitor-with-expiry window | fixed | `18ba670` |

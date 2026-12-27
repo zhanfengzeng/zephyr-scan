@@ -69,6 +69,38 @@ protects both probes where a deployment wants that.
 
 Engine status and configuration summary.
 
+### `POST /api/v1/scan?mutation_probe=N`
+
+The mutation probe: generates N semantic-equivalence variants of the
+payload (Unicode, case, whitespace, comment, padding), scans each on
+the fast path, and reports the matrix alongside the primary verdict.
+Budget-capped (N ≤ 16, payload ≤ 1 MiB); does NOT change the verdict.
+
+```json
+{
+  "verdict": "clean",
+  "mutation_probe": {
+    "variants": 5, "blocked": 3, "escaped": 2,
+    "escaping_mutations": ["case", "whitespace"],
+    "matrix": [
+      { "mutation": "unicode", "verdict": "suspicious", "blocked": false }
+    ]
+  }
+}
+```
+
+### `GET /api/v1/coverage/trend`
+
+Per-family coverage over recent scans: examination rate, hit rate,
+unexamined rate (the negative-information core — "are blind spots
+shrinking"). Reads from the report store's coverage data.
+
+### `GET /api/v1/rules/reputation`
+
+The rule reputation ranking: per-rule hit counts, computed trust scores,
+derived statuses. The metric that replaces "how many rules loaded" in a
+world where rule supply is inflating.
+
 ### `GET /api/v1/capabilities`
 
 Machine-readable declaration of what this engine can and cannot judge:

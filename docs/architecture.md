@@ -588,6 +588,57 @@ matching throughout: `notevil.example.com` does not match
 `evil.example.com`; an IP inside a longer token (a digest) does not match.
 Hits are Critical `ioc.{url,domain,ip}_match` findings.
 
+## Trust-Tiered Rules (E1-E6)
+
+Every compiled rule carries a `RuleProvenance` label:
+
+| Tier | Source | Blocking authority |
+|---|---|---|
+| `curated` | The project-maintained set | Full |
+| `distributed` | A signed bundle (HMAC + watermark) | Full |
+| `imported` | The community library (`imported/`) | **Observe only** (E5 contract) |
+| `unknown` | Could not be identified | **Observe only** (fail-closed default) |
+
+Identifiers come from the COMPILER's output (two snapshot compilers at
+load time), never from text parsing — a rule shape the parser missed
+used to silently default to the HIGHEST trust tier.
+
+The E5 fusion contract is explicit in `verdict.rs`: observe-tier
+evidence pushes the score but CANNOT cross the block threshold without
+at least one trusted finding. A payload with only observe evidence
+above the threshold gets Suspicious — recorded, not blocked.
+
+## Mutation Probe (G1/三1)
+
+`POST /api/v1/scan?mutation_probe=N` — the active adversarial probe.
+Five mutation families (Unicode zero-width, case folding, whitespace
+injection, comment splices, benign padding); N variants scanned on the
+fast path; the response carries the full matrix. The probe answers:
+"if an attacker applied semantic-equivalence transformations to a payload
+we caught, would we still catch it?" — before the attacker arrives.
+
+Budget guardrails: variant count ≤ 16, payload ≤ 1 MiB, fast path only
+(no L3, no outbound), and the probe does NOT change the primary verdict.
+
+## Coverage Profile (D5 + F1-F2 + H1)
+
+Every scan produces a coverage vector: per attack family, which layers
+examined it and with what outcome (`hit` / `no_hit` /
+`not_applicable`). Families whose detectors don't apply to the payload's
+format show `not_applicable` — the coverage denominator no longer lies.
+
+The vector reaches the SIEM digest, the report database, and
+`GET /api/v1/coverage/trend` (per-family examination/hit/unexamined
+rates over recent scans). "Are our blind spots shrinking" is a query.
+
+## Rule Reputation (V1)
+
+`GET /api/v1/rules/reputation`: per-rule hit counts, computed trust
+scores, and derived statuses (cold_start / observe / active / suspect).
+`/api/v1/status` carries `rules_effective_trusted` — the subset with
+full blocking authority vs the total loaded. The number to compare
+against "5,345 rules loaded".
+
 ## Fail-Closed
 
 The engine **never fails open**:
