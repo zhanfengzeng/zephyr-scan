@@ -23,6 +23,7 @@ pub mod ioc;
 pub mod llm;
 pub mod mime;
 pub mod model_dist;
+pub mod mutation;
 pub mod parser;
 pub mod pdf;
 pub mod precheck;

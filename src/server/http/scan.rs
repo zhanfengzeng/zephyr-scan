@@ -71,10 +71,20 @@ pub(crate) async fn scan_uncached(
     report
 }
 
+/// Query parameters for the scan endpoint.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ScanQuery {
+    /// G1 (三1): run the mutation probe after the primary scan. The value
+    /// is the number of variants to generate (capped at 16).
+    #[serde(default)]
+    pub mutation_probe: Option<usize>,
+}
+
 pub(crate) async fn scan(
     State(state): State<AppState>,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ScanQuery>,
     body: axum::body::Body,
 ) -> Response {
     let content_type = headers
@@ -150,11 +160,22 @@ pub(crate) async fn scan(
         return Json(report).into_response();
     }
 
+    let probe_body = body_bytes.clone();
     let req = ScanRequest::new(Source::Http, content_type.clone(), Bytes::from(body_bytes));
 
     // Cache lookup. Any cache error is non-fatal — fall back to scanning.
     // The key is scoped to the tenant, because a verdict depends on the
     // policy it was computed under — two tenants must never share one.
+    // G1: spawn the mutation probe (opt-in via ?mutation_probe=N).
+    let mutation_result = query.mutation_probe.map(|n| {
+        let cfg_probe = cfg.clone();
+        let ct = content_type.clone();
+        let bb = probe_body.clone();
+        tokio::task::spawn_blocking(move || {
+            pipeline::mutation::probe(&bb, ct.as_deref(), &cfg_probe, n)
+        })
+    });
+
     let key = cache::key_for_tenant(&state.settings().cache.key_prefix, &tenant, &req.body);
     // SHA-256 of the payload feeds the cache (tamper check) and the audit
     // record — with the cache disabled it is pure cost (~35 ms per 10 MiB),
@@ -232,6 +253,18 @@ pub(crate) async fn scan(
             },
         )
         .await;
+
+    // G1 (三1): the mutation probe rides the response when requested.
+    // It runs on the blocking pool, does NOT change the verdict, and uses
+    // the fast path only (no L3 — 三4).
+    if let Some(handle) = mutation_result {
+        if let Ok(probe) = handle.await {
+            let mut value = serde_json::to_value(&report).unwrap_or(serde_json::json!({}));
+            value["mutation_probe"] =
+                serde_json::to_value(&probe).unwrap_or(serde_json::Value::Null);
+            return axum::Json(value).into_response();
+        }
+    }
 
     Json(report).into_response()
 }
