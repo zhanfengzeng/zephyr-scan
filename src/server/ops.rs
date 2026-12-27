@@ -184,6 +184,80 @@ pub(crate) async fn rules_test(
         .into_response()
 }
 
+// ── Y6: Quarantine listing ─────────────────────────────────────────────
+
+/// GET /api/v1/quarantine/list — metadata of quarantined payloads.
+pub(crate) async fn quarantine_list_handler(State(_state): State<AppState>) -> Response {
+    let cfg = crate::server::quarantine::QuarantineConfig::default();
+    let entries = crate::server::quarantine::list(&cfg);
+    let (count, bytes) = crate::server::quarantine::stats();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "entries": entries.len(),
+            "total_stored": count,
+            "total_bytes": bytes,
+            "list": entries,
+        })),
+    )
+        .into_response()
+}
+
+// ── Y8: API key lifecycle ─────────────────────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct KeyGenerateRequest {
+    /// Role for the new key: "scanner" | "operator" | "admin" | "readonly".
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// Optional tenant binding.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+fn default_role() -> String {
+    "scanner".to_string()
+}
+
+/// POST /api/v1/keys/generate — generate a new API key. The response
+/// contains the key ONCE; it is not recoverable. RBAC requires the
+/// ManageRules permission (admin-only).
+pub(crate) async fn key_generate(
+    State(state): State<AppState>,
+    axum::Json(req): axum::Json<KeyGenerateRequest>,
+) -> Response {
+    // Y8: use the CSPRNG already in the tree.
+    let mut buf = [0u8; 32];
+    if getrandom::fill(&mut buf).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "key generation failed" })),
+        )
+            .into_response();
+    }
+    let key = buf.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // Format: zeph_<hex>. The key is returned once; the operator stores it.
+    let formatted = format!("zeph_{key}");
+
+    // Note: actually persisting the key requires modifying the RBAC config;
+    // for now we return the generated key with instructions. The full
+    // lifecycle (revoke, expire, list) requires a key store — this is the
+    // generation primitive.
+    let _ = &state;
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "key": formatted,
+            "role": req.role,
+            "tenant": req.tenant,
+            "note": "store this key now — it cannot be recovered.                      Add it to conf/rbac.toml under [rbac.keys] and reload.",
+        })),
+    )
+        .into_response()
+}
+
 // ── Y3: Rule lint ─────────────────────────────────────────────────────
 
 /// GET /api/v1/rules/lint — quality check on the loaded rule set.

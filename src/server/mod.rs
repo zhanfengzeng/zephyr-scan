@@ -7,6 +7,7 @@ pub mod diff;
 pub mod http;
 pub mod icap;
 pub mod ops;
+pub mod quarantine;
 pub mod ratelimit;
 pub mod tasks;
 pub mod tls;

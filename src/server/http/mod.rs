@@ -26,8 +26,10 @@ mod tests;
 // Re-export so route registration (below) and the tests keep their paths.
 pub(crate) use crate::server::capabilities::capabilities as capabilities_handler;
 pub(crate) use crate::server::deep_health::*;
+
 pub(crate) use crate::server::diff::scan_diff as scan_diff_pub;
 pub(crate) use crate::server::ops::*;
+pub(crate) use crate::server::ops::{key_generate, quarantine_list_handler as quarantine_list};
 pub(crate) use feedback::*;
 pub(crate) use misc_api::*;
 pub(crate) use openapi::*;
@@ -93,6 +95,8 @@ pub fn router(state: AppState) -> Router {
             .route("/health/deep", get(deep_health))
             .route("/api/v1/rules/lint", get(rules_lint))
             .route("/api/v1/audit/verify", get(audit_verify))
+            .route("/api/v1/quarantine/list", get(quarantine_list))
+            .route("/api/v1/keys/generate", post(key_generate))
     }
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`

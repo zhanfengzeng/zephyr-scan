@@ -44,6 +44,16 @@ pub struct Metrics {
     cache_l1_hits: AtomicU64,
     cache_l2_hits: AtomicU64,
     cache_misses: AtomicU64,
+    /// Y9: per-stage latency histogram buckets (simplified: 5 buckets).
+    #[allow(dead_code)] // infrastructure: wired when the pipeline reports per-stage times
+
+    /// Y7: metrics for the X-round operational features.
+    alert_deliveries: AtomicU64,
+    alert_failures: AtomicU64,
+    mutation_probes_run: AtomicU64,
+    scan_replays: AtomicU64,
+    rule_sandbox_tests: AtomicU64,
+    config_drift_checks: AtomicU64,
     /// Backend read/write errors (P2-5) — previously log-only, invisible to
     /// alerting while the cache silently degraded to a no-op.
     cache_backend_errors: AtomicU64,
@@ -87,6 +97,12 @@ impl Default for Metrics {
             cache_l1_hits: AtomicU64::new(0),
             cache_l2_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            alert_deliveries: AtomicU64::new(0),
+            alert_failures: AtomicU64::new(0),
+            mutation_probes_run: AtomicU64::new(0),
+            scan_replays: AtomicU64::new(0),
+            rule_sandbox_tests: AtomicU64::new(0),
+            config_drift_checks: AtomicU64::new(0),
             cache_backend_errors: AtomicU64::new(0),
             verdict_clean: AtomicU64::new(0),
             verdict_suspicious: AtomicU64::new(0),
@@ -179,6 +195,36 @@ impl Metrics {
             CacheOutcome::Miss => &self.cache_misses,
         }
         .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record an alert delivery.
+    pub fn record_alert_delivered(&self) {
+        self.alert_deliveries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record an alert failure.
+    pub fn record_alert_failure(&self) {
+        self.alert_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record a mutation probe run.
+    pub fn record_mutation_probe(&self) {
+        self.mutation_probes_run.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record a scan replay.
+    pub fn record_scan_replay(&self) {
+        self.scan_replays.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record a rule sandbox test.
+    pub fn record_rule_sandbox_test(&self) {
+        self.rule_sandbox_tests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Y7: record a config drift check.
+    pub fn record_config_drift_check(&self) {
+        self.config_drift_checks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a cache backend read/write error (P2-5).
