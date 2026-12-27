@@ -32,6 +32,50 @@ pub struct FamilyCoverage {
 ///
 /// The mapping is signal-based (what the detectors actually looked at),
 /// not verdict-based (what they found) — coverage is about the looking.
+/// W3 (二3): the family table derives from docs/families.json — the
+/// single source of truth the CI gate also reads. Parsed once at first
+/// use; malformed JSON falls back to an empty table (coverage reports
+/// nothing rather than reporting wrong data).
+fn load_families_from_json() -> Vec<ParsedFamily> {
+    static FAMILIES_JSON: &str = include_str!("../../docs/families.json");
+    match serde_json::from_str::<FamiliesFile>(FAMILIES_JSON) {
+        Ok(f) => f
+            .families
+            .into_iter()
+            .map(|e| ParsedFamily {
+                id: e.id,
+                prefixes: e.prefixes,
+                tier: e.tier,
+            })
+            .collect(),
+        Err(err) => {
+            tracing::error!(error = %err, "families.json parse failed; coverage will be empty");
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FamiliesFile {
+    families: Vec<FamilyEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FamilyEntry {
+    id: String,
+    #[serde(default)]
+    prefixes: Vec<String>,
+    #[serde(default)]
+    tier: String,
+}
+
+#[derive(Debug)]
+struct ParsedFamily {
+    id: String,
+    prefixes: Vec<String>,
+    tier: String,
+}
+
 fn coverage_signals(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec<FamilyCoverage> {
     let mut out = Vec::new();
 

@@ -42,6 +42,10 @@ pub struct MutationVerdict {
     pub verdict: String,
     /// Whether this variant would block.
     pub blocked: bool,
+    /// W2 (三3): which rule IDs the ORIGINAL scan found that this variant
+    /// LOST — the actionable escape attribution ("your sqli rule is
+    /// defeated by case folding").
+    pub lost_rules: Vec<String>,
 }
 
 /// Maximum variants per probe (三4: budget guardrail).
@@ -135,6 +139,30 @@ pub fn probe(
     cfg: &crate::config::ScanConfig,
     variant_count: usize,
 ) -> MutationProbeResult {
+    // W2: scan the ORIGINAL first to establish the baseline rule set.
+    let original_req = ScanRequest::new(
+        Source::Http,
+        content_type.map(|c| c.to_owned()),
+        body.to_vec().into(),
+    );
+    let original_report = pipeline::run(&original_req, cfg);
+    let original_rules: std::collections::HashSet<&str> = original_report
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    probe_with_baseline(body, content_type, cfg, variant_count, original_rules)
+}
+
+/// The probe with a pre-computed baseline (W2): callers that already have
+/// the original scan's findings pass them to avoid a redundant scan.
+pub fn probe_with_baseline(
+    body: &[u8],
+    content_type: Option<&str>,
+    cfg: &crate::config::ScanConfig,
+    variant_count: usize,
+    original_rules: std::collections::HashSet<&str>,
+) -> MutationProbeResult {
     let count = variant_count.min(MAX_VARIANTS);
     let mut matrix = Vec::new();
     let mut escaping_mutations = Vec::new();
@@ -167,10 +195,20 @@ pub fn probe(
         if !blocked && !escaping_mutations.contains(&family.to_string()) {
             escaping_mutations.push(family.to_string());
         }
+        // W2: which rules from the original scan did this variant lose?
+        let variant_rules: std::collections::HashSet<&str> =
+            report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        let lost: Vec<String> = original_rules
+            .iter()
+            .filter(|r| !variant_rules.contains(*r))
+            .map(|r| r.to_string())
+            .collect();
+
         matrix.push(MutationVerdict {
             mutation: family.to_string(),
             verdict: format!("{:?}", report.verdict).to_lowercase(),
             blocked,
+            lost_rules: lost,
         });
     }
 
