@@ -61,3 +61,6 @@ over the DERIVED name list.
 | X-round | X3 | Webhook alert system | fixed | `2983d87` |
 | X-round | X2+X5+X6 | Per-stage timings, ClamAV import, scan diffing | fixed | `7b2ca4f` |
 | X-round | X4+X8+X9 | Policy DSL, TI feed ingestion, batch streaming | fixed | `ff08cbf` |
+
+| Y-round (2026-12-27) | Y1-Y5 | Deep health, fuzzy hashing, audit chain, rule lint, tenant rate limit | fixed | `bd232eb` |
+| Y-round | Y6-Y10 | Quarantine storage, op metrics, key lifecycle, latency histograms | fixed | `5c08703` |
