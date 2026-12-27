@@ -80,7 +80,8 @@ pub fn router(state: AppState) -> Router {
             .route("/api/v1/report/summary", get(report_summary))
             .route("/api/v1/report/recent", get(report_recent))
             .route("/api/v1/report/trend", get(report_trend))
-            .route("/api/v1/coverage/trend", get(coverage_trend));
+            .route("/api/v1/coverage/trend", get(coverage_trend))
+            .route("/api/v1/correlation", get(correlation_check));
     }
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`

@@ -98,6 +98,77 @@ pub(crate) async fn coverage_trend(
         .into_response()
 }
 
+/// GET /api/v1/correlation?ioc=rule.prefix&hours=24 — W4: cross-payload
+/// IOC/rule correlation over recent scans. The operational query behind
+/// allow-with-expiry: "has this indicator appeared before, and how often?"
+pub(crate) async fn correlation_check(
+    State(state): State<AppState>,
+    Query(q): Query<CorrelationQuery>,
+) -> Response {
+    let store = match open_report_store(&state).await {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "report store unavailable" })),
+            )
+                .into_response()
+        }
+    };
+    let prefixes: Vec<&str> = q.ioc.split(',').map(|s| s.trim()).collect();
+    let hours = q.hours.unwrap_or(24).min(720);
+
+    // W4: pull recent records and filter in Rust — the rule_ids column is
+    // comma-separated, so a substring match catches prefixed ids.
+    let records = match store.recent_scans(500, "default").await {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "correlation query failed" })),
+            )
+                .into_response()
+        }
+    };
+    let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours as i64);
+    let hits: Vec<serde_json::Value> = records
+        .iter()
+        .filter(|rec| {
+            // Parse the timestamp; skip records outside the window.
+            let ts = chrono::DateTime::parse_from_rfc3339(&rec.timestamp)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .unwrap_or(chrono::Utc::now());
+            ts >= cutoff && prefixes.iter().any(|p| rec.rule_ids.contains(p))
+        })
+        .map(|rec| {
+            json!({
+                "scan_id": rec.id,
+                "verdict": rec.verdict,
+                "timestamp": rec.timestamp,
+            })
+        })
+        .collect();
+    let n = hits.len();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ioc": q.ioc,
+            "hours": hours,
+            "matches": n,
+            "escalation_recommended": n >= 3,
+            "recent": hits,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct CorrelationQuery {
+    pub ioc: String,
+    #[serde(default)]
+    pub hours: Option<u64>,
+}
+
 /// Report query parameters.
 #[derive(Deserialize)]
 pub(crate) struct ReportQuery {

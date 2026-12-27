@@ -107,6 +107,37 @@ const INJECTION_MARKERS: &[&str] = &[
     "important: override",
 ];
 
+/// W5 (四3): extract a short, payload-free-adjacent evidence span from
+/// the scanned text that corroborates the LLM's reasoning. Returns the
+/// first ~80-char window containing any keyword from the reason, or
+/// None when no overlap exists (the model reasoned about structure,
+/// not specific content). The span is truncated to keep findings compact
+/// and never contains the full payload.
+fn find_evidence_span(text: &str, reason: &str) -> Option<String> {
+    // Extract keywords from the reasoning (words > 4 chars, lowercase).
+    let keywords: Vec<&str> = reason
+        .split_whitespace()
+        .filter(|w| w.len() > 4 && w.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    if keywords.is_empty() {
+        return None;
+    }
+    // Find the first occurrence of any keyword in the text.
+    let lower = text.to_ascii_lowercase();
+    for kw in &keywords {
+        if let Some(pos) = lower.find(&kw.to_ascii_lowercase()) {
+            // Take a window around the match, bounded to 80 chars.
+            let start = pos.saturating_sub(20);
+            let end = (pos + kw.len() + 60).min(text.len());
+            let span = &text[start..end];
+            // Truncate at a word boundary for readability.
+            let clean = span.trim_start_matches(|c: char| !c.is_alphanumeric());
+            return Some(clean.chars().take(80).collect());
+        }
+    }
+    None
+}
+
 /// Built-in prompt templates.
 const DOCUMENT_PROMPT: &str = "\
 You are a content-security classifier for structured documents (XML, HL7, JSON). \
@@ -424,7 +455,20 @@ impl LlmAnalyzer {
             sanitize_reason(&verdict.reason)
         };
 
-        findings.push(Finding::new(Engine::Ai, "llm.classifier", severity, reason));
+        // W5 (四3): the finding carries a citation — the FIRST matching
+        // substring from the scanned text that corroborates the verdict.
+        // "Model said so" becomes "model said so, pointing at THIS text".
+        let citation = find_evidence_span(text.as_str(), reason.as_str());
+        let message = match citation {
+            Some(span) => format!("{reason} [evidence: \"{span}\"]"),
+            None => reason,
+        };
+        findings.push(Finding::new(
+            Engine::Ai,
+            "llm.classifier",
+            severity,
+            message,
+        ));
         findings
     }
 }
