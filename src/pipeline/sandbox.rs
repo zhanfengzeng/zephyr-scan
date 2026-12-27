@@ -1209,6 +1209,7 @@ mod tests {
             action: crate::pipeline::Action::Allow,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         };
         PendingTask {
             cache_key: "prefix:scan:deadbeef".to_string(),
@@ -1702,6 +1703,7 @@ mod tests {
                 action: crate::pipeline::Action::Allow,
                 shadowed: false,
                 explain: None,
+                coverage: Vec::new(),
             },
             fusion_cfg: crate::config::ScanConfig::default(),
             submitted_at: std::time::Instant::now() - submitted_ago,

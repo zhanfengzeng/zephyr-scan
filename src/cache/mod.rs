@@ -451,6 +451,7 @@ mod tests {
             action: crate::pipeline::Action::Allow,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 

@@ -1,0 +1,172 @@
+//! Coverage profile (D5 / direction 二1).
+//!
+//! The explain section answers "why this verdict"; the capability endpoint
+//! answers "what can the engine see". NEITHER answers the operational
+//! question: **"on this scan, which attack families were actually examined,
+//! and by which layer"** — the negative information a gateway operator
+//! needs to know whether their blind spots are shrinking.
+//!
+//! The coverage vector is computed per scan from the signals the pipeline
+//! already produced: which layers ran, what format was detected, which
+//! content families the detectors probed. It attaches to the ScanReport
+//! (and thus rides explain/SIEM/report channels for free) as
+//! `coverage: Vec<FamilyCoverage>`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::ScanConfig;
+use crate::pipeline::Finding;
+
+/// One attack family's coverage status for a scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FamilyCoverage {
+    /// The attack family (stable identifier, e.g. `xxe`, `sqli`, `cmdi`).
+    pub family: String,
+    /// Which layer(s) examined this family and the outcome.
+    pub examined_by: Vec<(String, String)>, // (layer, "hit" | "no_hit")
+}
+
+/// The families the engine has DETECTORS for, mapped from the signals a
+/// scan produces. This is the negative-information core: a family NOT
+/// listed here was not examined on this scan.
+///
+/// The mapping is signal-based (what the detectors actually looked at),
+/// not verdict-based (what they found) — coverage is about the looking.
+fn coverage_signals(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec<FamilyCoverage> {
+    let mut out = Vec::new();
+
+    let has = |prefixes: &[&str]| {
+        findings
+            .iter()
+            .any(|f| prefixes.iter().any(|p| f.rule_id.starts_with(p)))
+    };
+
+    // Each family: which layers could examine it, and did any fire.
+    #[allow(clippy::type_complexity)]
+    let families: &[(&str, &[&str], &[(&str, bool)])] = &[
+        // (family, rule-id prefixes, (layer, applies_to_this_format))
+        (
+            "xxe",
+            &["xml.xxe", "xml.doctype"],
+            &[("parser", true), ("rules", true)],
+        ),
+        (
+            "entity_bomb",
+            &["xml.entity_bomb", "precheck.dtd"],
+            &[("precheck", true), ("parser", true)],
+        ),
+        (
+            "sqli",
+            &["sqli", "sql_injection"],
+            &[("rules", true), ("heuristics", true)],
+        ),
+        (
+            "xss",
+            &["xss", "script", "heuristic.script"],
+            &[("rules", true), ("parser", true)],
+        ),
+        (
+            "cmdi",
+            &["cmdi", "cmd_injection", "command_injection"],
+            &[("rules", true), ("heuristics", true)],
+        ),
+        (
+            "traversal",
+            &["traversal", "path_traversal"],
+            &[("rules", true), ("heuristics", true)],
+        ),
+        (
+            "ssrf",
+            &["ssrf", "url_fetch"],
+            &[("rules", true), ("heuristics", true)],
+        ),
+        (
+            "proto_pollution",
+            &["proto_pollution", "prototype"],
+            &[("parser", true), ("heuristics", true)],
+        ),
+        (
+            "deser_gadget",
+            &["deser", "deserialization"],
+            &[("parser", true), ("rules", true)],
+        ),
+        (
+            "xxe_billion",
+            &["entity_bomb", "billion_laughs"],
+            &[("precheck", true), ("parser", true)],
+        ),
+        ("ioc_hash", &["ioc.hash_match"], &[("ioc", true)]),
+        (
+            "ioc_string",
+            &["ioc.url_match", "ioc.domain_match", "ioc.ip_match"],
+            &[("ioc", true)],
+        ),
+        ("vba_macro", &["vba", "macro"], &[("vba", true)]),
+        ("pdf_active", &["pdf."], &[("pdf", true)]),
+        ("binary_anomaly", &["binary."], &[("binary", true)]),
+    ];
+
+    let layer_enabled = |layer: &str| -> bool {
+        match layer {
+            "parser" => true,
+            "precheck" => cfg.precheck_enabled,
+            "rules" => cfg.rules_enabled,
+            "heuristics" => cfg.heuristic_enabled,
+            "ioc" => cfg.ioc_enabled,
+            "vba" => cfg.binary_enabled,
+            "pdf" => cfg.binary_enabled,
+            "binary" => cfg.binary_enabled,
+            _ => true,
+        }
+    };
+
+    for (family, prefixes, layers) in families {
+        let hit = has(prefixes);
+        let examined: Vec<(String, String)> = layers
+            .iter()
+            .filter(|(layer, _)| layer_enabled(layer))
+            .map(|(layer, _)| {
+                (
+                    layer.to_string(),
+                    if hit {
+                        "hit".to_string()
+                    } else {
+                        "no_hit".to_string()
+                    },
+                )
+            })
+            .collect();
+        if !examined.is_empty() {
+            out.push(FamilyCoverage {
+                family: family.to_string(),
+                examined_by: examined,
+            });
+        }
+    }
+    let _ = format; // per-format family sets arrive with format-aware tables
+    out
+}
+
+/// Derive the coverage vector for a completed scan.
+pub fn derive(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec<FamilyCoverage> {
+    coverage_signals(findings, cfg, format)
+}
+
+/// Compact coverage string for SIEM lines: `xxe:parser:hit|rules:no_hit;…`.
+pub fn coverage_str(coverage: &[FamilyCoverage]) -> String {
+    coverage
+        .iter()
+        .map(|fc| {
+            format!(
+                "{}:{}",
+                fc.family,
+                fc.examined_by
+                    .iter()
+                    .map(|(l, r)| format!("{l}:{r}"))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}

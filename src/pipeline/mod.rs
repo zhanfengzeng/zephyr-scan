@@ -14,6 +14,7 @@ pub mod archive_heuristic;
 pub mod binary;
 pub mod binary_heuristic;
 pub mod cdr;
+pub mod coverage;
 pub mod decode;
 pub mod explain;
 pub mod feedback;
@@ -181,6 +182,10 @@ pub struct ScanReport {
     /// back-compat) or by fail-closed stubs.
     #[serde(default)]
     pub explain: Option<explain::VerdictExplanation>,
+    /// D5: which attack families were examined on this scan, by which
+    /// layer, with what outcome — the negative-information vector.
+    #[serde(default)]
+    pub coverage: Vec<coverage::FamilyCoverage>,
 }
 
 impl ScanReport {
@@ -215,6 +220,7 @@ impl ScanReport {
             action: Action::Block,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 }
@@ -518,6 +524,7 @@ fn run_at_depth(
     )
     .with_layers(cfg, &findings);
 
+    let coverage = coverage::derive(&findings, cfg, req.content_type.as_deref().unwrap_or(""));
     ScanReport {
         id: req.id.clone(),
         verdict: decision.verdict,
@@ -528,6 +535,7 @@ fn run_at_depth(
         action: decision.action,
         shadowed: decision.shadowed,
         explain: Some(explanation),
+        coverage,
     }
 }
 
@@ -575,6 +583,7 @@ fn run_binary(
             action: decision.action,
             shadowed: decision.shadowed,
             explain: None,
+            coverage: Vec::new(),
         };
     }
 
@@ -601,6 +610,7 @@ fn run_binary(
             action: decision.action,
             shadowed: decision.shadowed,
             explain: None,
+            coverage: Vec::new(),
         };
     }
 
@@ -676,6 +686,7 @@ fn run_binary(
                     action: decision.action,
                     shadowed: decision.shadowed,
                     explain: None,
+                    coverage: Vec::new(),
                 };
             }
 
@@ -845,6 +856,7 @@ fn run_binary(
         decision.shadowed,
     )
     .with_layers(cfg, &findings);
+    let coverage = coverage::derive(&findings, cfg, req.content_type.as_deref().unwrap_or(""));
 
     ScanReport {
         id: req.id.clone(),
@@ -856,6 +868,7 @@ fn run_binary(
         action: decision.action,
         shadowed: decision.shadowed,
         explain: Some(explanation),
+        coverage,
     }
 }
 
@@ -1055,6 +1068,7 @@ pub fn decide_with_escalation(
         action: decision.action,
         shadowed: decision.shadowed,
         explain: None,
+        coverage: Vec::new(),
     };
     escalate_stage_errors(&mut probe, cfg);
     *findings = std::mem::take(&mut probe.findings);

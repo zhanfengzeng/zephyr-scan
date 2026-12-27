@@ -352,6 +352,7 @@ mod tests {
             action: Action::Quarantine,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         };
         // Mirrors the sample construction in record().
         let is_block = matches!(report.action, Action::Block | Action::Quarantine);
@@ -372,6 +373,7 @@ mod tests {
             action,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 

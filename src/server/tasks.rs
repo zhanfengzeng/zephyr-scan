@@ -774,6 +774,7 @@ mod tests {
             action: pipeline::Action::Allow,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 }

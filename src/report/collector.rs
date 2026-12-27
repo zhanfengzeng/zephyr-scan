@@ -148,6 +148,7 @@ mod tests {
             action: crate::pipeline::Action::Monitor,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 
@@ -206,6 +207,7 @@ mod tests {
             action: crate::pipeline::Action::Allow,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         };
         let record = from_report(&report, Source::Http, "json", 16, false);
         assert_eq!(record.max_severity, "none");

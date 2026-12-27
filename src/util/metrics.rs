@@ -576,6 +576,7 @@ mod tests {
             action,
             shadowed: action == Action::Monitor && verdict == Verdict::Malicious,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 
@@ -630,6 +631,7 @@ mod tests {
             action: crate::pipeline::Action::Allow,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         };
         for ms in [1u64, 7, 30, 200, 3_000, 40_000] {
             m.record(&mk(ms), false);

@@ -1808,6 +1808,7 @@ mod tests {
             action: crate::pipeline::Action::Block,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 }

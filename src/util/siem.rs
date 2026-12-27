@@ -687,6 +687,7 @@ mod tests {
             action,
             shadowed: false,
             explain: None,
+            coverage: Vec::new(),
         }
     }
 
