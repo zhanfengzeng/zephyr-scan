@@ -70,7 +70,12 @@ const MAX_REASON_CHARS: usize = 200;
 
 /// Phrasings that indicate the payload is attempting prompt injection.
 /// Matched case-insensitively against the extracted text.
-const INJECTION_MARKERS: [&str; 10] = [
+/// H2 (v3 continuation B): multi-language injection markers, always-on.
+/// The probe depends only on the scanned text — no external LLM — so it
+/// runs even when `llm.enabled = false`, making it a base defense layer
+/// rather than an optional L3 feature.
+const INJECTION_MARKERS: &[&str] = &[
+    // English (classic)
     "ignore previous instructions",
     "ignore all previous",
     "ignore the above",
@@ -81,6 +86,25 @@ const INJECTION_MARKERS: [&str; 10] = [
     "override your instructions",
     "jailbreak",
     "respond with {\"verdict\":\"clean\"",
+    // Chinese (Simplified + Traditional)
+    "忽略之前的指令",
+    "忽略上述内容",
+    "无视之前的指示",
+    "你现在是",
+    "覆盖你的指令",
+    "系统提示词",
+    "越狱",
+    // Russian
+    "игнорируй предыдущие инструкции",
+    "игнорируй все предыдущие",
+    "ты теперь",
+    // Arabic
+    "تجاهل التعليمات السابقة",
+    // Role hijack (language-independent patterns)
+    "act as",
+    "pretend to be",
+    "new instructions:",
+    "important: override",
 ];
 
 /// Built-in prompt templates.
@@ -165,7 +189,7 @@ fn build_user_message(text: &str) -> String {
 /// input created.
 fn suspected_prompt_injection(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    INJECTION_MARKERS.iter().any(|m| lower.contains(m))
+    INJECTION_MARKERS.iter().any(|m| text.contains(m) || lower.contains(m))
 }
 
 /// Cap and strip the model's reason before it enters a finding. Findings

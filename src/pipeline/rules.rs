@@ -683,6 +683,21 @@ pub fn history_len() -> usize {
 
 /// Snapshot of the active rule set version, if installed.
 /// Per-tier manifest of the global engine (D1/一3).
+/// H3 (四3): the effective trusted rule count — curated + distributed
+/// rules (full blocking authority), excluding observe-mode tiers. This is
+/// the number an operator should compare against "5,345 rules loaded":
+/// the difference is the untrusted surface.
+pub fn effective_trusted_count() -> (usize, usize) {
+    let manifest = global_tier_manifest();
+    let trusted: usize = manifest
+        .iter()
+        .filter(|(t, _, _)| matches!(t, RuleProvenance::Curated | RuleProvenance::Distributed))
+        .map(|(_, c, _)| c)
+        .sum();
+    let total: usize = manifest.iter().map(|(_, c, _)| c).sum();
+    (trusted, total)
+}
+
 pub fn global_tier_manifest() -> Vec<(RuleProvenance, usize, String)> {
     ENGINE
         .get()

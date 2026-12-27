@@ -2,6 +2,98 @@
 
 use super::*;
 
+// ─── Coverage trend (H1/二2) ──────────────────────────────────────────
+
+/// Per-family coverage trend over recent scans.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct CoverageTrend {
+    pub family: String,
+    pub applicable: u64,
+    pub examined: u64,
+    pub hits: u64,
+    pub examination_rate: f64,
+    pub hit_rate: f64,
+    pub unexamined_rate: f64,
+}
+
+/// GET /api/v1/coverage/trend — per-family coverage over recent scans.
+/// The negative-information core: "are our blind spots shrinking".
+pub(crate) async fn coverage_trend(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let tenant = tenant_from(&extensions)
+        .id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
+    let store = match open_report_store(&state).await {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "report store unavailable" })),
+            )
+                .into_response()
+        }
+    };
+
+    let records = match store.recent_scans(500, &tenant).await {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "coverage query failed" })),
+            )
+                .into_response()
+        }
+    };
+
+    let mut families: std::collections::BTreeMap<String, (u64, u64, u64)> =
+        std::collections::BTreeMap::new();
+    for rec in &records {
+        if let Some(explain_json) = &rec.explain {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(explain_json) {
+                if let Some(cov) = v.get("coverage_compact").and_then(|c| c.as_array()) {
+                    for entry in cov {
+                        if let Some(s) = entry.as_str() {
+                            if let Some((fam, _)) = s.split_once(':') {
+                                let slot = families.entry(fam.to_string()).or_insert((0, 0, 0));
+                                slot.0 += 1;
+                                if !s.contains("not_applicable") {
+                                    slot.1 += 1;
+                                }
+                                if s.contains(":hit") {
+                                    slot.2 += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let trends: Vec<CoverageTrend> = families
+        .into_iter()
+        .map(|(family, (a, e, h))| CoverageTrend {
+            family,
+            applicable: a,
+            examined: e,
+            hits: h,
+            examination_rate: if a > 0 { e as f64 / a as f64 } else { 0.0 },
+            hit_rate: if e > 0 { h as f64 / e as f64 } else { 0.0 },
+            unexamined_rate: if a > 0 { 1.0 - (e as f64 / a as f64) } else { 0.0 },
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({ "tenant": tenant, "scans": records.len(), "families": trends })),
+    )
+        .into_response()
+}
+
 /// Report query parameters.
 #[derive(Deserialize)]
 pub(crate) struct ReportQuery {

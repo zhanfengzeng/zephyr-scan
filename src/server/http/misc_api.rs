@@ -108,6 +108,14 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "ai_model_loaded": pipeline::analyzer::global().is_some(),
         "ai_fast_mode": scan.ai_fast_mode,
         "rules_loaded": pipeline::rules::rule_count(),
+        // H3: effective trusted rule count — the subset with full blocking
+        // authority (curated + distributed), vs the total loaded.
+        "rules_effective_trusted": {
+            "trusted": pipeline::rules::effective_trusted_count().0,
+            "total": pipeline::rules::effective_trusted_count().1,
+            "observe_only": pipeline::rules::effective_trusted_count().1
+                - pipeline::rules::effective_trusted_count().0,
+        },
         "rules_backend": pipeline::rules::backend(),
         "rules_version": pipeline::rules::global_version(),
         // D1: per-source manifest — counts and a content digest per trust
