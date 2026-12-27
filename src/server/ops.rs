@@ -24,6 +24,8 @@ pub(crate) async fn scan_replay(
     State(state): State<AppState>,
     Path(scan_id): Path<String>,
 ) -> Response {
+    crate::util::metrics::global().record_scan_replay();
+
     let store = match super::http::open_report_store(&state).await {
         Ok(s) => s,
         Err(_) => {
@@ -106,6 +108,8 @@ pub(crate) async fn rules_test(
     State(_state): State<AppState>,
     axum::Json(req): axum::Json<RuleTestRequest>,
 ) -> Response {
+    crate::util::metrics::global().record_rule_sandbox_test();
+
     if req.samples.is_empty() || req.samples.len() > 10 {
         return (
             StatusCode::BAD_REQUEST,
@@ -311,6 +315,8 @@ pub(crate) async fn alerts_status() -> impl IntoResponse {
 /// policy fields against a baseline (the example config). The operator's
 /// answer to "what has changed since the reference deployment?"
 pub(crate) async fn config_drift(State(state): State<AppState>) -> Response {
+    crate::util::metrics::global().record_config_drift_check();
+
     let current = state.settings();
 
     // Load the reference (example) config for comparison.

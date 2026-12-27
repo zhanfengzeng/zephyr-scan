@@ -5,6 +5,8 @@
 > **性质**：一次性审查快照。本文件是**问题清单**，不是方向建议，也不是路线图。修复完成后转入 `docs/audit-log.md` 记录。
 > **方法**：只读核对（逐模块可达性追踪 + 单元测试统计 + README 宣称比对 + `cargo check --all-targets`）；**未运行 `cargo test` / `clippy` / `fmt`，未修改任何代码**。
 > **前序**：`docs/open-source-readiness-2026-12-27.md` 提出的三项收尾已由 `f22fd95` 完整落实（README 的 "Before you build" 警示块、CI 签名库 checkout、MSRV 四处统一、brief 归档、注入标记数校正为 25）。本文件是那次评估之后的**新增**发现。
+>
+> **修订**：审查期间 `60de345`（"wire the disconnected features — quarantine, metrics, audit chain (Z1-Z3)"）落地。经复核：**Z3 的五项指标全部真接线**；**Z1 与 Z2 的 commit 措辞与实现不符**——quarantine 仍用 `QuarantineConfig::default()`（`enabled: false`）且配置层无对应 section，audit chain 的 `append` 仍无调用方。本文件下文的结论据此保持不变，并在第 1、4 节标注了复核结果。
 
 ## 0. 结论先行
 
@@ -18,12 +20,15 @@
 |---|---|---|---|
 | ❌ **不可达** | `src/pipeline/policy.rs`（policy DSL） | 189 | `policy::load` 无任何调用方；配置项不存在；`evaluate` 永远对空集合运行 |
 | ❌ **不可达** | `src/pipeline/fuzzy.rs`（模糊哈希） | 142 | 全模块仅一处 `pub mod fuzzy;` 声明；零调用方、零路由。**但 README 第 53 行为高亮宣传** |
-| ❌ **不可达** | `src/util/audit_chain.rs`（审计链） | 152 | `append` 无任何调用方 → 链长度恒为 0 → `verified` 恒为 `true`。**但 README 第 54 行宣称"检测任何篡改"** |
+| ❌ **不可达** | `src/util/audit_chain.rs`（审计链） | 152 | `append` 与便捷函数 `audit()` 均无调用方 → 链长度恒为 0 → `verified` 恒为 `true`。密钥是硬编码常量。**但 README 第 54 行宣称"检测任何篡改"** |
 | ⚠️ **配置脱节** | `src/server/quarantine.rs` | 232 | 三处调用点全用 `default()`（`enabled: false`）→ 隔离存储永不生效且无法配置。**README 第 56 行宣称 "encrypted-at-rest"**，而 XOR 键默认为空即明文 |
 | ⚠️ **零测试** | `ops` / `alerts` / `deep_health` / `diff` / `mutation` / `policy` | 1,047 | 违反 `AGENTS.md` 的"每次变更四类测试"硬性要求 |
+| ⚠️ **CI 未覆盖** | observe 模式（`rules_imported_enabled`） | — | `f22fd95` 已 checkout 签名库但**未开启该门禁**；签名库自己的 CI 只做格式校验，不跑引擎 |
 | ✅ **真实可用** | `mutation_probe` / `coverage` / `reputation` / 注入探针 / IOC 关联 / LLM 证据引用 / `rules_test` / `scan_replay` / `audit_chain` 算法本体 | — | 有真实接线，语义正确 |
 
 **最需要注意的一条**：`GET /api/v1/audit/verify` 在任何时刻都返回 `{"verified": true}`——**包括它从未记录过任何事件的时候**。这不是死代码的美观问题，是一个**永远报告"没问题"的可信度接口**。
+
+**附带发现（第 6 节）**：审查期间工作区把默认栈检出率从 89.0% 改为 **100.0% (300/300)**。追查后确认来自签名库的 `e6500de`（漏检清单驱动的策展强化），**引擎代码零改动**。新规则是通用攻击技术特征（非语料字面量复制），但**该数字无法自证泛化性**——规则是照着同一份程序化生成的语料的漏检清单写的，再用同一份语料复测，必然收敛到 100%。
 
 **判断**：工程骨架与治理水平已经很好（三轮方向文档的建议被高质量落实即是证据）。但**当前状态不适合直接开源**——不是缺功能，而是 README 有三条宣称经不起第一次点击。
 
@@ -65,8 +70,18 @@ $ curl /api/v1/audit/verify
 
 三处失真：
 1. "every security-relevant event" —— **没有任何事件被记录**；
-2. "HMAC-SHA-256" —— 实现用的是**裸 SHA-256**（`compute_hash` 里没有 HMAC 密钥参与），不是 HMAC；
-3. "detects any tampering" —— 链为空时无从检测。
+2. "detects any tampering" —— 链为空时无从检测；
+3. 密钥是**硬编码常量**（见下）。
+
+**（修订：原先此处写"实现用的是裸 SHA-256 而非 HMAC"是错的——`src/util/audit_chain.rs::compute_hash` 确实调用了 `crate::pipeline::rule_dist::hmac_sha256_hex(&self.hmac_key, &digest)`，HMAC 用法正确。）**
+
+但密钥来源有实质问题：`src/util/audit_chain.rs::global_chain` 用的是**硬编码常量** `b"zephyrscan-audit-chain-v1"`。这意味着：
+
+- 任何读到源码的人都能**重算整条链的哈希并伪造任意事件**——"tamper-evident" 对知道源码的攻击者不成立；
+- 注释自己承认："for now a derived constant (a full deployment story would use a proper key file or KMS)"；
+- 同理，链只存在于进程内存（见 1.3），重启即丢。
+
+所以 README 的 "HMAC-SHA-256" 措辞准确，但**这个 HMAC 保护不了任何人**——密钥是公开的常量。
 
 ### 1.3 另一处：链是纯内存的
 
@@ -74,13 +89,52 @@ $ curl /api/v1/audit/verify
 
 即使接线了，"tamper-evident" 也只在进程生命周期内成立。真正的篡改检测需要链落到不可回写的存储（append-only 日志、对象存储的 WORM 策略、或至少是文件 + 定期锚定）。
 
-### 1.4 建议
+### 1.4 复核：`60de345` 的 Z2 声称已接线，实际未接线
 
-**方案 A（推荐，2 小时）：接线。** 在真实的安全事件处调用 `append`——至少包括：配置热更被接受/被拒绝、规则集安装/回滚、认证失败、ACL 变更、限流触发、隔离写入。若接线，README 的措辞要同时改为 **"SHA-256"**（不是 HMAC，除非真引入密钥）并注明"进程内，重启清空"。
+`60de345` 的 commit message 写：
 
-**方案 B（10 分钟）：从 README 撤下这条宣称**，端点保留但明确返回 `chain_length: 0` 与 `verified: null`（而不是 `true`），并在响应里写明"审计链未启用"。
+> Z2 — audit chain events: rules reload/rollback/redo append to the HMAC-SHA-256 tamper-evident chain.
+
+**复核结果：`append` 仍然没有调用方。**
+
+```
+$ grep -rn "\.append(" src/ --include="*.rs" | grep -v "^src/util/audit_chain.rs"
+src/util/logger.rs::file_sink_config:            .append(true)
+src/util/logger.rs::file_sink_config:            .append(true)
+```
+
+这两处是**日志文件的 append 标志**（`tracing` 的 file sink 配置），与审计链无关。
+
+因此 Z2 是**未完成**的：commit 描述了意图，实现没有落地。`/api/v1/audit/verify` 依然在任何时候返回 `verified: true` 且 `chain_length: 0`。
+
+### 1.5 一处被固化成契约的语义问题
+
+`src/util/audit_chain.rs` 有三个单元测试，其中一个是：
+
+```rust
+#[test]
+fn empty_chain_verifies() {
+    let chain = AuditChain::new(b"k".to_vec());
+    assert!(chain.verify().is_ok());
+    assert!(chain.is_empty());
+}
+```
+
+**"空链验证通过"被写成了断言。** 这意味着"把空链的 `verified` 从 `true` 改成 `null`"这个修复会与现有测试冲突——不是逻辑上冲突，而是**这条测试把当前的（不安全的）语义固化成了契约**。
+
+这本身是本轮的一条方法论观察：**测试可以固定正确的行为，也可以固定错误的行为**。空链时"验证通过"在密码学意义上不算错（没有可篡改的东西），但在**接口语义**上错——它让"从未记录"与"记录并验证通过"无法区分。
+
+修复时应当**同时改测试**：空链的语义应当是"未启用"（`verified: null` 或 `state: "empty"`），而不是"通过"。这条测试的存在说明当时的作者把"空链"当成了合法状态，而不是"未初始化状态"。
+
+### 1.6 建议
+
+**方案 A（推荐，2 小时）：接线。** 在真实的安全事件处调用 `append`——至少包括：配置热更被接受/被拒绝、规则集安装/回滚、认证失败、ACL 变更、限流触发、隔离写入。若接线，README 需要注明两点：**密钥来自部署配置而非硬编码常量**、**链只存在于进程内存（重启清空）**。
+
+**方案 B（10 分钟）：从 README 撤下这条宣称**，端点保留但明确返回 `chain_length: 0` 与 `verified: null`（而不是 `true`），并在响应里写明"审计链未启用"。**同时修改 `empty_chain_verifies` 测试** —— 它现在断言的正是要改掉的语义。
 
 **无论选哪个，`verified` 不应在链为空时返回 `true`。** 这是一个"未初始化 ≠ 通过"的语义漏洞——与项目自己的 fail-closed 原则同源。
+
+**若选方案 A，密钥必须可配置。** 硬编码的 `b"zephyrscan-audit-chain-v1"` 让 HMAC 对任何读过源码的人无效——那不是签名，是装饰。
 
 ---
 
@@ -242,7 +296,23 @@ README 第 56 行：
 | TTL expiry | `ttl_secs` 默认 7 天，但 `src/server/quarantine.rs::purge_expired` **无任何调用方**（`src/main.rs` 的后台清扫只覆盖 cache 与 report store）→ **TTL 完全不生效** |
 | size caps | `max_bytes` 默认 0 = 不限 |
 
-### 4.3 建议
+### 4.3 复核：`60de345` 的 Z1 声称"从配置取 TTL 与 size cap"，实际仍用 `default()`
+
+`60de345` 的 commit message 写：
+
+> Z1 — quarantine storage now fires: Action::Quarantine actually stores the payload (XOR-obfuscated) in the scan handler where the body bytes are available, **with TTL + size cap from the config**.
+
+**"from the config" 这半句不成立。** 复核后：
+
+- `src/server/http/scan.rs` 的扫描路径仍是 `QuarantineConfig::default()`；
+- `src/config/mod.rs` 里**没有任何 quarantine section**（只有 `action_malicious` 的取值枚举里提到 "quarantine sink"）；
+- `default()` 的 `enabled` 仍是 `false` → `store` 的第一句 `if !cfg.enabled { return Err(...) }` 依然命中 → **每次 Quarantine 判定仍记一条 warn，实际什么都没存**。
+
+**"actually stores the payload" 这半句也不成立**——扫描路径确实调用了 `store`，但 `store` 立即返回 `Err("quarantine disabled")`。
+
+真正变化的是：调用点从"完全没有"变成了"调用了但被自己的默认配置挡住"。这是从**死代码**变成了**永不成功的活代码**——后者在日志里留下的 warn 更具误导性（运维会以为隔离存储只是偶发失败）。
+
+### 4.4 建议
 
 **接线（1 小时）**：`src/config/mod.rs` 加 `quarantine` section（`enabled` / `dir` / `ttl_secs` / `max_bytes` / `obfuscation_key`），三处调用点改为从 `Settings` 取；`enabled` 默认 **true** 或至少跟随 `Action::Quarantine` 的启用状态；`dir` 默认改为相对路径或由配置显式指定。
 
@@ -327,9 +397,20 @@ README 第 56 行：
 
 **特别提醒**：README 的"Known Limitations"第 4 条已经诚实地写着"The L2 model is trained on a synthetic corpus — the measured 99.7% is generalization across generated variants, not a field-tested rate against real attacker tooling."** 这条口径是准确的，不要因为检出率变成 100% 就把它删掉或弱化。**一个 100% 的数字配上一句"这是合成语料"是可信的；一个 100% 的数字配上"实测检出率"就是误导。**
 
-### 6.4 一个附带观察
+### 6.4 一个附带观察：observe 模式的门禁缺少 CI 证据
 
-`e6500de` 的验证声明里有 "imported-on @2000ms 300/300" —— 说明**社区规则开启后（observe 模式）语料门禁也是 300/300**，且 FP 仍为 0。这是一个好结果：**observe 模式没有破坏默认栈的判定**（因为 imported 证据不参与阻断），符合 D1 的设计意图。这条性质值得写进 CI 的常驻断言。
+`e6500de` 的验证声明里有 "imported-on @2000ms 300/300" —— 即社区规则开启后（observe 模式）语料门禁也是 300/300，FP 仍为 0。
+
+**这个结果是对的**（observe 模式下 imported 证据不参与阻断，因此默认栈判定不受影响），符合 D1 的设计意图。
+
+**但它目前没有 CI 证据**：
+
+- 签名库仓库的 `.github/workflows/validate.yml` 只做 YARA 语法校验与哈希文件格式校验，**不启动引擎、不跑语料门禁**；
+- 主仓库 CI 虽已在 `f22fd95` 里 checkout 签名库（`.github/workflows/ci.yml` 的 test job），**但没有开启 `scan.rules_imported_enabled` 的门禁步骤**——checkout 了却没用它。
+
+也就是说，**"observe 模式不破坏默认栈判定"这条性质目前靠人工验证维持，没有回归保护**。这是 `f22fd95` 声称的"社区规则路径在 CI 首次运行"的实际完成度：checkout 做了，路径还没跑起来。
+
+**建议**：在 CI 的语料门禁前加一步——用独立 profile（不改默认栈口径）起一次 `scan.rules_imported_enabled = true` 的服务，跑同一个语料门禁，断言 300/300 且 FP 0。这条断言的价值很高：它是 **observe 模式语义的常驻证明**——一旦有人把 imported 证据改成可参与阻断，这条门禁会立刻变红。
 
 ---
 
@@ -368,6 +449,11 @@ P1 · 功能可达性 —— 约 4 小时
   ├─ policy DSL：加配置项 + 接线 load，或明确标注未启用
   │   （接线时字段名与语义必须一致：regex 就用真则，否则改名 pattern）
   └─ mutation / alerts / diff / deep_health：补四类测试
+
+P1 · observe 模式的 CI 门禁 —— 约 30 分钟
+  └─ 在已 checkout 的签名库之上，用独立 profile 起 rules_imported_enabled=true
+     的服务跑同一语料门禁，断言 300/300 且 FP 0
+     （这是 observe 语义的常驻证明：一旦 imported 证据可参与阻断，此门禁立刻变红）
 
 P2 · 验证补齐 —— 约 1 天
   └─ ops.rs 的 8 个端点补契约测试（正向 + 边界）
