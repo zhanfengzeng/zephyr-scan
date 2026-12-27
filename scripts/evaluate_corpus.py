@@ -304,7 +304,8 @@ def render_markdown(result: dict, corpus: Path, gated: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def gate_failures(result: dict, with_model: bool = False, mutated: bool = False) -> list[str]:
+def gate_failures(result: dict, with_model: bool = False, mutated: bool = False,
+                  max_fp_rate: float | None = None) -> list[str]:
     gate = GATE_MUTATED if mutated else (GATE_WITH_MODEL if with_model else GATE)
     m, c = result["malicious"], result["clean"]
     failures = []
@@ -316,8 +317,12 @@ def gate_failures(result: dict, with_model: bool = False, mutated: bool = False)
     if det < gate["min_detection_rate"]:
         failures.append(f"detection {det:.1%} < {gate['min_detection_rate']:.0%}")
     fp = c["flagged"] / c["n"] if c["n"] else 1.0
-    if fp > gate["max_fp_rate"]:
-        failures.append(f"false-positive rate {fp:.2%} > {gate['max_fp_rate']:.0%}")
+    # An explicit override tightens (or loosens) the ceiling without
+    # touching the family-appropriate defaults — used by the imported-rules
+    # observe gate, which demands exactly zero benign blocks.
+    ceiling = gate["max_fp_rate"] if max_fp_rate is None else max_fp_rate
+    if fp > ceiling:
+        failures.append(f"false-positive rate {fp:.2%} > {ceiling:.2%}")
     # Aggregate per base family (families are stored with their obfuscation
     # layer suffix — "sqli+b64" etc. — and each family×layer slice is too
     # small to gate on its own).
@@ -357,6 +362,10 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None, help="markdown report path")
     ap.add_argument("--json-out", type=Path, default=None, help="json results path")
     ap.add_argument("--gate", action="store_true", help="exit non-zero on gate failure")
+    ap.add_argument("--max-fp-rate", type=float, default=None,
+                    help="override the gate's false-positive ceiling (e.g. 0 for the "
+                         "imported-rules observe gate, where any benign block is the "
+                         "regression being guarded against)")
     ap.add_argument(
         "--with-model",
         action="store_true",
@@ -402,7 +411,8 @@ def main() -> None:
 
     if args.gate:
         failures = (
-            gate_failures(result, with_model=args.with_model, mutated=args.mutated)
+            gate_failures(result, with_model=args.with_model, mutated=args.mutated,
+                          max_fp_rate=args.max_fp_rate)
         )
         if failures:
             print("\ngate FAILURES:", file=sys.stderr)

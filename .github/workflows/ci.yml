@@ -221,6 +221,119 @@ jobs:
           path: server.log
           if-no-files-found: ignore
 
+  observe-gate:
+    # P1-CI (remediation-tracking-2026-12-28): standing evidence for the
+    # observe-mode contract. The same corpus gate as the performance job,
+    # but against an engine running with rules_imported_enabled = true —
+    # the ~28k-rule community library compiled in and joined to every
+    # scan. Imported findings are monitor-only (severity-capped at Warn,
+    # excluded from blocking fusion), so:
+    #   - detection must still meet the floor (curated rules keep
+    #     detecting; the imported tier must not have broken the engine),
+    #   - false positives must be EXACTLY zero — the default-profile gate
+    #     proves the curated stack is FP-clean on this corpus, so any
+    #     benign block that appears only under this profile is
+    #     attributable to imported evidence having crossed into blocking.
+    #     The moment observe mode breaks, this gate goes red.
+    # The imported-tier assertion first (status endpoint) kills the
+    # vacuous pass: a missing checkout or a fully-skipped compile would
+    # otherwise run an engine identical to the default profile and pass.
+    name: imported-rules observe gate
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: zhanfengzeng/zephyr-scan-signatures
+          path: zephyr-scan-signatures
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: observe-release
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Write the observe profile
+        run: |
+          cat > ci-observe.toml <<'EOF'
+          # CI-only profile: the imported community library joins the scan.
+          # Observe mode itself is NOT set here — its default is ON, and this
+          # gate exists to prove that default holds.
+          [scan]
+          rules_imported_enabled = true
+          # 28k rules need the scaled scan budget (see conf/scan.toml.example):
+          # at the 1000 ms default, benign payloads time out fail-closed.
+          rules_scan_timeout_ms = 2000
+          EOF
+
+      - name: Start scanner (imported library enabled)
+        run: |
+          ./target/release/zephyr-scan --config ci-observe.toml > server.log 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null 2>&1; then
+              echo "server ready after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::scanner did not become ready within 90s"
+          cat server.log
+          exit 1
+
+      - name: Imported tier actually loaded (no vacuous pass)
+        run: |
+          curl -fsS http://127.0.0.1:8080/api/v1/status | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          tiers = {t.get("tier"): t for t in status.get("rules_tiers", [])}
+          imported = tiers.get("imported")
+          count = int(imported["rules"]) if imported else 0
+          observe_only = int(status["rules_effective_trusted"]["observe_only"])
+          print(f"imported tier rules: {count}, observe-only total: {observe_only}")
+          if count <= 0:
+              sys.exit("imported tier is empty — the observe gate would pass vacuously")
+          if observe_only < count:
+              sys.exit(f"observe-only total {observe_only} < imported count {count} — "
+                       "imported rules hold blocking authority they must not have")
+          '
+
+      - name: Corpus gate under observe mode (FP ceiling = 0)
+        run: |
+          python3 scripts/build_dataset.py --preset ci --out data-ci
+          python3 scripts/evaluate_corpus.py \
+            --url http://127.0.0.1:8080 \
+            --corpus data-ci/test \
+            --out corpus-eval-observe-ci.md \
+            --json-out corpus-eval-observe-ci.json \
+            --gate --max-fp-rate 0
+
+      - name: Upload observe-gate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-eval-observe
+          path: |
+            corpus-eval-observe-ci.md
+            corpus-eval-observe-ci.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-server-log
+          path: server.log
+          if-no-files-found: ignore
+
   supply-chain:
     name: dependency advisories and licenses
     runs-on: ubuntu-latest

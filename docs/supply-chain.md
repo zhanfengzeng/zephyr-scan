@@ -179,6 +179,26 @@ The same corpus trains the L2 model (`scripts/train_model.py`); model-only
 metrics land in `models/zephyrscan-v1-metrics.json`, engine-level metrics in
 the CI artifact `corpus-eval-ci.md`.
 
+### Imported-Rules Observe Gate (CI)
+
+The corpus gate above runs against the default profile. A second CI job
+(`observe-gate` in `ci.yml`) runs the **same corpus** against an engine
+started with `rules_imported_enabled = true` — the ~28k-rule community
+library compiled in and joined to every scan — and asserts:
+
+| Assertion | Value | What breaks it |
+|---|---|---|
+| Imported tier loaded (`/api/v1/status` → `rules_tiers`) | > 0 rules | A missing checkout or a fully-skipped compile — without this check the gate would pass vacuously, running an engine identical to the default profile |
+| Observe-only rule total | ≥ imported tier count | Imported rules gaining blocking authority in the status accounting |
+| Detection floor | same as the default gate | The imported tier breaking the engine (e.g. scan-budget exhaustion starving curated rules) |
+| False positives | **exactly 0** (`--max-fp-rate 0`) | The observe-mode contract itself: the default-profile gate proves the curated stack is FP-clean on this corpus, so any benign block appearing only under this profile is imported evidence crossing into blocking |
+
+This is the standing evidence for the observe-mode contract: imported
+rules record, they do not block. The moment that contract breaks, this
+gate goes red while the default-profile gate stays green — the two jobs
+together isolate *which* tier regressed. Results land in the CI artifact
+`corpus-eval-observe-ci.md`.
+
 ## Performance and Detection Thresholds
 
 Targets were documented and printed in `docs/benchmark.md`, but **nothing enforced
