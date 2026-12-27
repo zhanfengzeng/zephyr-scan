@@ -250,7 +250,7 @@ pub(crate) async fn scan(
         // Use the original request's body (the pipeline cloned it, the
         // original Bytes are still available via req.body).
         let quarantine_body: Vec<u8> = req.body.to_vec();
-        let cfg = crate::server::quarantine::QuarantineConfig::default();
+        let cfg = state.settings().quarantine.clone();
         let rules: Vec<String> = report
             .findings
             .iter()

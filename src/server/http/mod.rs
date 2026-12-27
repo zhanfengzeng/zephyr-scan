@@ -217,6 +217,7 @@ async fn access_middleware(
             // P2-5: authentication failures are audit events (no key
             // material, only the fact and the route).
             tracing::warn!(target: "audit", event = "auth.api_key_rejected", method = %method, path = %path);
+            crate::util::audit_chain::audit("auth.api_key_rejected");
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid or missing API key" })),

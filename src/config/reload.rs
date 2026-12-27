@@ -190,6 +190,13 @@ const SECTION_POLICIES: &[(&str, Policy)] = &[
         },
     ),
     (
+        "quarantine",
+        Policy::FrozenSection {
+            reason: "quarantine storage is opened once, at startup",
+            live: &[],
+        },
+    ),
+    (
         "reload",
         Policy::FrozenSection {
             reason: "the reload watcher is built once, at startup",
@@ -1394,6 +1401,7 @@ mod tests {
                 "siem.queue_capacity" => candidate.siem.queue_capacity += 1,
                 "rules_dist.*" => candidate.rules_dist.interval_secs += 1,
                 "model_dist.*" => candidate.model_dist.interval_secs += 1,
+                "quarantine.*" => candidate.quarantine.enabled = !candidate.quarantine.enabled,
                 "tls.*" => candidate.tls.handshake_timeout_ms += 1,
 
                 "logging.*" => candidate.logging.level = "trace".into(),

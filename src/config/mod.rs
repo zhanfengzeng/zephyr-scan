@@ -35,6 +35,8 @@ pub struct Settings {
     #[serde(default)]
     pub report: ReportConfig,
     #[serde(default)]
+    pub quarantine: crate::server::quarantine::QuarantineConfig,
+    #[serde(default)]
     pub acl: AclConfig,
     #[serde(default)]
     pub siem: crate::util::siem::SiemConfig,

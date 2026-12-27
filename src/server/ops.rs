@@ -191,8 +191,8 @@ pub(crate) async fn rules_test(
 // ── Y6: Quarantine listing ─────────────────────────────────────────────
 
 /// GET /api/v1/quarantine/list — metadata of quarantined payloads.
-pub(crate) async fn quarantine_list_handler(State(_state): State<AppState>) -> Response {
-    let cfg = crate::server::quarantine::QuarantineConfig::default();
+pub(crate) async fn quarantine_list_handler(State(state): State<AppState>) -> Response {
+    let cfg = state.settings().quarantine.clone();
     let entries = crate::server::quarantine::list(&cfg);
     let (count, bytes) = crate::server::quarantine::stats();
     (
@@ -290,7 +290,10 @@ pub(crate) async fn audit_verify() -> impl IntoResponse {
     };
     axum::Json(serde_json::json!({
         "chain_length": len,
-        "verified": result.is_ok(),
+        // P0-1: an empty chain is NOT "verified" — "never recorded" is
+        // distinguishable from "recorded and intact". null ≠ true.
+        "verified": if len == 0 { serde_json::Value::Null } else { serde_json::Value::Bool(result.is_ok()) },
+        "state": if len == 0 { "empty" } else if result.is_ok() { "intact" } else { "tampered" },
         "break_at": result.err(),
         "recent": recent,
     }))
