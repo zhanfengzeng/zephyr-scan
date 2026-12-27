@@ -97,6 +97,9 @@ pub(crate) async fn metrics() -> impl IntoResponse {
 pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
     let settings = state.settings();
     let scan = &settings.scan;
+    // X3: webhook alert status.
+    let alerts = crate::server::alerts::current();
+
     let (reloads_applied, reloads_rejected) = crate::util::lifecycle::global().reload_counts();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -141,6 +144,8 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         // outside, and an operator has no way to tell whether the threshold
         // they just set is in force.
         "config_reload_enabled": settings.reload.enabled,
+        "alerts_enabled": alerts.enabled,
+        "alerts_url_configured": !alerts.url.is_empty(),
         "config_reloads_applied": reloads_applied,
         "config_reloads_rejected": reloads_rejected,
     }))

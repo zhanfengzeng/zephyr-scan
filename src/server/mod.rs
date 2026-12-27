@@ -1,5 +1,6 @@
 //! Network frontends.
 
+pub mod alerts;
 pub mod capabilities;
 pub mod http;
 pub mod icap;
@@ -113,6 +114,8 @@ impl AppState {
     /// and swallowed — reporting is observability, never a correctness
     /// dependency.
     pub async fn record_scan(&self, report: &crate::pipeline::ScanReport, ctx: ScanContext<'_>) {
+        // X3: fire the webhook alert if the verdict matches the trigger list.
+        crate::server::alerts::fire_if_matching(report, ctx.tenant);
         let ScanContext {
             source,
             content_type,

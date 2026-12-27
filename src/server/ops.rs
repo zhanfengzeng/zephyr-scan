@@ -184,6 +184,19 @@ pub(crate) async fn rules_test(
         .into_response()
 }
 
+// ── X3: Alerts status ─────────────────────────────────────────────────
+
+/// GET /api/v1/alerts/status — the webhook alert configuration.
+pub(crate) async fn alerts_status() -> impl IntoResponse {
+    let cfg = crate::server::alerts::current();
+    axum::Json(serde_json::json!({
+        "enabled": cfg.enabled,
+        "url_configured": !cfg.url.is_empty(),
+        "on_verdicts": cfg.on_verdicts,
+        "hmac_configured": !cfg.hmac_key.is_empty(),
+    }))
+}
+
 // ── X10: Config drift ──────────────────────────────────────────────────
 
 /// GET /api/v1/config/drift — compare the running configuration's key
