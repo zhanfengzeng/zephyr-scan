@@ -26,6 +26,7 @@ pub mod model_dist;
 pub mod mutation;
 pub mod parser;
 pub mod pdf;
+pub mod policy;
 pub mod precheck;
 pub mod rule_dist;
 pub mod rules;
@@ -501,6 +502,12 @@ fn run_at_depth(
         if let Some(parsed) = &parsed_opt {
             findings.extend(heuristic::analyze(parsed, cfg));
         }
+    }
+
+    // Stage 4.55 — custom policy DSL (X4): operator-authored structural
+    // rules evaluated against the parsed document's fields.
+    if !parsed_opt.as_ref().is_none_or(|p| p.values.is_empty()) {
+        findings.extend(policy::evaluate(parsed_opt.as_ref().unwrap()));
     }
 
     // Stage 4.65 — semantic injection probe (V4 / v3 continuation B):

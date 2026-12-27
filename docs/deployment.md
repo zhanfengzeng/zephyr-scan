@@ -291,21 +291,26 @@ Operational notes:
 
 ### The imported rule library (V1)
 
-The signature repository ships ~6,000 community YARA rules (APT, crime,
-exploit families) in `yara/imported/`. They are compiled **only** under the
-explicit opt-in, because they carry a real scan cost:
+The signature repository ships ~28,000 community YARA rules (APT, crime,
+exploit families, red-team tooling, the 11.9k-rule YARA Forge family
+corpus) across five mirrors in `yara/imported/`. They are compiled
+**only** under the explicit opt-in, because they carry a real scan cost:
 
 ```toml
 # conf/scan.toml
 [scan]
 rules_imported_enabled = true
+rules_scan_timeout_ms  = 2000   # scale with library size (default 1000
+                                # undersized at 28k rules)
 ```
 
-Measured on the reference hardware: 10 MB XML p50 151.7 → ~209 ms (+38%)
-with 5,345 rules active versus 24. Incompatible upstream files are skipped
-individually and counted in the load log (`imported_compiled` /
-`imported_skipped`) — the engine always starts. Measure on your own traffic
-before enabling fleet-wide.
+Measured on the reference corpus: detection 89.0% → 92.7% with zero new
+benign flags at the 2000 ms budget; at the default 1000 ms budget large
+benign payloads surface fail-closed `rules.scan_timeout` blocks instead.
+Incompatible upstream files are skipped individually and counted in the
+load log (`imported_compiled` / `imported_skipped`, ~21%) — the engine
+always starts, and loading the full library takes ~4 minutes. Measure on
+your own traffic before enabling fleet-wide.
 
 ### String IOCs (V4)
 

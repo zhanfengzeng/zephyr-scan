@@ -99,16 +99,17 @@ precheck_on_error = "skip"
 #     false  — Skip L1, rely only on L2/L3
 #   Default: true
 rules_enabled = true
-# Compile the third-party `imported/` rule library (~16,300 community rules
-# from Neo23x0 signature-base, Yara-Rules and DailyIOC mirrors) alongside
-# the curated set (V1). Incompatible files are skipped individually and
-# counted in the load log — the engine always starts. OFF by default:
+# Compile the third-party `imported/` rule library (~28,000 community rules
+# from Neo23x0 signature-base, Yara-Rules, DailyIOC, Mandiant red-team and
+# YARA Forge mirrors) alongside the curated set (V1). Incompatible files
+# are skipped individually and counted in the load log — the engine always
+# starts; the full library needs ~4 minutes of load time. OFF by default:
 # measure the scan cost on YOUR traffic before enabling. When ON, pair it
-# with a scaled scan budget — at 16k rules the 1000 ms default times out
-# on ~4% of benign payloads (fail-closed, `rules.scan_timeout` findings);
-# 1500 ms measured clean on the reference corpus (93.5% at 2500 ms costs
-# request-deadline errors on deeply obfuscated samples, because the budget
-# is charged per decoded view).
+# with a scaled scan budget — at 28k rules the 1000 ms default times out
+# on benign payloads (fail-closed, `rules.scan_timeout` findings); 2000 ms
+# measured clean on the reference corpus. Do not over-raise it: the budget
+# is charged per decoded view, and deeply obfuscated payloads multiply it
+# into the 30 s request deadline.
 #rules_imported_enabled = false
 
 # Rules directory
