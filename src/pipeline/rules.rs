@@ -104,32 +104,6 @@ pub struct RuleEngine {
     version: String,
 }
 
-/// Extract top-level rule identifiers from YARA source text (D1).
-/// Handles `rule NAME {` and `private rule NAME {` shapes; comments and
-/// strings that merely contain the word "rule" are skipped by requiring
-/// the brace to follow the identifier.
-fn collect_rule_identifiers(source: &str, out: &mut std::collections::HashSet<String>) {
-    for line in source.lines() {
-        let line = line.trim();
-        // Skip comments.
-        if line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
-            continue;
-        }
-        let rest = line
-            .strip_prefix("private rule ")
-            .or_else(|| line.strip_prefix("rule "))
-            .map(str::trim_start);
-        let Some(rest) = rest else { continue };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if !name.is_empty() && rest[name.len()..].trim_start().starts_with('{') {
-            out.insert(name);
-        }
-    }
-}
-
 impl RuleEngine {
     /// Load and compile every `*.yar` file in `dir`.
     ///
@@ -196,18 +170,15 @@ impl RuleEngine {
         let mut hasher = sha2::Sha256::new();
         use sha2::Digest;
 
-        // D1: identifiers seen per tier, collected DURING compilation —
-        // deterministic, no post-hoc guessing. Curated identifiers are
-        // recorded from each file's source text; imported likewise; on the
-        // (practically impossible) identifier collision, curated wins —
-        // the conservative label.
-        let mut curated_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut imported_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
+        // E1 (一1): identifiers come from the COMPILER's output, never from
+        // text parsing. Compile curated files first, snapshot the compiled
+        // identifier set, then compile imported files and snapshot again —
+        // the difference is the imported tier. A text parser guessing at
+        // source syntax was a constructible trust-boundary hole: any rule
+        // shape it missed defaulted to the HIGHEST trust tier.
         // Curated first, strict: read/compile failure aborts the load.
         for path in &curated_files {
             let source = Self::read_rule(path)?;
-            collect_rule_identifiers(&source, &mut curated_ids);
             hasher.update(path.to_string_lossy().as_bytes());
             hasher.update(source.as_bytes());
             compiler.add_source(source.as_str()).map_err(|e| {
@@ -215,6 +186,21 @@ impl RuleEngine {
             })?;
             sources.push(path.clone());
         }
+
+        // The compiler is consumed by build(), so snapshot the curated
+        // identifiers from a SEPARATE compiler pass over the same files.
+        // This is load-time only — the per-scan cost is zero.
+        let mut snapshot_compiler = yara_x::Compiler::new();
+        for path in &curated_files {
+            if let Ok(source) = Self::read_rule(path) {
+                let _ = snapshot_compiler.add_source(source.as_str());
+            }
+        }
+        let curated_ids: std::collections::HashSet<String> = snapshot_compiler
+            .build()
+            .iter()
+            .map(|r| r.identifier().to_string())
+            .collect();
 
         // Imported, tolerant: skip and count.
         let mut skipped = 0usize;
@@ -224,7 +210,6 @@ impl RuleEngine {
                 skipped += 1;
                 continue;
             };
-            collect_rule_identifiers(&source, &mut imported_ids);
             match compiler.add_source(source.as_str()) {
                 Ok(_) => {
                     hasher.update(path.to_string_lossy().as_bytes());
@@ -254,9 +239,27 @@ impl RuleEngine {
         let version = hex_lower(&hasher.finalize());
         let version = version[..16].to_string();
 
-        // D1: label compiled rules by tier — curated identifiers first
-        // (curated wins collisions), then imported.
-        imported_ids.retain(|id| !curated_ids.contains(id));
+        // E1: imported = the compiled identifiers MINUS the curated set.
+        // Build a snapshot compiler over ALL compiled sources (curated +
+        // successfully compiled imported files).
+        let mut all_compiler = yara_x::Compiler::new();
+        for path in &curated_files {
+            if let Ok(source) = Self::read_rule(path) {
+                let _ = all_compiler.add_source(source.as_str());
+            }
+        }
+        for path in &sources[curated_files.len()..] {
+            if let Ok(source) = Self::read_rule(path) {
+                let _ = all_compiler.add_source(source.as_str());
+            }
+        }
+        let all_ids: std::collections::HashSet<String> = all_compiler
+            .build()
+            .iter()
+            .map(|r| r.identifier().to_string())
+            .collect();
+        let imported_ids: std::collections::HashSet<String> =
+            all_ids.difference(&curated_ids).cloned().collect();
         let mut provenance = std::collections::HashMap::new();
         let mut by_tier: std::collections::HashMap<RuleProvenance, Vec<String>> =
             std::collections::HashMap::new();
@@ -1043,21 +1046,6 @@ mod tests {
         // (The map is private; the behavior is what the message marker
         // encodes — verified by the scan-side check above.)
         let _ = probe;
-    }
-
-    /// D1: identifier extraction from YARA source text handles the real
-    /// shapes (rule X {, private rule X {) and rejects prose.
-    #[test]
-    fn collect_rule_identifiers_shapes() {
-        let mut ids = std::collections::HashSet::new();
-        collect_rule_identifiers(
-            "rule real_one {\n  meta: a = 1\n}\nprivate rule hidden {\n}\n// rule commented_out {\nstring s = \"rule fake {\"\n",
-            &mut ids,
-        );
-        assert!(ids.contains("real_one"));
-        assert!(ids.contains("hidden"));
-        assert!(!ids.contains("commented_out"));
-        assert!(!ids.contains("fake"));
     }
 
     #[test]
