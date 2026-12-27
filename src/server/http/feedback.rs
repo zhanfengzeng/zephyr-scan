@@ -97,6 +97,10 @@ pub(crate) async fn feedback_summary(
                         false_positives: fp,
                         false_negatives: fn_,
                         recent,
+                        // DB-backed path: attribution from the in-process
+                        // ring (covers this process's labels; the DB rows
+                        // feed the export script for cross-restart views).
+                        attribution: pipeline::feedback::attribution(),
                     }),
                 )
                     .into_response(),

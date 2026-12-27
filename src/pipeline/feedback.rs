@@ -99,6 +99,50 @@ pub struct FeedbackSummary {
     pub false_positives: u64,
     pub false_negatives: u64,
     pub recent: Vec<FeedbackRecord>,
+    /// D4: per-engine FP/FN attribution — "which detection layer is
+    /// generating the false positives" answered from the labels.
+    #[serde(default)]
+    pub attribution: Vec<AttributionRow>,
+}
+
+/// FP attribution row (D4/二3): which rule — and which trust tier — is
+/// generating the false positives. Feeds the D1 provenance system: an
+/// imported rule with a rising FP count is exactly the rule to demote.
+#[derive(Debug, Serialize)]
+pub struct AttributionRow {
+    /// The disputed finding's engine (or "unknown" when unlabeled).
+    pub engine: String,
+    /// Count of FP labels attributed to this engine.
+    pub false_positives: u64,
+    /// Count of FN labels.
+    pub false_negatives: u64,
+}
+
+/// Compute per-engine attribution over the retained feedback (D4).
+pub fn attribution() -> Vec<AttributionRow> {
+    let Ok(store) = store().lock() else {
+        return Vec::new();
+    };
+    let mut rows: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for rec in &store.records {
+        let key = rec
+            .engine
+            .map(|e| e.as_str().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let slot = rows.entry(key).or_insert((0, 0));
+        match rec.label {
+            FeedbackLabel::FalsePositive => slot.0 += 1,
+            FeedbackLabel::FalseNegative => slot.1 += 1,
+        }
+    }
+    rows.into_iter()
+        .map(|(engine, (fp, fn_))| AttributionRow {
+            engine,
+            false_positives: fp,
+            false_negatives: fn_,
+        })
+        .collect()
 }
 
 /// Bounded feedback store.
@@ -160,16 +204,41 @@ pub fn summary(limit: usize) -> FeedbackSummary {
         Ok(store) => {
             let recent: Vec<FeedbackRecord> =
                 store.records.iter().rev().take(limit).cloned().collect();
+            // D4: snapshot attribution under the same lock.
+            let attribution = {
+                let mut rows: std::collections::BTreeMap<String, (u64, u64)> =
+                    std::collections::BTreeMap::new();
+                for rec in &store.records {
+                    let key = rec
+                        .engine
+                        .map(|e| e.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let slot = rows.entry(key).or_insert((0, 0));
+                    match rec.label {
+                        FeedbackLabel::FalsePositive => slot.0 += 1,
+                        FeedbackLabel::FalseNegative => slot.1 += 1,
+                    }
+                }
+                rows.into_iter()
+                    .map(|(engine, (fp, fn_))| AttributionRow {
+                        engine,
+                        false_positives: fp,
+                        false_negatives: fn_,
+                    })
+                    .collect()
+            };
             FeedbackSummary {
                 false_positives: store.false_positives,
                 false_negatives: store.false_negatives,
                 recent,
+                attribution,
             }
         }
         Err(_) => FeedbackSummary {
             false_positives: 0,
             false_negatives: 0,
             recent: Vec::new(),
+            attribution: Vec::new(),
         },
     }
 }
@@ -196,6 +265,58 @@ mod tests {
     }
 
     /// Positive: recording feedback stores and returns it.
+    /// D4: attribution groups FP/FN counts per engine — the "which layer
+    /// is generating the false positives" answer.
+    #[test]
+    fn attribution_groups_by_engine() {
+        // Other tests share the global store — assert DELTAS from a
+        // pre-test snapshot rather than absolutes (fmt-safe).
+        let baseline: std::collections::HashMap<String, (u64, u64)> = attribution()
+            .into_iter()
+            .map(|r| (r.engine, (r.false_positives, r.false_negatives)))
+            .collect();
+        let base = |name: &str, fp: bool| -> u64 {
+            baseline
+                .get(name)
+                .map(|(f, _)| if fp { *f } else { baseline[name].1 })
+                .unwrap_or(0)
+        };
+        let rec = |id: &str, label: FeedbackLabel, engine: Option<Engine>| {
+            record(FeedbackRequest {
+                scan_id: id.into(),
+                label,
+                note: None,
+                engine,
+            })
+        };
+        rec("s1", FeedbackLabel::FalsePositive, Some(Engine::Rule));
+        rec("s2", FeedbackLabel::FalsePositive, Some(Engine::Rule));
+        rec("s3", FeedbackLabel::FalseNegative, Some(Engine::Parser));
+        rec("s4", FeedbackLabel::FalsePositive, None);
+
+        let rows = attribution();
+        let get = |name: &str| {
+            rows.iter()
+                .find(|r| r.engine == name)
+                .map(|r| (r.false_positives, r.false_negatives))
+                .unwrap_or((0, 0))
+        };
+        let (rfp, rfn) = get("rule");
+        assert!(
+            rfp - base("rule", true) >= 2,
+            "rule FP delta: {}",
+            rfp - base("rule", true)
+        );
+        assert!(rfn >= base("rule", false), "rule FN should not decrease");
+        let (_, pfn) = get("parser");
+        assert!(pfn - base("parser", false) >= 1, "parser FN delta");
+        let (ufp, _) = get("unknown");
+        assert!(ufp - base("unknown", true) >= 1, "unknown FP delta");
+        // And the summary carries the attribution.
+        let sum = summary(10);
+        assert!(!sum.attribution.is_empty());
+    }
+
     #[test]
     fn record_stores_feedback() {
         let before = len();
