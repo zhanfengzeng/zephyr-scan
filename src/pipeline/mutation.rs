@@ -221,3 +221,112 @@ pub fn probe_with_baseline(
         matrix,
     }
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────
+//
+// The mutation probe is a self-attack tool: its value depends on the
+// matrix being real (variants actually differ from the original) and on
+// the budget guards holding (a probe must never turn into a DoS). The
+// four categories below cover the report shape, the escape attribution
+// (W2), the budget caps, and the text-only boundary.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> crate::config::ScanConfig {
+        crate::config::ScanConfig::default()
+    }
+
+    // ── Positive ──────────────────────────────────────────────────────
+
+    /// A benign payload produces a full matrix: the requested number of
+    /// variants, one per family in round-robin order, all scanned and
+    /// none blocking (nothing malicious is present).
+    #[test]
+    fn probe_reports_a_matrix_for_a_text_payload() {
+        let result = probe(
+            b"<doc><field>ordinary clinical note</field></doc>",
+            Some("application/xml"),
+            &cfg(),
+            5,
+        );
+        assert_eq!(result.variants, 5);
+        assert_eq!(result.matrix.len(), 5);
+        assert_eq!(result.blocked + result.escaped, 5);
+        assert_eq!(result.blocked, 0, "a benign payload must not block");
+        assert_eq!(result.escaped, 5);
+        // The families rotate through the declared list.
+        assert_eq!(result.matrix[0].mutation, "unicode");
+        assert_eq!(result.matrix[1].mutation, "case");
+        assert_eq!(result.matrix[2].mutation, "whitespace");
+        assert_eq!(result.matrix[3].mutation, "comment");
+        assert_eq!(result.matrix[4].mutation, "padding");
+        // The escaped-variant families are named for the report.
+        assert!(!result.escaping_mutations.is_empty());
+    }
+
+    /// The matrix entries carry the per-variant verdict and the escape
+    /// attribution — the shape the operator reads.
+    #[test]
+    fn matrix_entries_carry_verdict_and_attribution() {
+        let result = probe(b"<a>plain</a>", Some("application/xml"), &cfg(), 1);
+        let entry = &result.matrix[0];
+        assert!(!entry.verdict.is_empty());
+        assert!(!entry.blocked);
+        assert!(entry.lost_rules.is_empty());
+    }
+
+    // ── Negative ──────────────────────────────────────────────────────
+
+    /// A payload the engine does not flag yields no blocked variants —
+    /// the probe does not manufacture findings.
+    #[test]
+    fn benign_payload_yields_no_blocked_variants() {
+        let result = probe(b"just some plain text", None, &cfg(), 8);
+        assert_eq!(result.blocked, 0);
+        assert_eq!(result.escaped, 8);
+    }
+
+    // ── Switch / boundary ─────────────────────────────────────────────
+
+    /// Boundary: a binary (non-UTF-8) payload is not probed at all —
+    /// the probe returns an empty matrix rather than mutating bytes it
+    /// cannot reason about.
+    #[test]
+    fn binary_payload_is_not_probed() {
+        let result = probe(&[0x00, 0xff, 0xfe, 0x80], None, &cfg(), 4);
+        assert_eq!(result.variants, 0);
+        assert_eq!(result.blocked, 0);
+        assert_eq!(result.escaped, 0);
+        assert!(result.matrix.is_empty());
+    }
+
+    /// Boundary: an empty payload is text and decodable, so it is
+    /// probed normally (and nothing blocks).
+    #[test]
+    fn empty_payload_is_probed_without_finding() {
+        let result = probe(b"", None, &cfg(), 3);
+        assert_eq!(result.variants, 3);
+        assert_eq!(result.blocked, 0);
+    }
+
+    /// Boundary: the variant count is capped at MAX_VARIANTS — a caller
+    /// asking for 1000 gets 16, so a probe can never become a
+    /// resource-exhaustion vector against the engine itself.
+    #[test]
+    fn variant_count_is_capped() {
+        let result = probe(b"<a>x</a>", Some("application/xml"), &cfg(), 1000);
+        assert_eq!(result.variants, MAX_VARIANTS);
+        assert_eq!(result.matrix.len(), MAX_VARIANTS);
+    }
+
+    /// Boundary: asking for zero variants is honoured — the probe does
+    /// no work rather than defaulting to some minimum.
+    #[test]
+    fn zero_variants_yields_an_empty_matrix() {
+        let result = probe(b"<a>x</a>", Some("application/xml"), &cfg(), 0);
+        assert_eq!(result.variants, 0);
+        assert!(result.matrix.is_empty());
+    }
+}

@@ -64,16 +64,20 @@ pub struct Alert {
     pub tenant: String,
 }
 
+/// The gating decision, as a pure function so it can be pinned by tests
+/// independently of the spawned dispatch: an alert fires only when the
+/// channel is on, a target exists, and the verdict is subscribed.
+fn passes_gates(cfg: &AlertConfig, verdict_str: &str) -> bool {
+    cfg.enabled && !cfg.url.is_empty() && cfg.on_verdicts.contains(&verdict_str.to_string())
+}
+
 /// Fire an alert if the verdict matches the configured trigger list.
 /// Non-blocking: the alert is dispatched on a spawned task; a failed
 /// webhook never fails the scan.
 pub fn fire_if_matching(report: &crate::pipeline::ScanReport, tenant: &str) {
     let cfg = current();
-    if !cfg.enabled || cfg.url.is_empty() {
-        return;
-    }
     let verdict_str = format!("{:?}", report.verdict).to_lowercase();
-    if !cfg.on_verdicts.contains(&verdict_str) {
+    if !passes_gates(&cfg, &verdict_str) {
         return;
     }
 
@@ -128,5 +132,219 @@ async fn dispatch(url: &str, hmac_key: &str, alert: &Alert) {
             tracing::warn!(error = %err, scan_id = %alert.scan_id, "alert delivery failed");
             crate::util::metrics::global().record_alert_failure();
         }
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────
+//
+// The alert channel had no tests. Its failure modes are quiet ones: a
+// gate that never opens (alerts silently off), a gate that never closes
+// (a webhook per scan), and an unsigned/unsigned-ambiguously body the
+// receiver cannot authenticate. The dispatch test below runs a real
+// one-shot HTTP server on the loopback interface, so the positive path
+// is exercised end to end without external network access.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{Action, Engine, Finding, ScanReport, Severity, Verdict};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn malicious_report(id: &str) -> ScanReport {
+        ScanReport {
+            id: id.to_string(),
+            verdict: Verdict::Malicious,
+            score: 0.9,
+            findings: vec![Finding::new(
+                Engine::Rule,
+                "test.rule.1".to_string(),
+                Severity::Critical,
+                "test finding".to_string(),
+            )],
+            elapsed_ms: 1,
+            cached: false,
+            action: Action::Block,
+            shadowed: false,
+            explain: None,
+            coverage: Vec::new(),
+        }
+    }
+
+    fn cfg(enabled: bool, url: &str, key: &str, on: &[&str]) -> AlertConfig {
+        AlertConfig {
+            enabled,
+            url: url.to_string(),
+            hmac_key: key.to_string(),
+            on_verdicts: on.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// Restore the process-global config after every test in this module
+    /// — deep_health reads it, and a leaked enabled config would change
+    /// another test's endpoint output.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_config(AlertConfig::default());
+        }
+    }
+
+    // ── Positive: the gate opens for a subscribed verdict ─────────────
+
+    #[test]
+    fn gate_opens_for_subscribed_verdict() {
+        let c = cfg(
+            true,
+            "http://127.0.0.1:9/hook",
+            "k",
+            &["malicious", "error"],
+        );
+        assert!(passes_gates(&c, "malicious"));
+        assert!(passes_gates(&c, "error"));
+    }
+
+    // ── Negative: every gate clause is required ───────────────────────
+
+    #[test]
+    fn gate_stays_closed_for_unsubscribed_verdict() {
+        let c = cfg(true, "http://127.0.0.1:9/hook", "k", &["malicious"]);
+        assert!(!passes_gates(&c, "clean"));
+        assert!(!passes_gates(&c, "suspicious"));
+    }
+
+    #[test]
+    fn gate_stays_closed_when_disabled_or_unconfigured() {
+        // Disabled switch — even with everything else set.
+        assert!(!passes_gates(
+            &cfg(false, "http://127.0.0.1:9/hook", "k", &["malicious"]),
+            "malicious"
+        ));
+        // Enabled but no URL — nothing to deliver to.
+        assert!(!passes_gates(
+            &cfg(true, "", "k", &["malicious"]),
+            "malicious"
+        ));
+        // Empty trigger list — nothing is subscribed.
+        assert!(!passes_gates(
+            &cfg(true, "http://127.0.0.1:9/hook", "k", &[]),
+            "malicious"
+        ));
+    }
+
+    /// Switch + config round-trip: the default is OFF, and set/current
+    /// return exactly what was set (the status endpoint reports from it).
+    #[test]
+    fn default_is_off_and_config_round_trips() {
+        let d = AlertConfig::default();
+        assert!(!d.enabled);
+        assert!(d.url.is_empty());
+        assert!(d.hmac_key.is_empty());
+        assert_eq!(
+            d.on_verdicts,
+            vec!["malicious".to_string(), "error".to_string()]
+        );
+
+        let _restore = Restore;
+        set_config(cfg(true, "http://example/hook", "secret", &["malicious"]));
+        assert_eq!(current().url, "http://example/hook");
+        assert_eq!(current().hmac_key, "secret");
+        assert!(current().enabled);
+    }
+
+    /// Boundary: fire_if_matching on the disabled default neither panics
+    /// nor dispatches — the early return is the whole contract here.
+    #[test]
+    fn fire_on_disabled_config_is_a_silent_no_op() {
+        let _restore = Restore;
+        set_config(AlertConfig::default());
+        fire_if_matching(&malicious_report("no-op"), "t");
+    }
+
+    /// Positive, end to end: a subscribed malicious verdict against a
+    /// real one-shot loopback HTTP server — the webhook arrives as JSON
+    /// with metadata only (no payload bytes), and is HMAC-signed with
+    /// the configured key when one is set.
+    #[tokio::test]
+    async fn webhook_is_delivered_signed_and_metadata_only() {
+        let _restore = Restore;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        // The receiver: accept one request, read it fully, answer 200.
+        let receiver = tokio::spawn(async move {
+            let (mut sock, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("accept within timeout")
+                    .expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut chunk))
+                        .await
+                        .expect("read timeout")
+                        .expect("read");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                // The request ends with the body (content-length is small);
+                // a blank line after the headers followed by more bytes.
+                if let Ok(text) = std::str::from_utf8(&buf) {
+                    if let Some(headers_end) = text.find("\r\n\r\n") {
+                        let len: usize = text
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            .and_then(|l| l.split(':').nth(1))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= headers_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("respond");
+            buf
+        });
+
+        set_config(cfg(
+            true,
+            &format!("http://{addr}/hook"),
+            "alert-test-key",
+            &["malicious"],
+        ));
+        fire_if_matching(&malicious_report("alert-e2e"), "tenant-7");
+
+        let raw = receiver.await.expect("receiver join");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").expect("request framing");
+
+        // Signed with the configured key, verifiable by the receiver.
+        let sig = head
+            .lines()
+            .find_map(|l| l.strip_prefix("x-zephyrscan-signature:"))
+            .expect("signature header present")
+            .trim()
+            .to_string();
+        let expected = format!(
+            "hmac-sha256={}",
+            crate::pipeline::rule_dist::hmac_sha256_hex(b"alert-test-key", body.as_bytes())
+        );
+        assert_eq!(sig, expected);
+
+        let alert: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(alert["scan_id"], "alert-e2e");
+        assert_eq!(alert["verdict"], "malicious");
+        assert_eq!(alert["tenant"], "tenant-7");
+        assert_eq!(alert["rule_ids"][0], "test.rule.1");
+        // Metadata only: no field carries payload bytes.
+        assert!(alert.get("body").is_none() && alert.get("payload").is_none());
     }
 }

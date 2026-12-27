@@ -139,3 +139,134 @@ pub(crate) async fn scan_diff(
     )
         .into_response()
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────
+//
+// The diff endpoint had no tests. Its contract: a structural comparison
+// an operator uses to understand WHY one payload blocks and another does
+// not — so the verdict change flag, the per-side rule attribution and the
+// input guards all need pinning.
+
+#[cfg(test)]
+mod tests {
+    use crate::cache::CacheManager;
+    use crate::config::Settings;
+    use crate::server::AppState;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    fn app() -> axum::Router {
+        crate::server::http::router(AppState::new(Settings::default(), CacheManager::disabled()))
+    }
+
+    fn app_with(settings: Settings) -> axum::Router {
+        crate::server::http::router(AppState::new(settings, CacheManager::disabled()))
+    }
+
+    fn diff_request(a: &str, b: &str) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/v1/scan/diff")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "payload_a": a, "payload_b": b })).unwrap(),
+            ))
+            .unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        req
+    }
+
+    fn b64(data: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    async fn body_json(res: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024 * 1024)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    /// The EICAR test string: detectable by the built-in rule set with no
+    /// curated directory present, so the malicious side of the diff is
+    /// reliably non-clean in every environment.
+    const EICAR: &str = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    /// Positive: a benign payload vs a detectably malicious one reports
+    /// verdict_changed, per-side sizes, and attributes rules to the side
+    /// that fired them.
+    #[tokio::test]
+    async fn diff_reports_verdict_change_and_attribution() {
+        let res = app()
+            .oneshot(diff_request(
+                &b64("<doc><note>ordinary clinical message</note></doc>"),
+                &b64(EICAR),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["verdict_changed"], true);
+        assert_eq!(body["verdict_a"], "clean");
+        assert_ne!(body["verdict_b"], "clean");
+        assert_eq!(body["size_a"], 46);
+        assert_eq!(body["size_b"], EICAR.len());
+        // The malicious side carries findings the clean side lacks —
+        // attribution is the endpoint's whole point.
+        let only_b = body["rules_only_b"].as_array().expect("array");
+        assert!(!only_b.is_empty(), "findings must be attributed to side B");
+        assert_eq!(
+            body["rules_only_a"].as_array().map(Vec::len),
+            Some(0),
+            "the clean side must not contribute rules"
+        );
+    }
+
+    /// Boundary: two identical benign payloads — nothing changed, no
+    /// rules anywhere, common list empty.
+    #[tokio::test]
+    async fn identical_benign_payloads_report_no_change() {
+        let payload = &b64("<doc><note>same on both sides</note></doc>");
+        let res = app().oneshot(diff_request(payload, payload)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["verdict_changed"], false);
+        assert_eq!(body["verdict_a"], body["verdict_b"]);
+        assert_eq!(body["rules_only_a"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["rules_only_b"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["rules_common"].as_array().map(Vec::len), Some(0));
+    }
+
+    /// Boundary: invalid base64 on either side is a 400 — the endpoint
+    /// refuses to guess what the caller meant.
+    #[tokio::test]
+    async fn invalid_base64_is_rejected() {
+        for (a, b) in [("!!!not-base64!!!", ""), ("", "!!!not-base64!!!")] {
+            let res = app().oneshot(diff_request(a, b)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(res).await;
+            assert!(body["error"].as_str().unwrap().contains("base64"));
+        }
+    }
+
+    /// Boundary: the COMBINED size is bounded — two payloads that each
+    /// fit but together exceed max_body_bytes are a 413, not a scan.
+    #[tokio::test]
+    async fn combined_size_bound_is_enforced() {
+        let mut settings = Settings::default();
+        settings.scan.max_body_bytes = 60;
+        let a = &b64(&"<doc>".to_string().repeat(20));
+        let b = &b64(&"<doc>".to_string().repeat(20));
+        let res = app_with(settings)
+            .oneshot(diff_request(a, b))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}

@@ -79,7 +79,7 @@
 | 6 | quarantine 配置化 | ✅ 已闭合 | `Settings` 加 `quarantine` section；扫描路径与列表路径都读 live settings |
 | 7 | README "encrypted" → "obfuscated (XOR)" | ✅ 已闭合 | — |
 | 8 | policy DSL 接线或撤下宣称 | ✅ 已闭合（撤下） | README 未宣称；实现仍不可达（**可选项**） |
-| 9 | 六个模块补四类测试 | ⚠️ **部分**（`d114fcc`） | `ops.rs` 已有 4 条（audit_verify 响应形状：空链 null / intact true / tampered false+break_at / recent 截断 10）；`alerts` / `deep_health` / `diff` / `mutation` / `policy` 仍为 0（P2） |
+| 9 | 六个模块补四类测试 | ✅ 已闭合（`29566dc` + 后续 P2 提交） | `ops.rs` 4 条（audit_verify 响应形状）+ 10 条端点契约（`http/tests.rs`）；`policy` 12 条、`mutation` 7 条、`alerts` 6 条（含真实回环 webhook 端到端）、`diff` 4 条、`deep_health` 4 条 |
 
 ### 2.3 检出率口径（同一审查的第 6 节）
 
@@ -192,9 +192,9 @@ P1 · observe 模式的 CI 证据 —— ✅ 完成（1669761）
   └─ observe-gate job：rules_imported_enabled=true 独立 profile + 同语料
      门禁 --max-fp-rate 0 + imported 层加载断言（防空转）
 
-P2 · 验证补齐 —— ⏳ 未开始
-  └─ ops.rs 其余端点契约测试（audit_verify 已有 4 条）
-  └─ alerts / diff / deep_health / mutation / policy 补四类测试
+P2 · 验证补齐 —— ✅ 完成
+  └─ ops.rs 其余端点契约测试 10 条（http/tests.rs，`29566dc`）
+  └─ alerts 6 / diff 4 / deep_health 4 / mutation 7 / policy 12 条四类测试
 
 P2 · 检出率口径 —— ⏳ 未开始
   └─ facts.json 拆 corpus_detection_pct 与 holdout_detection_pct
@@ -267,3 +267,10 @@ P2 · 检出率口径 —— ⏳ 未开始
 - `cargo check --lib --bins` / `cargo check --tests` 0 error；`cargo fmt` 已跑；`cargo clippy --all-targets --all-features` 无告警。
 - 按 AGENTS.md 约定**未运行 `cargo test`**（新增测试已写：ops 4 条 + 守卫 1 条 + 既有 reload 两条测试的 audit 覆盖扩展）。
 - 本轮一个实现中途的教训（已在最终代码修正）：向 `Settings` 加顶层标量会打破 `every_section_has_a_policy` 的"sections 与策略行完全一致"不变量——新配置一律走 section + 策略行 + merge 分支 + plan 测试臂四件套。
+
+### 7.7 第 5 轮：P2 收尾（检出率口径 + 零测试模块）
+
+- **facts 拆分**（`ec53caa`）：`docs/facts.json` 拆 `corpus_detection_pct`（实测，闭环语料）与 `holdout_detection_pct`（**null**——独立 held-out 语料尚不存在）；`facts.py --check` 在 holdout 为 null 时**强制** README 用明文承认这一点，holdout 数字只允许在 facts 携带它之后出现；README "Honest scope" 与 supply-chain 措辞同步。`tests` 计数保持 889（最后一次实测值）——新测试已写未跑，不更新"通过数"。
+- **ops 端点契约测试**（`29566dc`）：rules sandbox（命中/边界 0 与 11/无效规则 422）、quarantine list 关闭态形状、key 生成（唯一性 + zeph_ 前缀 + role/tenant 回显）、lint 降级形状、alerts status 关闭默认、config drift（零漂移 + 指名变更字段）、replay 无存储 503。
+- **五个零测试模块**：policy 12 条（四类齐）、mutation 7 条（预算上限 + 二进制边界）、alerts 6 条（门控纯函数化 + 真实回环 webhook 端到端：HMAC 签名可验证、仅元数据无载荷字节）、diff 4 条（EICAR 对照 + 组合体积 413）、deep_health 4 条（builtin 回退 = 诚实的 503，关闭规则层不再是降级）。
+- 全轮 `cargo check --lib --bins --tests` 0 error、fmt/clippy 干净；按约定未运行 `cargo test`。
