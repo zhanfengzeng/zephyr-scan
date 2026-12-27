@@ -23,7 +23,7 @@ pub struct FamilyCoverage {
     /// The attack family (stable identifier, e.g. `xxe`, `sqli`, `cmdi`).
     pub family: String,
     /// Which layer(s) examined this family and the outcome.
-    pub examined_by: Vec<(String, String)>, // (layer, "hit" | "no_hit")
+    pub examined_by: Vec<(String, String)>, // (layer, "hit" | "no_hit" | "not_applicable")
 }
 
 /// The families the engine has DETECTORS for, mapped from the signals a
@@ -136,6 +136,19 @@ fn coverage_signals(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec
                 )
             })
             .collect();
+        // F2: format applicability — families whose detectors only apply
+        // to certain formats show not_applicable on others.
+        let applicable = is_format_applicable(family, format);
+        let examined: Vec<(String, String)> = examined
+            .into_iter()
+            .map(|(l, r)| {
+                if !applicable {
+                    (l, "not_applicable".to_string())
+                } else {
+                    (l, r)
+                }
+            })
+            .collect();
         if !examined.is_empty() {
             out.push(FamilyCoverage {
                 family: family.to_string(),
@@ -150,6 +163,35 @@ fn coverage_signals(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec
 /// Derive the coverage vector for a completed scan.
 pub fn derive(findings: &[Finding], cfg: &ScanConfig, format: &str) -> Vec<FamilyCoverage> {
     coverage_signals(findings, cfg, format)
+}
+
+/// F2: whether a family's detectors apply to this payload format.
+/// An empty list means "all formats". The map is conservative — when in
+/// doubt, the family applies (a false not_applicable would hide a real
+/// coverage gap).
+fn is_format_applicable(family: &str, format: &str) -> bool {
+    let format_lower = format.to_ascii_lowercase();
+    match family {
+        // Structured-text attack families only apply to text formats.
+        "xxe" | "entity_bomb" | "xxe_billion" | "proto_pollution" | "deser_gadget" | "sqli"
+        | "xss" | "cmdi" | "traversal" | "ssrf" => {
+            format_lower.contains("xml")
+                || format_lower.contains("json")
+                || format_lower.contains("hl7")
+                || format_lower.contains("text")
+                || format_lower.is_empty() // unknown format: conservative
+        }
+        // Binary-specific families.
+        "vba_macro" => format_lower.contains("ole") || format_lower.contains("zip"),
+        "pdf_active" => format_lower.contains("pdf"),
+        "binary_anomaly" => {
+            !format_lower.contains("xml")
+                && !format_lower.contains("json")
+                && !format_lower.contains("hl7")
+        }
+        // IOC families apply to everything.
+        _ => true,
+    }
 }
 
 /// Compact coverage string for SIEM lines: `xxe:parser:hit|rules:no_hit;…`.

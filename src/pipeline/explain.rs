@@ -104,6 +104,9 @@ pub struct SiemDigest {
     pub critical_short_circuit: bool,
     /// What the exception list pardoned (rule ids).
     pub suppressed: Vec<String>,
+    /// F1: coverage vector in compact form, capped for SIEM line length.
+    #[serde(default)]
+    pub coverage: Vec<String>,
 }
 
 impl VerdictExplanation {
@@ -133,6 +136,7 @@ impl VerdictExplanation {
                 .map(|s| s.rule_id.clone())
                 .take(4)
                 .collect(),
+            coverage: self.coverage_compact.iter().take(6).cloned().collect(),
         }
     }
 }
@@ -147,6 +151,9 @@ pub struct VerdictExplanation {
     pub fusion: FusionTrace,
     pub layers: Vec<LayerOutcome>,
     pub action: ActionTrace,
+    /// F1: compact coverage strings for the SIEM digest.
+    #[serde(default)]
+    pub coverage_compact: Vec<String>,
 }
 
 impl VerdictExplanation {
@@ -233,6 +240,7 @@ impl VerdictExplanation {
                 action,
                 shadowed,
             },
+            coverage_compact: Vec::new(), // F1: filled by the caller
         }
     }
 
