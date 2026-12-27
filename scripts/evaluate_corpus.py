@@ -101,6 +101,19 @@ GATE_WITH_MODEL = {
     "allow_blind_families": False,
 }
 
+# D3: the adversarial mutation gate. The floor is lower than the original
+# (mutation is SUPPOSED to be harder), but a blind family still fails and
+# the drop from the original corpus rate is reported for visibility.
+GATE_MUTATED = {
+    "min_detection_rate": 0.50,
+    "min_core_family_rate": 0.70,
+    "min_variant_family_rate": 0.30,
+    "max_fp_rate": 0.03,
+    "min_malicious_samples": 30,
+    "min_clean_samples": 100,
+    "allow_blind_families": False,
+}
+
 CONTENT_TYPES = {
     ".xml": "application/xml",
     ".hl7": "application/hl7-v2",
@@ -288,8 +301,8 @@ def render_markdown(result: dict, corpus: Path, gated: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def gate_failures(result: dict, with_model: bool = False) -> list[str]:
-    gate = GATE_WITH_MODEL if with_model else GATE
+def gate_failures(result: dict, with_model: bool = False, mutated: bool = False) -> list[str]:
+    gate = GATE_MUTATED if mutated else (GATE_WITH_MODEL if with_model else GATE)
     m, c = result["malicious"], result["clean"]
     failures = []
     if m["n"] < gate["min_malicious_samples"]:
@@ -333,6 +346,9 @@ def gate_failures(result: dict, with_model: bool = False) -> list[str]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--mutated", action="store_true",
+                    help="gate against the adversarial mutation corpus (D3): "
+                         "lower floors, same blind-family rule")
     ap.add_argument("--corpus", type=Path, default=Path("data") / "test",
                     help="corpus split root containing malicious/ and clean/")
     ap.add_argument("--out", type=Path, default=None, help="markdown report path")
@@ -382,7 +398,9 @@ def main() -> None:
         print(f"wrote {args.json_out}")
 
     if args.gate:
-        failures = gate_failures(result, with_model=args.with_model)
+        failures = (
+            gate_failures(result, with_model=args.with_model, mutated=args.mutated)
+        )
         if failures:
             print("\ngate FAILURES:", file=sys.stderr)
             for f in failures:
