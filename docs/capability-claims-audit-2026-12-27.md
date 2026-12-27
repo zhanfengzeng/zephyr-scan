@@ -287,7 +287,53 @@ README 第 56 行：
 
 ---
 
-## 6. 其它核对结论（无问题，记录以免重复审查）
+## 6. 附带发现：默认栈检出率 89.0% → 100.0% 的性质
+
+审查期间工作区出现了新的未提交改动：README 与 `docs/facts.json` 把默认栈检出率从 **89.0% (267/300)** 改为 **100.0% (300/300)**，`facts.json` 的 anchor 写的是 `2026-12-27 main (signatures e6500de curated hardening)`。
+
+追查到来源：**引擎代码没有任何改动**，变化全部来自签名库仓库的 `e6500de` 提交（"miss-driven curated hardening - default detection 89% -> 100%"）。
+
+### 6.1 这次强化本身是合理的
+
+读 `e6500de` 的 diff 后确认，新规则是**通用的攻击技术特征**，不是语料样本的字面量复制：
+
+- `json_path_traversal` 补 `#t5 >= 2`（覆盖 `$t1-$t4` 之外的第 5 种变体）；
+- `hl7_command_injection` 补 `%SYSTEMROOT%` / `%COMSPEC%` 等环境变量展开与 URL 编码的 shell 元字符；
+- SQL 注入补堆叠查询、Oracle `|| '1'='1'` 及其 URL 编码形式；
+- `json_ssrf_internal_target` 补云 metadata 端点（`169.254.169.254` 等）、OpenStack 拼写变体、RFC1918 + 管理路径组合；
+- 新增 `xml_soap_command_execution`（envelope 门控 + 单个执行词即触发），以及锚定在参数/段行上的编码命令体告警规则（避免同一摘要的其它位置误触发）。
+
+这些是**真实的攻击技术**，不是为通过测试而写的补丁。FP 保持 0/900 也是有意义的约束。
+
+### 6.2 但这个数字**无法自证泛化性**
+
+关键在于语料的性质：`scripts/build_dataset.py` 是**程序化生成器**（固定 seed、固定的 payload 家族表、固定的三层混淆包装），语料规模是 300 恶意 + 900 良性。
+
+这次强化的输入是 `evaluate_corpus.py` 输出的**漏检清单**（33 个 miss），然后针对这 33 个 miss 逐条补规则，再用**同一个语料**复测。结果必然是 100%。
+
+这在方法论上是**用测试集反推实现**——规则确实更好了（同语料从 89% 到 100% 说明覆盖了此前漏掉的技术变体），但**这个 100% 不构成"检测能力的度量"**：
+
+- 它衡量的是"规则覆盖了生成器能产出的变体"，不是"规则覆盖了现实世界的变体"；
+- 同一个生成器 + 同一份漏检清单 + 同一份语料，闭环内必然收敛到 100%，无论规则写得好不好；
+- 唯一能自证泛化的方式，是**独立于规则开发过程的 held-out 语料**。
+
+### 6.3 建议
+
+**不要把 100.0% 作为对外的检测能力宣称。** 三个可选做法：
+
+1. **保留 100% 作为内部基线**，但 README 对外仍标注它测的是"合成语料变体"（README 现有诚实口径段已经这样写了："these numbers measure generalization to unseen *variants of the generated classes*, not field performance against real attacker tooling"——这句话是准确的，**保留它**）；
+2. **建一份真正 held-out 的语料**：由**不参与规则开发**的一方（或用另一个 seed + 更宽的 payload 家族表）生成，用它做最终门禁；
+3. **把 `facts.json` 的 `detection_pct` 拆成两个字段**：`corpus_detection_pct`（当前语料，可达 100%）与 `holdout_detection_pct`（独立语料，未知）。CI 门禁用后者。
+
+**特别提醒**：README 的"Known Limitations"第 4 条已经诚实地写着"The L2 model is trained on a synthetic corpus — the measured 99.7% is generalization across generated variants, not a field-tested rate against real attacker tooling."** 这条口径是准确的，不要因为检出率变成 100% 就把它删掉或弱化。**一个 100% 的数字配上一句"这是合成语料"是可信的；一个 100% 的数字配上"实测检出率"就是误导。**
+
+### 6.4 一个附带观察
+
+`e6500de` 的验证声明里有 "imported-on @2000ms 300/300" —— 说明**社区规则开启后（observe 模式）语料门禁也是 300/300**，且 FP 仍为 0。这是一个好结果：**observe 模式没有破坏默认栈的判定**（因为 imported 证据不参与阻断），符合 D1 的设计意图。这条性质值得写进 CI 的常驻断言。
+
+---
+
+## 7. 其它核对结论（无问题，记录以免重复审查）
 
 以下模块经核对**实现正确且有真实接线**，本轮不列为问题：
 
@@ -306,7 +352,7 @@ README 第 56 行：
 
 ---
 
-## 7. 执行顺序建议
+## 8. 执行顺序建议
 
 ```
 P0 · 语义失真（对外可信度）—— 合计约 40 分钟
@@ -325,13 +371,18 @@ P1 · 功能可达性 —— 约 4 小时
 
 P2 · 验证补齐 —— 约 1 天
   └─ ops.rs 的 8 个端点补契约测试（正向 + 边界）
+
+P2 · 检出率口径 —— 约 2 小时
+  └─ facts.json 拆 corpus_detection_pct 与 holdout_detection_pct
+  └─ 保留 README "Known Limitations" 第 4 条（合成语料口径）不动
+  └─ CI 常驻断言：imported-on（observe 模式）语料门禁仍为 300/300 且 FP 0
 ```
 
 **P0 的取舍原则**：每条能力二选一，接线或撤下。**撤下永远不算失败**——一个诚实的"这个能力还在开发中"比一个点开发现"verified: true"但链是空的要好。开源项目的信任来自"宣称的东西真的能用"，一次失真的宣传会抵消十项真能力。
 
 ---
 
-## 8. 明确不建议
+## 9. 明确不建议
 
 1. **不要在接线这些模块的同时再加新功能。** X/Y 两轮已经铺开 12 个子系统，验证面没跟上。**当前的瓶颈是"宣称与实现对齐"，不是能力数量。**
 2. **不要用"文档说明这是实验性功能"来替代撤下或接线。** README 的高亮区是承诺清单，不是路线图——把未完成的东西放进高亮区，等于给出无法兑现的承诺。
