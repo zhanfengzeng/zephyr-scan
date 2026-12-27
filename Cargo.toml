@@ -70,6 +70,7 @@ toml = "0.8"
 
 # --- parsing ---
 quick-xml = "0.43"
+unicode-normalization = "0.1"
 
 # --- rule engine (L1) ---
 yara-x = { version = "1.25", features = ["pe-module", "elf-module", "macho-module"] }

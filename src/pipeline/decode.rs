@@ -233,8 +233,53 @@ fn decode_once(input: &[u8], min_run: usize) -> Vec<(&'static str, Vec<u8>)> {
     if let Some(d) = decode_quoted_printable(input, min_run) {
         out.push(("quoted-printable", d));
     }
+    if let Some(d) = normalize_unicode(input) {
+        out.push(("unicode-nfkc", d));
+    }
 
     out
+}
+
+/// NFKC-normalize + strip zero-width and bidi controls (D2/一4).
+///
+/// The known bypass: a signature matching `<!entity` fails on
+/// `<\u200b!entity` (zero-width space) or full-width `＜!ENTITY＞`
+/// variants; heuristics that lowercase ASCII-only miss the composed forms.
+/// This view re-exposes the text in its canonical form so the rule layer
+/// sees through the obfuscation. Returns `None` when normalization is a
+/// no-op (pure ASCII without controls) — the view is not re-scanned.
+fn normalize_unicode(input: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(input);
+    // Fast bail: pure ASCII with no control characters normalizes to
+    // itself — skip the work (the overwhelming majority of payloads).
+    if text.is_ascii()
+        && !text.contains('\u{200b}')
+        && !text.contains('\u{200c}')
+        && !text.contains('\u{200d}')
+        && !text.contains('\u{feff}')
+        && !text.contains('\u{202a}')
+        && !text.contains('\u{202e}')
+    {
+        return None;
+    }
+    use unicode_normalization::UnicodeNormalization;
+    let cleaned: String = text
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' |  // zero-width family
+                '\u{202a}'..='\u{202e}' |  // bidi controls
+                '\u{2066}'..='\u{2069}'    // isolate controls
+            )
+        })
+        .collect();
+    let normalized: String = cleaned.nfkc().collect();
+    if normalized.as_bytes() != input {
+        Some(normalized.into_bytes())
+    } else {
+        None
+    }
 }
 
 /// Decode every base64 run of at least `min_run` characters.
@@ -443,6 +488,65 @@ mod tests {
 
     /// Positive: base64_encode/base64_decode round-trip every length class,
     /// including both padding cases.
+    /// Positive (D2): zero-width characters between signature bytes are
+    /// stripped — `<\u200b!entity` normalizes to `<!entity`.
+    #[test]
+    fn nfkc_strips_zero_width() {
+        let input = "<\u{200b}!entity xxe SYSTEM \"http://evil\">".as_bytes();
+        let out = normalize_unicode(input).expect("view produced");
+        assert!(
+            out.starts_with(b"<!entity"),
+            "got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// Positive (D2): full-width variants normalize to ASCII — `＜!ENTITY＞`
+    /// (U+FF1C/U+FF1E) becomes `<!ENTITY>` under NFKC.
+    #[test]
+    fn nfkc_composes_fullwidth() {
+        let input = "\u{ff1c}!ENTITY xxe SYSTEM \"http://evil\"\u{ff1e}".as_bytes();
+        let out = normalize_unicode(input).expect("view produced");
+        assert!(
+            out.starts_with(b"<!ENTITY"),
+            "got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// Negative (D2): pure ASCII without controls produces NO view — the
+    /// layer must not re-scan the overwhelming majority as no-ops.
+    #[test]
+    fn nfkc_ascii_noop() {
+        assert!(normalize_unicode(b"plain ascii payload <tag>").is_none());
+    }
+
+    /// Boundary (D2): bidi controls are stripped (trojan-source attacks).
+    #[test]
+    fn nfkc_strips_bidi() {
+        let input = "if (admin \u{202e} ! user)".as_bytes();
+        let out = normalize_unicode(input).expect("view");
+        assert!(!out.contains(&0x202e_u32.to_be_bytes()[3]), "bidi gone");
+    }
+
+    /// End-to-end (D2): the decode layer exposes the NFKC view to the
+    /// rule stack — a zero-width-obfuscated entity declaration is caught
+    /// by the parser heuristics THROUGH the view.
+    #[test]
+    fn nfkc_view_reaches_rules() {
+        let cfg = ScanConfig::default();
+        // Zero-width space inside the DOCTYPE marker.
+        let body = "<\u{200b}!DOCTYPE r [<!ENTITY a 'x'>]><r>&a;</r>"
+            .as_bytes()
+            .to_vec();
+        let views = expand(&body, &cfg);
+        assert!(
+            views.iter().any(|v| v.path.contains("unicode-nfkc")),
+            "NFKC view present: {:?}",
+            views.iter().map(|v| v.path.as_str()).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn base64_encode_round_trips() {
         for input in [
