@@ -9,36 +9,44 @@
 # ║   ├── zephyrscan.toml.example   ← This file (server + includes)          ║
 # ║   ├── scan.toml.example         ← Scan pipeline config                   ║
 # ║   ├── llm.toml.example          ← LLM analysis config                    ║
+# ║   ├── sandbox.toml.example      ← Sandbox analysis config                ║
 # ║   ├── cache.toml.example        ← Cache config                           ║
 # ║   ├── logging.toml.example      ← Logging config                         ║
 # ║   ├── report.toml.example       ← Reporting config                       ║
-# ║   ├── acl.toml.example           ← Access control (IP + API key)         ║
-# ║   ├── cdr.toml.example           ← Content disarm and reconstruction     ║
-# ║   ├── siem.toml.example          ← SIEM export (CEF / LEEF / Syslog)     ║
-# ║   ├── slo.toml.example           ← SLO alerting                         ║
-# ║   ├── rbac.toml.example          ← Role-based access control            ║
-# ║   ├── tenancy.toml.example       ← Multi-tenant policy isolation        ║
-# ║   ├── rules_dist.toml.example    ← Cluster rule distribution             ║
-# ║   ├── tls.toml.example           ← Inbound TLS / mTLS                      ║
-# ║   └── reload.toml.example        ← Live config reload                       ║
-# ║   └── reload.toml.example        ← Live config reload                       ║
+# ║   ├── acl.toml.example          ← Access control (IP + API key)          ║
+# ║   ├── cdr.toml.example          ← Content disarm and reconstruction      ║
+# ║   ├── siem.toml.example         ← SIEM export (CEF / LEEF / Syslog)      ║
+# ║   ├── slo.toml.example          ← SLO alerting                           ║
+# ║   ├── rbac.toml.example         ← Role-based access control              ║
+# ║   ├── tenancy.toml.example      ← Multi-tenant policy isolation          ║
+# ║   ├── rules_dist.toml.example   ← Cluster rule distribution              ║
+# ║   ├── model_dist.toml.example   ← Verified L2 model distribution         ║
+# ║   ├── async_tasks.toml.example  ← Async scan callback hardening          ║
+# ║   ├── quarantine.toml.example   ← Quarantine storage                     ║
+# ║   ├── audit.toml.example        ← Audit chain key                        ║
+# ║   ├── tls.toml.example          ← Inbound TLS / mTLS                     ║
+# ║   └── reload.toml.example       ← Live config reload                     ║
 # ║                                                                          ║
 # ║ Usage:                                                                   ║
-# ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                    ║
-# ║   cp conf/scan.toml.example       conf/scan.toml                          ║
-# ║   cp conf/llm.toml.example        conf/llm.toml                           ║
-# ║   cp conf/cache.toml.example      conf/cache.toml                         ║
-# ║   cp conf/logging.toml.example    conf/logging.toml                       ║
-# ║   cp conf/report.toml.example     conf/report.toml                        ║
-# ║   cp conf/cdr.toml.example        conf/cdr.toml                           ║
-# ║   cp conf/siem.toml.example       conf/siem.toml                          ║
-# ║   cp conf/slo.toml.example        conf/slo.toml                           ║
-# ║   cp conf/rbac.toml.example       conf/rbac.toml                          ║
-# ║   cp conf/tenancy.toml.example    conf/tenancy.toml                       ║
-# ║   cp conf/rules_dist.toml.example conf/rules_dist.toml                    ║
-# ║   cp conf/tls.toml.example       conf/tls.toml                            ║
-# ║   cp conf/reload.toml.example    conf/reload.toml                         ║
-# ║   cp conf/reload.toml.example    conf/reload.toml                         ║
+# ║   cp conf/zephyrscan.toml.example conf/zephyrscan.toml                   ║
+# ║   cp conf/scan.toml.example       conf/scan.toml                         ║
+# ║   cp conf/llm.toml.example        conf/llm.toml                          ║
+# ║   cp conf/sandbox.toml.example    conf/sandbox.toml                      ║
+# ║   cp conf/cache.toml.example      conf/cache.toml                        ║
+# ║   cp conf/logging.toml.example    conf/logging.toml                      ║
+# ║   cp conf/report.toml.example     conf/report.toml                       ║
+# ║   cp conf/cdr.toml.example        conf/cdr.toml                          ║
+# ║   cp conf/siem.toml.example       conf/siem.toml                         ║
+# ║   cp conf/slo.toml.example        conf/slo.toml                          ║
+# ║   cp conf/rbac.toml.example       conf/rbac.toml                         ║
+# ║   cp conf/tenancy.toml.example    conf/tenancy.toml                      ║
+# ║   cp conf/rules_dist.toml.example conf/rules_dist.toml                   ║
+# ║   cp conf/model_dist.toml.example conf/model_dist.toml                   ║
+# ║   cp conf/async_tasks.toml.example conf/async_tasks.toml                 ║
+# ║   cp conf/quarantine.toml.example conf/quarantine.toml                   ║
+# ║   cp conf/audit.toml.example      conf/audit.toml                        ║
+# ║   cp conf/tls.toml.example        conf/tls.toml                          ║
+# ║   cp conf/reload.toml.example     conf/reload.toml                       ║
 # ║                                                                          ║
 # ║ Precedence (lowest to highest):                                          ║
 # ║   1. Included config files                                               ║

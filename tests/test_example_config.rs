@@ -432,3 +432,46 @@ fn no_config_file_yields_defaults_and_no_missing_includes() {
         "access control must be off by default"
     );
 }
+
+/// Positive/completeness: every Settings section except `server` (which
+/// lives in the main file) ships a dedicated example file.
+///
+/// This is the regression guard for the gap class found on 2026-12-28:
+/// `Settings.quarantine` existed as a top-level section for days while
+/// `conf/` had no `quarantine.toml.example` — an operator reading only the
+/// examples could not discover the section existed. The per-key tests above
+/// verify the files that exist; this one verifies existence itself, so
+/// adding a Settings section without an example fails HERE instead of
+/// silently shrinking the documented surface.
+#[test]
+fn every_settings_section_has_an_example_file() {
+    let json = serde_json::to_value(Settings::default()).expect("settings serialize");
+    let sections = json
+        .as_object()
+        .expect("settings map")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!sections.is_empty());
+
+    let mut missing = Vec::new();
+    for section in &sections {
+        // The server section is documented in the main example file.
+        if section == "server" {
+            continue;
+        }
+        let example = conf_dir().join(format!("{section}.toml.example"));
+        if !example.is_file() {
+            missing.push(format!("{} (expected {})", section, example.display()));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "Settings sections without a dedicated conf/*.toml.example:\n  {}\n\n\
+         A section operators cannot discover from conf/ is a section they run \
+         on defaults they never chose. Either add the example file or move the \
+         section into the main example.",
+        missing.join("\n  ")
+    );
+}

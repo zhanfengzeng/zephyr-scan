@@ -1,0 +1,62 @@
+# =============================================================================
+#  ZephyrScan — Quarantine storage
+# =============================================================================
+#
+#  When a scan returns a blocking verdict, the payload can be set aside for
+#  later inspection instead of only being counted. This section controls
+#  that disposition store.
+#
+#  What the storage guarantees — and what it does NOT
+#  --------------------------------------------------
+#  Payloads at rest are XOR-obfuscated with `obfuscation_key`, NOT encrypted.
+#  XOR keeps malware samples out of naive string-matching scans of the
+#  storage volume and stops accidental execution-by-double-click from
+#  mislabelled files; it is not a cryptographic control. An operator with
+#  read access to the directory AND the key (or the source, when the key
+#  is empty) can recover the original bytes. This limitation is recorded
+#  in SECURITY.md.
+#
+#  Quarantine is a disposition, not a dependency: if storing fails, the
+#  scan verdict is unaffected — the block still blocks.
+# =============================================================================
+
+[quarantine]
+
+# Master switch
+#   Type:    Boolean
+#   Default: false
+#   Meaning: When false, no payload is ever written to disk; blocked
+#            payloads are only reflected in the verdict and the report.
+enabled = false
+
+# Storage directory
+#   Type:    String (path)
+#   Default: "/var/lib/zephyrscan/quarantine"
+#   Meaning: Created on first use. The process needs write access; on the
+#            default path that usually means running under a service user
+#            that owns /var/lib/zephyrscan.
+dir = "/var/lib/zephyrscan/quarantine"
+
+# Retention
+#   Type:    Integer (seconds)
+#   Default: 604800 (7 days)
+#   Meaning: Entries older than this are dropped. 0 = keep forever — not
+#            recommended: quarantined payloads are live malware samples,
+#            and an unbounded store of them is its own liability.
+ttl_secs = 604800
+
+# Total storage cap
+#   Type:    Integer (bytes)
+#   Default: 1073741824 (1 GiB)
+#   Meaning: When the store is full, new writes are refused (the verdict
+#            is still unaffected). 0 = unlimited.
+max_bytes = 1073741824
+
+# XOR obfuscation key
+#   Type:    String
+#   Default: "" (empty — a built-in constant is used)
+#   Meaning: Set a deployment-specific key. Empty means the built-in
+#            constant, which protects only against casual reads — anyone
+#            who has read the source can de-obfuscate. This is
+#            obfuscation, not encryption; see SECURITY.md.
+obfuscation_key = ""
