@@ -69,6 +69,14 @@ pub enum RuleProvenance {
     Imported,
     /// Operator-authored local rules.
     Local,
+    /// The rule's source could not be determined (E2). This is the
+    /// DEFAULT for unlabelled rules — the fail-closed principle applied
+    /// to trust grading: "cannot identify" means "do not trust". Rules in
+    /// this tier run in observe mode exactly like Imported, and are
+    /// visible as `unknown` in the tier manifest so an operator can see
+    /// that labeling is incomplete rather than seeing a falsely clean
+    /// distribution.
+    Unknown,
 }
 
 impl RuleProvenance {
@@ -78,6 +86,7 @@ impl RuleProvenance {
             RuleProvenance::Distributed => "distributed",
             RuleProvenance::Imported => "imported",
             RuleProvenance::Local => "local",
+            RuleProvenance::Unknown => "unknown",
         }
     }
 }
@@ -90,11 +99,12 @@ pub struct RuleEngine {
     rule_count: usize,
     /// Contributing files, for diagnostics.
     sources: Vec<PathBuf>,
-    /// Provenance per compiled rule identifier (D1): which trust tier the
-    /// rule came from. A rule not present here defaults to `Curated` (the
-    /// strict whole-set compile path never labels, and curated is the
-    /// highest-trust default for unlabelled sets installed by operators we
-    /// cannot distinguish here).
+    /// Provenance per compiled rule identifier (D1/E2): which trust tier
+    /// the rule came from. A rule NOT present here defaults to `Unknown`
+    /// — the LOWEST trust tier (fail-closed for trust grading: an
+    /// unidentifiable source is an untrusted source). Unknown rules run
+    /// in observe mode like Imported, and surface as `unknown` in the
+    /// tier manifest so labeling gaps are visible, not silent.
     provenance: std::collections::HashMap<String, RuleProvenance>,
     /// Rule identifiers per provenance tier, for the manifest summary.
     by_tier: std::collections::HashMap<RuleProvenance, Vec<String>>,
@@ -302,7 +312,16 @@ impl RuleEngine {
     /// verified manifest's file list and nothing else, so a `.yar` dropped
     /// into the bundle directory without being listed (and therefore without
     /// being signed) can never reach the compiler.
-    pub fn from_file_list(mut entries: Vec<PathBuf>) -> Result<Self> {
+    pub fn from_file_list(entries: Vec<PathBuf>) -> Result<Self> {
+        Self::from_file_list_tiered(entries, RuleProvenance::Distributed)
+    }
+
+    /// [`from_file_list`] with an explicit trust tier (E3): the signed
+    /// distribution path compiles exactly the manifest's files and labels
+    /// them `Distributed` — the highest automatically-assigned tier,
+    /// reflecting the HMAC + sequence + atomic-swap verification the
+    /// bundle passed.
+    pub fn from_file_list_tiered(mut entries: Vec<PathBuf>, tier: RuleProvenance) -> Result<Self> {
         // Deterministic sort so compilation errors are reproducible.
         entries.sort();
 
@@ -343,14 +362,24 @@ impl RuleEngine {
         let version = hex_lower(&hasher.finalize());
         let version = version[..16].to_string();
 
+        // E3: label every compiled rule with the given tier.
+        let mut provenance = std::collections::HashMap::new();
+        let mut by_tier: std::collections::HashMap<RuleProvenance, Vec<String>> =
+            std::collections::HashMap::new();
+        for rule in rules.iter() {
+            let id = rule.identifier().to_string();
+            provenance.insert(id.clone(), tier);
+            by_tier.entry(tier).or_default().push(id);
+        }
+
         Ok(Self {
             rules,
             scan_timeout: Some(std::time::Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS)),
             rule_count,
             sources,
             version,
-            provenance: std::collections::HashMap::new(),
-            by_tier: std::collections::HashMap::new(),
+            provenance,
+            by_tier,
         })
     }
 
@@ -409,11 +438,19 @@ impl RuleEngine {
                 // `severity = "critical"` cannot block traffic on its own
                 // word — the finding is recorded as a monitor-able signal
                 // (capped at Warn) until the operator promotes the tier.
-                if self.provenance.get(id.as_str()) == Some(&RuleProvenance::Imported) {
+                let tier = self.provenance.get(id.as_str());
+                let observe = (tier == Some(&RuleProvenance::Imported)
+                    || tier == Some(&RuleProvenance::Unknown))
+                    && observe_mode();
+                if observe {
                     if severity == Severity::Critical {
                         severity = Severity::Warn;
                     }
-                    message = format!("[imported/observe] {message}");
+                    let tier_name = match tier {
+                        Some(RuleProvenance::Unknown) => "unknown",
+                        _ => "imported",
+                    };
+                    message = format!("[{tier_name}/observe] {message}");
                 }
                 Finding::new(Engine::Rule, id, severity, message)
             })
@@ -528,6 +565,21 @@ fn description_of(rule: &yara_x::Rule) -> Option<String> {
 /// Global rule engine. `RwLock` supports hot reload — call [`reload_global`]
 /// to replace the engine at runtime without interrupting scan service.
 static ENGINE: OnceLock<RwLock<Option<RuleEngine>>> = OnceLock::new();
+
+/// E4: whether observe mode is active (read from live settings at
+/// reload/install time; the default is ON). When OFF, imported rules
+/// keep their authored severity and can block.
+static OBSERVE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set the observe-mode flag (called at startup and on config reload).
+pub fn set_observe_mode(on: bool) {
+    OBSERVE_MODE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether observe mode is currently active.
+pub fn observe_mode() -> bool {
+    OBSERVE_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn engine_slot() -> &'static RwLock<Option<RuleEngine>> {
     ENGINE.get_or_init(|| RwLock::new(None))

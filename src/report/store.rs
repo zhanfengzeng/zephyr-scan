@@ -527,6 +527,8 @@ impl ReportStore {
                     }
                 },
                 engine: Engine::parse(&engine_str),
+                rule_id: None,
+                provenance: None,
                 created_at: row.get("created_at"),
             });
         }
@@ -582,6 +584,8 @@ mod tests {
             label: FeedbackLabel::FalsePositive,
             note: Some("round-trip".into()),
             engine: Some(Engine::Rule),
+            rule_id: None,
+            provenance: None,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         store.insert_feedback(&rec).await.expect("insert");

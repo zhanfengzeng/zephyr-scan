@@ -285,6 +285,12 @@ pub struct ScanConfig {
     /// can never take the engine down. Off by default: deployments opt in
     /// after measuring the latency budget on their own traffic.
     pub rules_imported_enabled: bool,
+    /// Whether imported/unknown-provenance rules run in OBSERVE mode
+    /// (E4): their Critical severity is capped to Warn and the fusion
+    /// contract prevents them from driving a block verdict. Setting
+    /// this to `false` gives imported rules full blocking authority —
+    /// a deliberate trust escalation that should be audited.
+    pub imported_rules_observe: bool,
     /// Directory containing `*.yar` rule files, loaded by the yara-x backend.
     pub rules_dir: PathBuf,
     /// Enable IOC (hash) matching. When on, the payload's MD5/SHA-1/SHA-256 is
@@ -517,6 +523,7 @@ impl Default for ScanConfig {
             precheck_on_error: PrecheckErrorPolicy::Skip,
             rules_enabled: true,
             rules_imported_enabled: false,
+            imported_rules_observe: true,
             rules_dir: PathBuf::from("./zephyr-scan-signatures/yara"),
             ioc_enabled: true,
             ioc_dir: PathBuf::from("./zephyr-scan-signatures/hashes"),

@@ -126,6 +126,10 @@ async fn main() -> Result<()> {
 
     // Load YARA rule corpus. A corpus that fails to compile is a deployment
     // error — fail loudly rather than silently running with weaker rules.
+    // E4: observe mode from live config (default ON — imported rules
+    // record, they do not block, until the operator escalates trust).
+    zephyr_scan::pipeline::rules::set_observe_mode(settings.scan.imported_rules_observe);
+
     if settings.scan.rules_enabled {
         let scan_timeout =
             zephyr_scan::pipeline::rules::timeout_from_ms(settings.scan.rules_scan_timeout_ms);
@@ -279,6 +283,10 @@ async fn main() -> Result<()> {
             util::lifecycle::global(),
             move |next| {
                 apply_state.replace_settings(next);
+                // E4: observe mode follows the live config.
+                zephyr_scan::pipeline::rules::set_observe_mode(
+                    apply_state.settings().scan.imported_rules_observe,
+                );
                 // Cached verdicts were computed under the old policy; the
                 // generation bump stops them being served under the new one.
                 zephyr_scan::cache::bump_policy_generation();

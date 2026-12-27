@@ -78,6 +78,16 @@ pub struct FeedbackRecord {
     /// Engine that produced the disputed finding, if known.
     #[serde(default)]
     pub engine: Option<Engine>,
+    /// E6: the specific rule id being disputed, when the finding came from
+    /// the rule layer. This is the key the reputation system (direction
+    /// 四) aggregates on.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    /// E6: the trust tier of the disputed rule (curated / imported / …).
+    /// Enables per-tier FP attribution: "which SOURCE is generating the
+    /// false positives."
+    #[serde(default)]
+    pub provenance: Option<String>,
     /// When the record was created (RFC 3339).
     pub created_at: String,
 }
@@ -91,6 +101,12 @@ pub struct FeedbackRequest {
     pub note: Option<String>,
     #[serde(default)]
     pub engine: Option<Engine>,
+    /// E6: the disputed rule id and its trust tier (optional; the API
+    /// accepts them for per-rule reputation attribution).
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub provenance: Option<String>,
 }
 
 /// Counters and recent records returned by `GET /api/v1/feedback`.
@@ -116,31 +132,51 @@ pub struct AttributionRow {
     pub false_positives: u64,
     /// Count of FN labels.
     pub false_negatives: u64,
+    /// E6: per-tier breakdown ("imported:3" means 3 FPs from imported
+    /// rules). The reputation system's direct input.
+    #[serde(default)]
+    pub by_tier: Vec<(String, u64, u64)>,
 }
 
 /// Compute per-engine attribution over the retained feedback (D4).
+type FeedbackAgg =
+    std::collections::BTreeMap<String, (u64, u64, std::collections::BTreeMap<String, (u64, u64)>)>;
+
 pub fn attribution() -> Vec<AttributionRow> {
     let Ok(store) = store().lock() else {
         return Vec::new();
     };
-    let mut rows: std::collections::BTreeMap<String, (u64, u64)> =
-        std::collections::BTreeMap::new();
+    let mut rows: FeedbackAgg = std::collections::BTreeMap::new();
     for rec in &store.records {
         let key = rec
             .engine
             .map(|e| e.as_str().to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        let slot = rows.entry(key).or_insert((0, 0));
+        let tier = rec
+            .provenance
+            .clone()
+            .unwrap_or_else(|| "unlabeled".to_string());
+        let slot = rows.entry(key).or_default();
         match rec.label {
-            FeedbackLabel::FalsePositive => slot.0 += 1,
-            FeedbackLabel::FalseNegative => slot.1 += 1,
+            FeedbackLabel::FalsePositive => {
+                slot.0 += 1;
+                slot.2.entry(tier).or_default().0 += 1;
+            }
+            FeedbackLabel::FalseNegative => {
+                slot.1 += 1;
+                slot.2.entry(tier).or_default().1 += 1;
+            }
         }
     }
     rows.into_iter()
-        .map(|(engine, (fp, fn_))| AttributionRow {
+        .map(|(engine, (fp, fn_, tiers))| AttributionRow {
             engine,
             false_positives: fp,
             false_negatives: fn_,
+            by_tier: tiers
+                .into_iter()
+                .map(|(t, (fp, fn_))| (t, fp, fn_))
+                .collect(),
         })
         .collect()
 }
@@ -172,6 +208,8 @@ pub fn record(req: FeedbackRequest) -> FeedbackRecord {
     let rec = FeedbackRecord {
         scan_id: req.scan_id,
         label: req.label,
+        rule_id: req.rule_id,
+        provenance: req.provenance,
         note: req.note,
         engine: req.engine,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -224,6 +262,7 @@ pub fn summary(limit: usize) -> FeedbackSummary {
                         engine,
                         false_positives: fp,
                         false_negatives: fn_,
+                        by_tier: Vec::new(),
                     })
                     .collect()
             };
@@ -261,6 +300,8 @@ mod tests {
             label,
             note: Some("test note".to_string()),
             engine: Some(Engine::Rule),
+            rule_id: None,
+            provenance: None,
         }
     }
 
@@ -287,6 +328,8 @@ mod tests {
                 label,
                 note: None,
                 engine,
+                rule_id: None,
+                provenance: None,
             })
         };
         rec("s1", FeedbackLabel::FalsePositive, Some(Engine::Rule));

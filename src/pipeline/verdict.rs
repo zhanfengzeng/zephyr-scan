@@ -57,6 +57,14 @@ pub struct Decision {
     pub shadowed: bool,
 }
 
+/// Whether a finding came from an observe-tier rule (E5): the rule layer
+/// marks such findings with `[imported/observe]` or `[unknown/observe]`
+/// in the message. The fusion layer reads this to enforce the explicit
+/// contract: observe evidence records, trusted evidence blocks.
+fn is_observe_finding(f: &Finding) -> bool {
+    f.message.contains("[imported/observe]") || f.message.contains("[unknown/observe]")
+}
+
 /// Apply the rule-id exception list: findings whose `rule_id` starts with any
 /// configured prefix are downgraded to `Info` so a known false positive cannot
 /// escalate the verdict. Returns the number of suppressed findings.
@@ -91,8 +99,14 @@ pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
         return (Verdict::Clean, 0.0);
     }
 
-    // A single critical finding is decisive regardless of score.
-    if findings.iter().any(|f| f.severity == Severity::Critical) {
+    // A single critical finding is decisive regardless of score — UNLESS
+    // it carries the observe marker (E5): observe-tier evidence (imported
+    // or unknown provenance rules) was already capped to Warn at the rule
+    // layer, so a Critical here is from a TRUSTED tier.
+    if findings
+        .iter()
+        .any(|f| f.severity == Severity::Critical && !is_observe_finding(f))
+    {
         return (Verdict::Malicious, 1.0);
     }
 
@@ -118,8 +132,18 @@ pub fn fuse(findings: &[Finding], cfg: &ScanConfig) -> (Verdict, f32) {
     }
     let score = 1.0 - complement;
 
-    let verdict = if score >= cfg.block_threshold {
+    // E5 (explicit fusion contract): observe-tier evidence (imported /
+    // unknown rules) can push the score but CANNOT cross the block
+    // threshold on its own. If the score is above block_threshold but
+    // ALL the evidence above suspect is observe-tier, the verdict is
+    // Suspicious — the payload is recorded, not blocked. Only trusted
+    // evidence reaching the threshold blocks.
+    let has_trusted_evidence = findings.iter().any(|f| !is_observe_finding(f));
+    let verdict = if score >= cfg.block_threshold && has_trusted_evidence {
         Verdict::Malicious
+    } else if score >= cfg.block_threshold && !has_trusted_evidence {
+        // Observe-only evidence above threshold: monitor, do not block.
+        Verdict::Suspicious
     } else if score >= cfg.suspect_threshold {
         Verdict::Suspicious
     } else {
