@@ -662,7 +662,19 @@ pub fn sync_from_dir(dir: &Path, cfg: &RuleDistConfig) -> SyncOutcome {
     // directory) closes the unsigned-extra-file hole: a `.yar` dropped into
     // the directory without being listed in the signed manifest could
     // otherwise reach the compiler past the signature.
-    let engine = match rules::RuleEngine::from_file_list(bundle.files.clone()) {
+    //
+    // `Distributed` is passed EXPLICITLY here, and this is the only place that
+    // should pass it. The label means "a signed distribution bundle (HMAC +
+    // sequence watermark)", and this is the one path that has actually verified
+    // those things — `verify_bundle` above checked the per-file digests, the
+    // HMAC over the canonical manifest and the monotonic sequence before we got
+    // here. Every other loader compiles rules that passed no such check, and
+    // labelling them `Distributed` was how the default deployment came to
+    // report its curated rules as having arrived through this channel.
+    let engine = match rules::RuleEngine::from_file_list_tiered(
+        bundle.files.clone(),
+        rules::RuleProvenance::Distributed,
+    ) {
         Ok(e) => e,
         Err(err) => {
             stats().rejected.fetch_add(1, Ordering::Relaxed);

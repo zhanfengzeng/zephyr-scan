@@ -308,12 +308,41 @@ impl RuleEngine {
     /// Compile exactly the given rule files — no directory walk, no
     /// surprise neighbours.
     ///
-    /// This is the entry point the distribution layer uses: it compiles the
-    /// verified manifest's file list and nothing else, so a `.yar` dropped
-    /// into the bundle directory without being listed (and therefore without
-    /// being signed) can never reach the compiler.
+    /// Labels the rules [`RuleProvenance::Curated`]: the whole-set compile
+    /// contract, where one broken file fails the load loudly. That is what this
+    /// function does, and it is what the plain directory loaders built on it
+    /// ([`RuleEngine::from_dir`], [`RuleEngine::from_dirs`]) do.
+    ///
+    /// # This used to label them `Distributed`, and that was wrong
+    ///
+    /// `Distributed` is documented as *"a signed distribution bundle (HMAC +
+    /// sequence watermark)"*, and [`RuleEngine::from_file_list_tiered`] spells
+    /// out that it reflects *"the HMAC + sequence + atomic-swap verification
+    /// the bundle passed"*. A plain read of a local directory passes **none** of
+    /// those checks, yet this function stamped `Distributed` on every rule it
+    /// compiled.
+    ///
+    /// The result was that **every default deployment mislabelled its curated
+    /// rules as having arrived through the verified, signed distribution
+    /// channel**. `/api/v1/status` reported `rules_tiers: [{"tier":
+    /// "distributed", ...}]`, and the audit chain attributed each finding to
+    /// `distributed` — a false provenance record in a security audit trail,
+    /// which is the one thing the provenance chain exists to prevent. The same
+    /// 16 rules were even labelled `curated` or `distributed` depending on which
+    /// loader happened to run.
+    ///
+    /// The label is now `Curated`, which is both truthful and behaviour-
+    /// preserving: `Curated` and `Distributed` carry identical blocking
+    /// authority (see `effective_trusted_count`), so detection is unchanged.
+    /// Note that `Local` was NOT the right answer here — operator-authored
+    /// local rules are not in the trusted set, so using that tier would have
+    /// silently stripped blocking authority from the default rule set.
+    ///
+    /// The signed distribution path no longer comes through here; it calls
+    /// [`RuleEngine::from_file_list_tiered`] with `Distributed` explicitly,
+    /// because that path genuinely earns the label.
     pub fn from_file_list(entries: Vec<PathBuf>) -> Result<Self> {
-        Self::from_file_list_tiered(entries, RuleProvenance::Distributed)
+        Self::from_file_list_tiered(entries, RuleProvenance::Curated)
     }
 
     /// [`from_file_list`] with an explicit trust tier (E3): the signed
@@ -1301,6 +1330,125 @@ mod tests {
         assert!(
             !signatures_corpus_is_large_enough(&curated, &imported),
             "a directory that exists but holds almost no rules must not satisfy the guard"
+        );
+    }
+
+    /// A plain local directory load must be labelled `Curated`, never
+    /// `Distributed`.
+    ///
+    /// `Distributed` means "a signed distribution bundle (HMAC + sequence
+    /// watermark)" — it is a claim about verification that happened. Reading a
+    /// directory off the filesystem verifies nothing, so stamping `Distributed`
+    /// on those rules made every default deployment report its curated set as
+    /// having arrived through the signed distribution channel, and wrote that
+    /// false provenance into the audit chain for every finding.
+    ///
+    /// This asserts the label rather than the count, so it holds whatever the
+    /// external signatures checkout happens to contain.
+    #[test]
+    fn a_local_directory_load_is_curated_not_distributed() {
+        let dir = std::path::Path::new("zephyr-scan-signatures/yara");
+        if !dir.exists() {
+            eprintln!("skipping: signature repo not present");
+            return;
+        }
+        let engine = RuleEngine::from_dir(dir).expect("curated dir compiles");
+        let manifest = engine.tier_manifest();
+        assert!(
+            !manifest.is_empty(),
+            "the directory produced a manifest, got {manifest:?}"
+        );
+        for (tier, count, _) in &manifest {
+            assert_ne!(
+                *tier,
+                RuleProvenance::Distributed,
+                "a plain directory read must not claim the `distributed` tier — that label \
+                 asserts HMAC + sequence verification, which never happened here. \
+                 Manifest was {manifest:?}"
+            );
+            assert_eq!(
+                *tier,
+                RuleProvenance::Curated,
+                "a local curated directory must be labelled curated, got {tier:?}"
+            );
+            assert!(*count > 0);
+        }
+    }
+
+    /// The two loaders must agree about the same rules.
+    ///
+    /// `from_dir` and `from_curated_plus_imported` compile the same curated
+    /// files, so they must attribute them to the same tier. They did not: one
+    /// said `distributed` and the other `curated`, for byte-identical rules.
+    #[test]
+    fn both_loaders_agree_on_the_curated_tier() {
+        let curated = std::path::Path::new("zephyr-scan-signatures/yara");
+        let imported = std::path::Path::new("zephyr-scan-signatures/yara/imported");
+        if !curated.exists() {
+            eprintln!("skipping: signature repo not present");
+            return;
+        }
+
+        let plain = RuleEngine::from_dir(curated).expect("curated dir compiles");
+        let combined = RuleEngine::from_curated_plus_imported(curated, imported).expect("compiles");
+
+        let plain_tiers: Vec<RuleProvenance> = plain
+            .tier_manifest()
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect();
+        let combined_tiers: Vec<RuleProvenance> = combined
+            .tier_manifest()
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect();
+
+        assert!(
+            plain_tiers.contains(&RuleProvenance::Curated),
+            "from_dir must report curated, got {plain_tiers:?}"
+        );
+        assert!(
+            combined_tiers.contains(&RuleProvenance::Curated),
+            "from_curated_plus_imported must report curated, got {combined_tiers:?}"
+        );
+        assert!(
+            !plain_tiers.contains(&RuleProvenance::Distributed),
+            "neither loader may claim distributed without verifying a signed bundle, \
+             got {plain_tiers:?}"
+        );
+    }
+
+    /// Positive: `from_file_list` labels an explicit list `Curated`, so the
+    /// contract is pinned without needing the external signatures repository.
+    #[test]
+    fn from_file_list_labels_rules_curated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.yar");
+        std::fs::write(&path, "rule probe_one { condition: true }").unwrap();
+
+        let engine = RuleEngine::from_file_list(vec![path]).expect("compiles");
+        let manifest = engine.tier_manifest();
+        assert_eq!(manifest.len(), 1, "got {manifest:?}");
+        assert_eq!(manifest[0].0, RuleProvenance::Curated);
+        assert_eq!(manifest[0].1, 1);
+    }
+
+    /// Positive: the explicit tier still works, so the signed distribution path
+    /// can claim `Distributed` when it has actually verified a bundle.
+    #[test]
+    fn an_explicit_distributed_tier_is_still_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.yar");
+        std::fs::write(&path, "rule probe_two { condition: true }").unwrap();
+
+        let engine = RuleEngine::from_file_list_tiered(vec![path], RuleProvenance::Distributed)
+            .expect("compiles");
+        let manifest = engine.tier_manifest();
+        assert_eq!(manifest.len(), 1, "got {manifest:?}");
+        assert_eq!(
+            manifest[0].0,
+            RuleProvenance::Distributed,
+            "the signed distribution path must still be able to claim distributed"
         );
     }
 

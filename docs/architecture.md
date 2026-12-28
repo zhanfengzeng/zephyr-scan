@@ -604,6 +604,20 @@ Identifiers come from the COMPILER's output (two snapshot compilers at
 load time), never from text parsing — a rule shape the parser missed
 used to silently default to the HIGHEST trust tier.
 
+**Only the signed distribution path may claim `distributed`.** The label is an
+assertion that HMAC, sequence and atomic-swap verification happened, so it is
+earned in exactly one place — `rule_dist` — and every other loader says
+`curated`. `RuleEngine::from_file_list` used to stamp `distributed` on whatever
+it compiled, which meant a plain read of the local curated directory reported
+`rules_tiers: [{"tier":"distributed"}]` in `/api/v1/status` and wrote that false
+provenance into the audit chain for every finding, on every default deployment.
+`a_local_directory_load_is_curated_not_distributed` and
+`both_loaders_agree_on_the_curated_tier` fail if that returns.
+
+Note that `local` is NOT the right label for a local directory either: only
+`curated` and `distributed` carry blocking authority, so relabelling to `local`
+would silently strip the default rule set's ability to block.
+
 The E5 fusion contract is explicit in `verdict.rs`: observe-tier
 evidence pushes the score but CANNOT cross the block threshold without
 at least one trusted finding. A payload with only observe evidence
