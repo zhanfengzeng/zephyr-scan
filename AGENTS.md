@@ -50,6 +50,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | RBAC | `src/rbac.rs` | Role-based permissions per API key |
 | Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
+| Startup | `src/startup/` | Bringing each component up: cache, detection engines, shared state, background tasks |
 | Logging | `src/util/logger.rs` | Structured JSON/pretty + file rotation |
 | Lifecycle | `src/util/lifecycle.rs` | Readiness, draining and graceful shutdown |
 

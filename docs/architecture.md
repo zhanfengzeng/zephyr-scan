@@ -1067,6 +1067,75 @@ unvalidated id still lets a crafted request reach keys this component has no
 business touching, and lets one caller deliberately collide with another's
 record. A malformed id is `404`, never an error, and never reaches the backend.
 
+## Startup
+
+`src/startup/` holds one function per component, and `main()` is the
+orchestration that calls them in order.
+
+```
+main()
+ ├─ components::init_process_globals   audit-chain key, imported-rule observe mode
+ ├─ state::build_cache                 Redis (L1) over persistence (L2)
+ ├─ components::init_rules             YARA corpus, hot-reload task
+ ├─ components::init_ioc               hash blocklist and string indicators
+ ├─ components::init_ai                ONNX analyzer (L2)
+ ├─ components::init_sandbox           sandbox client (L3)
+ ├─ components::init_distribution      verified rule and model distribution
+ ├─ AppState::new + state::build_task_store + install_config_reload
+ │                      + attach_report_store
+ ├─ background::start_siem_and_slo     returns the handles shutdown must drain
+ ├─ background::start_sandbox_poller
+ ├─ background::start_retention_sweeps
+ └─ bind ICAP, bind HTTP (TLS or plaintext), serve, drain, stop
+```
+
+### Why it is arranged this way
+
+`main()` was 682 lines and did about twenty things. The cost was not readability
+but ordering: each new component had to be inserted at the right point in one
+long sequence, and every insertion risked an assumption the others relied on —
+logging must be up before anything warns, the audit key before anything audits,
+the task store before `AppState` is cloned into the listeners. Adding shared task
+storage meant inserting a forty-line block into the middle of it. Testing any
+single component meant running the whole binary.
+
+Each function now takes the configuration it needs, does one thing, and logs
+exactly what the inline code logged. `main()` is 294 lines.
+
+Two rules the functions follow, because they are invariants rather than style:
+
+- **Fail closed where it matters, degrade loudly where it does not.** A rule
+  corpus that will not compile warns and falls back to built-in rules; a TLS
+  certificate that will not load is a hard startup error. Each function
+  documents which it is.
+- **No secret material in logs** — paths and counts only.
+
+`background::start_siem_and_slo` returns its shutdown handles rather than
+leaving them as locals, so the drain order at shutdown is visible in the
+shutdown sequence instead of implied by which variable is still in scope.
+
+### Behaviour is unchanged, and that was measured
+
+The refactor was verified by building the pre-refactor binary from the previous
+commit and running both against the same configuration:
+
+| Check | Result |
+|---|---|
+| `/api/v1/status` | byte-identical |
+| EICAR scan | identical apart from `id` and `elapsed_ms` |
+| Benign scan | identical apart from `id` and `elapsed_ms` |
+| Startup log | same messages, same order |
+
+Two differences appeared in the startup log and neither is a behaviour change.
+One message's embedded whitespace is now single-spaced (a Rust string
+continuation had leaked into the log text) — an improvement. And the ICAP/HTTP
+listener lines appeared in the opposite order, but the *old* binary produced
+both orderings across four runs: the ICAP listener binds inside a
+`tokio::spawn`, so that ordering was always a race rather than a guarantee.
+
+`src/startup/` carries 15 tests, which is the point of the split: the switch-off
+behaviour of each component is now testable without starting a server.
+
 ## Live Configuration Reload
 
 The configuration used to be read once, at startup. `[reload]` makes policy

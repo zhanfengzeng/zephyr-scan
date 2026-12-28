@@ -8,12 +8,14 @@
 //! Both listeners share a single [`AppState`], so config and result cache
 //! are process-wide.
 
+mod startup;
+
 use std::future::IntoFuture;
 use std::path::PathBuf;
 
 use zephyr_scan::config::Settings;
 use zephyr_scan::server::{http, icap, AppState};
-use zephyr_scan::{cache, util, Result};
+use zephyr_scan::{util, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -66,423 +68,35 @@ async fn main() -> Result<()> {
         "starting zephyr-scan"
     );
 
+    // Detection components and process-wide settings, in the order they must
+    // happen: the audit key and observe mode before anything that audits or
+    // scans, then each engine in turn. See `startup::components`.
+    startup::components::init_process_globals(&settings);
+
     // Build multi-level cache. Redis is L1; persistence is L2.
-    let cache = if settings.cache.enabled {
-        let redis = match cache::redis::RedisStore::connect(&settings.cache.redis).await {
-            Ok(store) => {
-                tracing::info!(url = %settings.cache.redis.url, "redis cache connected");
-                Some(std::sync::Arc::new(store) as std::sync::Arc<dyn cache::CacheStore>)
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "redis unavailable; running without L1 cache");
-                None
-            }
-        };
+    let cache = startup::state::build_cache(&settings).await;
 
-        // Persistence (L2) — MongoDB or relational database.
-        let persistence: Option<std::sync::Arc<dyn cache::CacheStore>> = if let Some(cfg) =
-            &settings.cache.persistence
-        {
-            match cfg.backend_type {
-                zephyr_scan::config::PersistenceType::Mongodb => {
-                    match cache::mongo::MongoStore::connect(cfg).await {
-                        Ok(store) => {
-                            tracing::info!(url = %cfg.url, "mongodb persistence connected");
-                            Some(std::sync::Arc::new(store))
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "mongodb unavailable; running without L2");
-                            None
-                        }
-                    }
-                }
-                zephyr_scan::config::PersistenceType::Postgres
-                | zephyr_scan::config::PersistenceType::Mysql => {
-                    match cache::relational::RelationalStore::connect(cfg).await {
-                        Ok(store) => {
-                            tracing::info!(
-                                backend = ?cfg.backend_type,
-                                url = %cfg.url,
-                                "relational persistence connected"
-                            );
-                            Some(std::sync::Arc::new(store))
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "relational store unavailable; running without L2");
-                            None
-                        }
-                    }
-                }
-            }
-        } else {
-            None
-        };
+    // Rules, IOC, AI, sandbox and the distribution channels. Each is a no-op
+    // when disabled, and each logs exactly what the inline version logged.
+    startup::components::init_rules(&settings, spawn_rules_hot_reload_task)?;
+    startup::components::init_ioc(&settings);
+    startup::components::init_ai(&settings)?;
+    startup::components::init_sandbox(&settings)?;
+    startup::components::init_distribution(&settings);
 
-        cache::CacheManager::new(redis, persistence)
-    } else {
-        tracing::info!("result cache disabled");
-        cache::CacheManager::disabled()
-    };
-
-    // Load YARA rule corpus. A corpus that fails to compile is a deployment
-    // error — fail loudly rather than silently running with weaker rules.
-    // P0-A: audit chain key from deployment config.
-    zephyr_scan::util::audit_chain::init_global_chain(settings.audit.chain_key.as_bytes());
-
-    // E4: observe mode from live config (default ON — imported rules
-    // record, they do not block, until the operator escalates trust).
-    zephyr_scan::pipeline::rules::set_observe_mode(settings.scan.imported_rules_observe);
-
-    if settings.scan.rules_enabled {
-        let scan_timeout =
-            zephyr_scan::pipeline::rules::timeout_from_ms(settings.scan.rules_scan_timeout_ms);
-        // V1: the imported third-party library joins under its opt-in —
-        // fault-tolerant compile, real scan cost, off by default.
-        let engine_result = if settings.scan.rules_imported_enabled {
-            let imported = settings.scan.rules_dir.join("imported");
-            zephyr_scan::pipeline::rules::RuleEngine::from_curated_plus_imported(
-                &settings.scan.rules_dir,
-                &imported,
-            )
-        } else {
-            zephyr_scan::pipeline::rules::RuleEngine::from_dir(&settings.scan.rules_dir)
-        };
-        match engine_result {
-            Ok(engine) => {
-                let engine = engine.with_scan_timeout(scan_timeout);
-                tracing::info!(
-                    rules = engine.rule_count(),
-                    files = engine.sources().len(),
-                    dir = %settings.scan.rules_dir.display(),
-                    scan_timeout_ms = settings.scan.rules_scan_timeout_ms,
-                    "yara-x rule engine loaded"
-                );
-                zephyr_scan::pipeline::rules::init_global(engine)?;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    dir = %settings.scan.rules_dir.display(),
-                    "yara-x rule engine unavailable; falling back to built-in rules"
-                );
-            }
-        }
-
-        // Start hot-reload task if enabled.
-        if settings.scan.rules_hot_reload {
-            let rules_dir = settings.scan.rules_dir.clone();
-            let ioc_dir = settings.scan.ioc_dir.clone();
-            let interval = settings.scan.rules_reload_interval_secs;
-            let rules_use_imported = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                settings.scan.rules_imported_enabled,
-            ));
-            tokio::spawn(async move {
-                rules_hot_reload_task(rules_dir, ioc_dir, interval, rules_use_imported).await;
-            });
-            tracing::info!(interval_secs = interval, "YARA rules hot-reload enabled");
-        }
-    }
-
-    // Load the IOC hash blocklist. Additive signal — a missing corpus just means
-    // no hash matches, never a startup failure.
-    if settings.scan.ioc_enabled {
-        let count = zephyr_scan::pipeline::ioc::load_global(&settings.scan.ioc_dir);
-        let strings = zephyr_scan::pipeline::ioc::load_string_iocs(&settings.scan.ioc_dir);
-        tracing::info!(hashes = count,
-            string_iocs = strings, dir = %settings.scan.ioc_dir.display(), "IOC blocklist loaded");
-    }
-
-    // Load AI model. A model that fails to load must not fail open —
-    // the pipeline records the failure and runs degraded.
-    if settings.scan.ai_enabled {
-        match zephyr_scan::pipeline::analyzer::Analyzer::load(
-            &settings.scan.model_path,
-            settings.scan.ai_threshold,
-        ) {
-            Ok(analyzer) => {
-                tracing::info!(
-                    model = %settings.scan.model_path.display(),
-                    threshold = analyzer.threshold(),
-                    "AI analyzer loaded"
-                );
-                zephyr_scan::pipeline::analyzer::init_global(analyzer)?;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    model = %settings.scan.model_path.display(),
-                    "AI model unavailable; running degraded"
-                );
-            }
-        }
-    }
-
-    // Initialize sandbox analyzer (optional).
-    if settings.sandbox.enabled {
-        match zephyr_scan::pipeline::sandbox::HttpSandboxClient::new(&settings.sandbox) {
-            Ok(sandbox) => {
-                tracing::info!(
-                    backend = %settings.sandbox.backend,
-                    endpoint = %settings.sandbox.endpoint,
-                    "sandbox analyzer initialized"
-                );
-                zephyr_scan::pipeline::sandbox::init_global(Box::new(sandbox))?;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    backend = %settings.sandbox.backend,
-                    "sandbox analyzer unavailable"
-                );
-            }
-        }
-    }
-
-    // Rule distribution. Pulls a signed/verified rule bundle onto this node
-    // and installs it through the same atomic swap a hot reload uses. No-op
-    // unless rules_dist.enabled = true.
-    if settings.rules_dist.enabled {
-        tracing::info!(
-            source = settings.rules_dist.source.as_str(),
-            require_signature = settings.rules_dist.require_signature,
-            allow_downgrade = settings.rules_dist.allow_downgrade,
-            "rule distribution enabled"
-        );
-        zephyr_scan::pipeline::rule_dist::start(settings.rules_dist.clone());
-    }
-
-    // Model distribution: same trust scheme as rule distribution (SHA-256 +
-    // HMAC + replay watermark), applied to the L2 model. Swaps the global
-    // analyzer only after the candidate model loads cleanly.
-    if settings.model_dist.enabled {
-        tracing::info!(
-            source = settings.model_dist.source.as_str(),
-            install_dir = %settings.model_dist.install_dir.display(),
-            model = %settings.model_dist.model_name,
-            "model distribution enabled"
-        );
-        zephyr_scan::pipeline::model_dist::start(
-            settings.model_dist.clone(),
-            settings.scan.ai_threshold,
-        );
-    }
-
+    // The shared state every handler reads: task store, config hot-reload and
+    // the report store. See `startup::state`.
     let mut state = AppState::new(settings.clone(), cache);
+    let task_store = startup::state::build_task_store(&settings).await?;
+    state = state.with_task_store(task_store);
+    startup::state::install_config_reload(&state, &settings, config_path.clone());
+    let state = startup::state::attach_report_store(state, &settings).await;
 
-    // Asynchronous task state. The default is a process-local map, which is
-    // correct for one instance and wrong behind a load balancer with more than
-    // one replica — there the submit lands on one replica and the poll on
-    // another, which answers 404 with nothing in the logs. `async_tasks.store =
-    // "redis"` makes task ids valid cluster-wide and across a restart.
-    //
-    // A configured Redis that cannot be reached is FATAL, not a fallback to
-    // per-process state. An operator who asked for a shared task store and
-    // silently got a local one is in exactly the broken multi-replica state
-    // this exists to fix, with nothing to tell them so. The connect is bounded
-    // in time, so this fails in seconds rather than hanging.
-    {
-        let key_prefix = settings
-            .async_tasks
-            .resolved_key_prefix(&settings.cache.key_prefix);
-        match zephyr_scan::server::task_store::build_redis_backend(
-            settings.async_tasks.store,
-            &settings.cache.redis.url,
-            &key_prefix,
-            settings.async_tasks.retention(),
-        )
-        .await
-        {
-            Ok(backend) => {
-                let store = zephyr_scan::server::tasks::TaskStore::with_backend(
-                    settings.async_tasks.retention(),
-                    backend,
-                );
-                tracing::info!(
-                    store = store.backend_name(),
-                    shared = store.is_shared(),
-                    retention_secs = settings.async_tasks.retention_secs,
-                    "async scan task store configured"
-                );
-                if !store.is_shared() {
-                    tracing::info!(
-                        "task state is process-local: task ids do not survive a restart and                          will 404 if more than one replica sits behind a load balancer. Set                          async_tasks.store = \"redis\" to share it."
-                    );
-                }
-                state = state.with_task_store(store);
-            }
-            Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    url = %settings.cache.redis.url,
-                    "async_tasks.store is \"redis\" but the task store could not be reached;                      refusing to start rather than silently using process-local state"
-                );
-                return Err(zephyr_scan::Error::Other(anyhow::anyhow!(
-                    "async_tasks.store is \"redis\" but the task store could not be reached: {err}"
-                )));
-            }
-        }
-    }
-
-    // Config hot-reload. The task owns the current configuration and swaps it
-    // into `AppState` atomically, so a request never sees a half-updated
-    // policy. No-op unless reload.enabled = true.
-    //
-    // SIGHUP is handled separately from SIGINT/SIGTERM on purpose: reloading
-    // config and starting a drain are different requests, and an operator who
-    // wants to tighten a threshold must not thereby take the node out of the
-    // load balancer.
-    if settings.reload.enabled {
-        let initial = std::sync::Arc::new(settings.clone());
-        let apply_state = state.clone();
-        zephyr_scan::config::reload::start(
-            config_path.clone(),
-            initial,
-            util::lifecycle::global(),
-            move |next| {
-                apply_state.replace_settings(next);
-                // E4: observe mode follows the live config.
-                zephyr_scan::pipeline::rules::set_observe_mode(
-                    apply_state.settings().scan.imported_rules_observe,
-                );
-                // Cached verdicts were computed under the old policy; the
-                // generation bump stops them being served under the new one.
-                zephyr_scan::cache::bump_policy_generation();
-            },
-        );
-        zephyr_scan::config::reload::install_sighup_handler(util::lifecycle::global());
-    }
-
-    // Report store. Reuses the persistence connection; absent when reporting
-    // is disabled or no persistence store is configured.
-    let state = {
-        // The shared store serves BOTH the report API and feedback
-        // persistence (P1-8): either consumer being on keeps the pool
-        // alive, and the HTTP handlers use this one instead of opening
-        // their own per request.
-        let store = if settings.report.enabled || settings.scan.feedback_persistence {
-            match &settings.cache.persistence {
-                Some(p) => match zephyr_scan::report::store::ReportStore::connect(&p.url).await {
-                    Ok(s) => {
-                        tracing::info!("report store connected");
-                        Some(std::sync::Arc::new(s))
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "report store unavailable; scan metadata will not be recorded");
-                        None
-                    }
-                },
-                None => {
-                    tracing::warn!(
-                        "report.enabled=true but cache.persistence is not configured; scan metadata will not be recorded"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        state.with_report_store(store)
-    };
-
-    // SIEM export. The background task owns the socket and drains a bounded
-    // queue; a slow or unreachable collector drops events rather than
-    // stalling the scan path. No-op unless siem.enabled = true.
-    // P3-5: the exporter gets a shutdown signal; the drain (queued events,
-    // deadline-bounded) is awaited in the shutdown sequence below.
-    let (siem_shutdown_tx, siem_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let siem_task =
-        zephyr_scan::util::siem::start_with_shutdown(settings.siem.clone(), async move {
-            let _ = siem_shutdown_rx.await;
-        });
-
-    if settings.slo.enabled {
-        tracing::info!(
-            latency_p99_ms = settings.slo.latency_p99_ms,
-            max_error_rate = settings.slo.max_error_rate,
-            max_block_rate = settings.slo.max_block_rate,
-            window = settings.slo.window,
-            "SLO alerting enabled"
-        );
-    }
-
-    // Start sandbox background poller if enabled. Pending tasks that outlive
-    // the configured timeout are expired with a warning finding.
-    if settings.sandbox.enabled && zephyr_scan::pipeline::sandbox::global().is_some() {
-        let cache_clone = state.cache.clone();
-        let task_ttl = std::time::Duration::from_secs(settings.sandbox.timeout_secs);
-        tokio::spawn(async move {
-            zephyr_scan::pipeline::sandbox::start_poller(cache_clone, task_ttl).await;
-        });
-        tracing::info!("sandbox poller started");
-    }
-
-    // Retention sweeps (P1-5): both `cache.persistence.ttl_secs` and
-    // `report.retention_days` used to be dead config — nothing ever deleted
-    // rows, so the tables grew without bound. Two background tasks now make
-    // them real: the cache sweep hourly, the report sweep every six hours.
-    // Failures are logged and retried on the next tick, never fatal.
-    {
-        let cache = state.cache.clone();
-        let ttl_secs = settings
-            .cache
-            .persistence
-            .as_ref()
-            .map(|p| p.ttl_secs)
-            .unwrap_or(0);
-        tokio::spawn(async move {
-            // One hour between sweeps; the first runs after an hour so a
-            // restarting pod does not stampede the database at boot.
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-            interval.tick().await; // the first tick completes immediately
-            loop {
-                interval.tick().await;
-                // M5/R7: ttl_secs = 0 means "never expire" and the sweep
-                // honours it by doing NOTHING (the earlier 7-day fallback
-                // contradicted the documented semantics and purged rows the
-                // backends were told to keep forever).
-                if ttl_secs > 0 {
-                    // Overflow-safe: u64 seconds into i64 saturates at the
-                    // chrono bound rather than wrapping negative (a wrapped
-                    // negative cutoff sits in the future and the first
-                    // sweep would empty the table).
-                    let cutoff = chrono::Utc::now()
-                        - chrono::Duration::seconds(
-                            i64::try_from(ttl_secs)
-                                .unwrap_or(i64::MAX / 2)
-                                .min(i64::MAX / 2),
-                        );
-                    cache.purge_expired(cutoff).await;
-                }
-            }
-        });
-        if ttl_secs > 0 {
-            tracing::info!(ttl_secs, "cache retention sweep started (hourly)");
-        } else {
-            // R7: say what it actually does — nothing. The old line
-            // advertised a 7-day default sweep that no longer runs.
-            tracing::info!(
-                "cache retention sweep registered but INACTIVE: cache.persistence.ttl_secs = 0 means never expire (set a TTL to enable purging)"
-            );
-        }
-    }
-    if let Some(report_store) = state.report_store.clone() {
-        let retention_days = settings.report.retention_days;
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                match report_store.cleanup(retention_days).await {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(removed = n, "report retention sweep"),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "report retention sweep failed")
-                    }
-                }
-            }
-        });
-        tracing::info!(retention_days, "report retention sweep started (6-hourly)");
-    }
+    // Long-running tasks: SIEM export, the SLO log line, the sandbox poller and
+    // the two retention sweeps. See `startup::background`.
+    let background = startup::background::start_siem_and_slo(&settings);
+    startup::background::start_sandbox_poller(&state, &settings);
+    startup::background::start_retention_sweeps(&state, &settings);
 
     // ICAP runs as a background task; if it dies the process keeps serving
     // HTTP but the failure is logged loudly. It is given a shutdown channel so
@@ -686,8 +300,8 @@ async fn main() -> Result<()> {
     // 5. Drain the SIEM queue (P3-5): queued export events get their send
     // before the process exits — bounded, so an unreachable collector
     // cannot hang the shutdown.
-    let _ = siem_shutdown_tx.send(());
-    if let Some(task) = siem_task {
+    let _ = background.siem_shutdown.send(());
+    if let Some(task) = background.siem_task {
         match tokio::time::timeout(std::time::Duration::from_secs(5), task).await {
             Ok(_) => tracing::info!("SIEM export drained"),
             Err(_) => tracing::warn!("SIEM export drain exceeded its deadline; exiting"),
@@ -697,6 +311,22 @@ async fn main() -> Result<()> {
     lifecycle.mark_stopped();
     tracing::info!("zephyr-scan stopped");
     Ok(())
+}
+
+/// Spawn the rule hot-reload task.
+///
+/// Passed to `startup::components::init_rules` as a plain function pointer, so
+/// that module can decide *whether* hot reload should start without knowing how
+/// the task itself works.
+fn spawn_rules_hot_reload_task(
+    rules_dir: PathBuf,
+    ioc_dir: PathBuf,
+    interval_secs: u64,
+    rules_use_imported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    tokio::spawn(async move {
+        rules_hot_reload_task(rules_dir, ioc_dir, interval_secs, rules_use_imported).await;
+    });
 }
 
 /// Hot-reload YARA rules periodically.
