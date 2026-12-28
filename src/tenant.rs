@@ -89,6 +89,26 @@ pub struct TenantPolicy {
     pub note: String,
 }
 
+impl TenantConfig {
+    /// Check the tenancy settings and every tenant's policy.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.header.trim().is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "tenancy.header must be set when tenancy.enabled is true"
+            )));
+        }
+        for (id, policy) in &self.tenants {
+            policy.validate(id)?;
+        }
+        Ok(())
+    }
+}
+
 impl TenantPolicy {
     /// Whether this tenant is switched on. Defaults to on when unspecified.
     pub fn is_enabled(&self) -> bool {

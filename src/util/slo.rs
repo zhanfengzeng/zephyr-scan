@@ -76,6 +76,33 @@ impl Default for SloConfig {
     }
 }
 
+impl SloConfig {
+    /// Check the objective settings.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.window == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "slo.window must be greater than 0 when slo.enabled is true"
+            )));
+        }
+        for (name, rate) in [
+            ("max_error_rate", self.max_error_rate),
+            ("max_block_rate", self.max_block_rate),
+        ] {
+            if !(0.0..=1.0).contains(&rate) {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "slo.{name} ({rate}) must be between 0.0 and 1.0"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Which objective was breached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SloKind {

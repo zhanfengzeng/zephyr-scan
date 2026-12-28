@@ -124,6 +124,21 @@ impl Default for SiemConfig {
     }
 }
 
+impl SiemConfig {
+    /// Check the export destination settings.
+    ///
+    /// Moved out of `Settings::validate`; the message is byte-for-byte what it
+    /// was, so nothing that matches on it changes.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.enabled && self.addr.trim().is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "siem.addr must be set when siem.enabled is true"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The payload-free description of one exported event.
 ///
 /// Deliberately mirrors the audit event field for field, so the JSON audit

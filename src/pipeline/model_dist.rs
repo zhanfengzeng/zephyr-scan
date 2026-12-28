@@ -129,6 +129,58 @@ impl Default for ModelDistConfig {
     }
 }
 
+impl ModelDistConfig {
+    /// Check the model distribution settings.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged. A model without
+    /// authenticity is a detection-disablement channel: whoever can write the
+    /// source can ship a model that scores everything benign, so enabled
+    /// distribution requires a signing key.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.interval_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "model_dist.interval_secs must be greater than 0 when model_dist.enabled is true"
+            )));
+        }
+        if self.max_total_bytes == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "model_dist.max_total_bytes must be greater than 0 when model_dist.enabled is true"
+            )));
+        }
+        if self.signing_key.is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "model_dist.signing_key must be set when model_dist.enabled is true \
+                 (unsigned model distribution would let the source replace every AI verdict)"
+            )));
+        }
+        if self.model_name.is_empty() || self.model_name.contains('/') {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "model_dist.model_name must be a plain file name"
+            )));
+        }
+        match self.source {
+            ModelDistSource::Dir => {
+                if self.dir.as_os_str().is_empty() {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "model_dist.dir must be set when model_dist.source = \"dir\""
+                    )));
+                }
+            }
+            ModelDistSource::Http => {
+                if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "model_dist.url must be an http(s) URL when model_dist.source = \"http\""
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One file listed in the manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelManifestFile {

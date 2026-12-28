@@ -134,6 +134,31 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    /// Check the listener and concurrency settings.
+    ///
+    /// Moved out of `Settings::validate` so each section owns its own rules.
+    /// The messages are byte-for-byte what they were, so nothing that matches on
+    /// them changes.
+    pub fn validate(&self) -> Result<()> {
+        // M6: both listeners binding the same address is a deployment mistake
+        // that used to surface as a background "ICAP server exited" log while
+        // the process kept serving HTTP only.
+        if self.http_addr == self.icap_addr {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "server.http_addr and server.icap_addr must differ (both are {})",
+                self.icap_addr
+            )));
+        }
+        if self.max_concurrency == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "server.max_concurrency must be greater than 0"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Live configuration reload, read from the `[reload]` table.
 ///
 /// # Why this is conservative by default
@@ -200,6 +225,49 @@ impl ReloadConfig {
         if self.watch && self.interval_secs == 0 {
             return Err(crate::Error::Other(anyhow::anyhow!(
                 "reload.interval_secs must be greater than 0 when reload.enabled and reload.watch are true"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ScanConfig {
+    /// Check the detection thresholds and the payload limits.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged.
+    pub fn validate(&self) -> Result<()> {
+        // M4: thresholds are probabilities — an out-of-range value compiles,
+        // validates, and then silently disarms the verdict (a block threshold
+        // above 1.0 can never be reached). Tenant policies already validated
+        // this; the global config did not.
+        for (name, v) in [
+            ("scan.suspect_threshold", self.suspect_threshold),
+            ("scan.block_threshold", self.block_threshold),
+            ("scan.ai_threshold", self.ai_threshold),
+        ] {
+            if !(0.0..=1.0).contains(&v) || v == 0.0 {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "{name} must be within (0.0, 1.0], got {v}"
+                )));
+            }
+        }
+        // M6: the rules hot-reload watcher defaults ON; a zero interval panics
+        // inside the spawned task and the watcher silently dies.
+        if self.rules_hot_reload && self.rules_reload_interval_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "scan.rules_reload_interval_secs must be > 0 when scan.rules_hot_reload is enabled"
+            )));
+        }
+        if self.suspect_threshold > self.block_threshold {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "scan.suspect_threshold ({}) must not exceed scan.block_threshold ({})",
+                self.suspect_threshold,
+                self.block_threshold
+            )));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "scan.max_body_bytes must be greater than 0"
             )));
         }
         Ok(())
@@ -1049,211 +1117,42 @@ impl Settings {
     }
 
     /// Reject configurations that would produce meaningless behavior.
+    /// Check the configuration.
+    ///
+    /// # Shape of this function
+    ///
+    /// This used to be 210 lines and held every section's rules inline. It is
+    /// now a delegation chain: each section owns its own `validate()`, which is
+    /// the shape `tls`, `async_tasks`, `reload` and the tenant policies already
+    /// used. A new config section now brings its own validation with it instead
+    /// of adding another block here, and each section's rules can be read where
+    /// the settings are defined rather than three hundred lines away.
+    ///
+    /// Every error message is byte-for-byte what it was, so nothing that matches
+    /// on them changes. `every_section_error_message_is_unchanged` pins each one.
+    ///
+    /// One deliberate consequence: the old function interleaved the scan and
+    /// server checks, so a configuration with **several** simultaneous faults
+    /// could report a different first error than it does now. Both are correct
+    /// rejections and the reported message is still one of the real faults; a
+    /// config with a single fault — the case every test and every operator hits
+    /// — reports exactly what it always did.
     fn validate(&self) -> Result<()> {
-        // M4: thresholds are probabilities — an out-of-range value compiles,
-        // validates, and then silently disarms the verdict (a block
-        // threshold above 1.0 can never be reached). Tenant policies
-        // already validated this; the global config did not.
-        for (name, v) in [
-            ("scan.suspect_threshold", self.scan.suspect_threshold),
-            ("scan.block_threshold", self.scan.block_threshold),
-            ("scan.ai_threshold", self.scan.ai_threshold),
-        ] {
-            if !(0.0..=1.0).contains(&v) || v == 0.0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "{name} must be within (0.0, 1.0], got {v}"
-                )));
-            }
-        }
-        // M6: both listeners binding the same address is a deployment
-        // mistake that used to surface as a background "ICAP server exited"
-        // log while the process kept serving HTTP only.
-        if self.server.http_addr == self.server.icap_addr {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "server.http_addr and server.icap_addr must differ (both are {})",
-                self.server.icap_addr
-            )));
-        }
-        // M6: the rules hot-reload watcher defaults ON; a zero interval
-        // panics inside the spawned task and the watcher silently dies.
-        if self.scan.rules_hot_reload && self.scan.rules_reload_interval_secs == 0 {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.rules_reload_interval_secs must be > 0 when scan.rules_hot_reload is enabled"
-            )));
-        }
-        if self.scan.suspect_threshold > self.scan.block_threshold {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.suspect_threshold ({}) must not exceed scan.block_threshold ({})",
-                self.scan.suspect_threshold,
-                self.scan.block_threshold
-            )));
-        }
-        if self.scan.max_body_bytes == 0 {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "scan.max_body_bytes must be greater than 0"
-            )));
-        }
-        if self.server.max_concurrency == 0 {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "server.max_concurrency must be greater than 0"
-            )));
-        }
-        // Inbound TLS. Only the checks that need no filesystem access live here;
-        // whether the certificate files actually exist is enforced at listener
-        // startup, where failing is fatal. See `server::tls::TlsConfig::validate`
-        // for why the existence check is deliberately not at load time.
+        self.server.validate()?;
+        self.scan.validate()?;
+        // Inbound TLS. Only the checks that need no filesystem access live in
+        // `TlsConfig::validate`; whether the certificate files actually exist
+        // is enforced at listener startup, where failing is fatal. See that
+        // function for why the existence check is deliberately not at load time.
         self.tls.validate()?;
         self.async_tasks.validate()?;
         self.reload.validate()?;
-        if self.siem.enabled && self.siem.addr.trim().is_empty() {
-            return Err(crate::Error::Other(anyhow::anyhow!(
-                "siem.addr must be set when siem.enabled is true"
-            )));
-        }
-        if self.slo.enabled {
-            if self.slo.window == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "slo.window must be greater than 0 when slo.enabled is true"
-                )));
-            }
-            for (name, rate) in [
-                ("max_error_rate", self.slo.max_error_rate),
-                ("max_block_rate", self.slo.max_block_rate),
-            ] {
-                if !(0.0..=1.0).contains(&rate) {
-                    return Err(crate::Error::Other(anyhow::anyhow!(
-                        "slo.{name} ({rate}) must be between 0.0 and 1.0"
-                    )));
-                }
-            }
-        }
-        if self.tenancy.enabled {
-            if self.tenancy.header.trim().is_empty() {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "tenancy.header must be set when tenancy.enabled is true"
-                )));
-            }
-            for (id, policy) in &self.tenancy.tenants {
-                policy.validate(id)?;
-            }
-        }
-        if self.rbac.enabled {
-            if self.rbac.allow_anonymous {
-                // Permitted, but worth surfacing: RBAC with anonymous access
-                // on means unidentified callers fall back to read-only.
-                tracing::warn!(
-                    "rbac.allow_anonymous is true; unauthenticated callers will be treated as read-only"
-                );
-            }
-            for entry in &self.rbac.keys {
-                if entry.key.is_empty() {
-                    return Err(crate::Error::Other(anyhow::anyhow!(
-                        "rbac.keys contains an entry with an empty key"
-                    )));
-                }
-            }
-        }
-        if self.rules_dist.enabled {
-            let rd = &self.rules_dist;
-            // Rule distribution is a detection-disablement channel (see
-            // AGENTS.md): enabled distribution without authenticity lets
-            // whoever can write the source replace the fleet's rules with
-            // ones that match nothing. A key is therefore mandatory.
-            if rd.signing_key.is_empty() {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "rules_dist.signing_key must be set when rules_dist.enabled is true \
-                     (unsigned rule distribution is a detection-disablement channel)"
-                )));
-            }
-            if rd.interval_secs == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "rules_dist.interval_secs must be greater than 0 when rules_dist.enabled is true"
-                )));
-            }
-            if rd.max_files == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "rules_dist.max_files must be greater than 0 when rules_dist.enabled is true"
-                )));
-            }
-            if rd.max_total_bytes == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "rules_dist.max_total_bytes must be greater than 0 when rules_dist.enabled is true"
-                )));
-            }
-            match rd.source {
-                crate::pipeline::rule_dist::RuleDistSource::Dir => {
-                    if rd.dir.as_os_str().is_empty() {
-                        return Err(crate::Error::Other(anyhow::anyhow!(
-                            "rules_dist.dir must be set when rules_dist.source = \"dir\""
-                        )));
-                    }
-                }
-                crate::pipeline::rule_dist::RuleDistSource::Http => {
-                    if !rd.url.starts_with("http://") && !rd.url.starts_with("https://") {
-                        return Err(crate::Error::Other(anyhow::anyhow!(
-                            "rules_dist.url must be an http(s) URL when rules_dist.source = \"http\""
-                        )));
-                    }
-                    // Rule distribution is a detection-disablement channel:
-                    // over plaintext HTTP anyone on the path can replace the
-                    // fleet's rules, so a signature is mandatory there.
-                    if rd.url.starts_with("http://") && !rd.require_signature {
-                        return Err(crate::Error::Other(anyhow::anyhow!(
-                            "rules_dist over plain http:// requires require_signature = true"
-                        )));
-                    }
-                }
-            }
-            if rd.require_signature && rd.signing_key.is_empty() {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "rules_dist.require_signature is true but rules_dist.signing_key is empty"
-                )));
-            }
-        }
-        if self.model_dist.enabled {
-            let md = &self.model_dist;
-            if md.interval_secs == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "model_dist.interval_secs must be greater than 0 when model_dist.enabled is true"
-                )));
-            }
-            if md.max_total_bytes == 0 {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "model_dist.max_total_bytes must be greater than 0 when model_dist.enabled is true"
-                )));
-            }
-            // A model without authenticity is a detection-disablement channel:
-            // whoever can write the source can ship a model that scores
-            // everything benign. Enabled distribution therefore requires a
-            // signing key, and unsigned bundles are refused by verify_bundle.
-            if md.signing_key.is_empty() {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "model_dist.signing_key must be set when model_dist.enabled is true \
-                     (unsigned model distribution would let the source replace every AI verdict)"
-                )));
-            }
-            if md.model_name.is_empty() || md.model_name.contains('/') {
-                return Err(crate::Error::Other(anyhow::anyhow!(
-                    "model_dist.model_name must be a plain file name"
-                )));
-            }
-            match md.source {
-                crate::pipeline::model_dist::ModelDistSource::Dir => {
-                    if md.dir.as_os_str().is_empty() {
-                        return Err(crate::Error::Other(anyhow::anyhow!(
-                            "model_dist.dir must be set when model_dist.source = \"dir\""
-                        )));
-                    }
-                }
-                crate::pipeline::model_dist::ModelDistSource::Http => {
-                    if !md.url.starts_with("http://") && !md.url.starts_with("https://") {
-                        return Err(crate::Error::Other(anyhow::anyhow!(
-                            "model_dist.url must be an http(s) URL when model_dist.source = \"http\""
-                        )));
-                    }
-                }
-            }
-        }
+        self.siem.validate()?;
+        self.slo.validate()?;
+        self.tenancy.validate()?;
+        self.rbac.validate()?;
+        self.rules_dist.validate()?;
+        self.model_dist.validate()?;
         Ok(())
     }
 
@@ -1435,6 +1334,162 @@ fn resolve_include_path(main_path: &Path, include: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every section's validation error message, pinned.
+    ///
+    /// `Settings::validate` used to hold all of these inline in one 210-line
+    /// function; it is now a delegation chain, and each section owns its own
+    /// rules. The refactor was supposed to change nothing observable, and this
+    /// test is what makes that checkable rather than asserted: each fault is
+    /// introduced on its own, and the exact message is compared.
+    ///
+    /// It also guards the future. A message that changes here is a message an
+    /// operator's runbook, a test elsewhere, or a support answer may depend on.
+    #[test]
+    fn every_section_error_message_is_unchanged() {
+        // (description, how to introduce exactly one fault, expected message)
+        type Fault = (&'static str, fn(&mut Settings), &'static str);
+        let faults: &[Fault] = &[
+            (
+                "threshold out of range",
+                |s| s.scan.block_threshold = 1.5,
+                "scan.block_threshold must be within (0.0, 1.0], got 1.5",
+            ),
+            (
+                "suspect above block",
+                |s| {
+                    s.scan.suspect_threshold = 0.9;
+                    s.scan.block_threshold = 0.5;
+                },
+                "scan.suspect_threshold (0.9) must not exceed scan.block_threshold (0.5)",
+            ),
+            (
+                "zero body limit",
+                |s| s.scan.max_body_bytes = 0,
+                "scan.max_body_bytes must be greater than 0",
+            ),
+            (
+                "listeners collide",
+                |s| {
+                    s.server.http_addr = "127.0.0.1:9000".into();
+                    s.server.icap_addr = "127.0.0.1:9000".into();
+                },
+                "server.http_addr and server.icap_addr must differ (both are 127.0.0.1:9000)",
+            ),
+            (
+                "zero concurrency",
+                |s| s.server.max_concurrency = 0,
+                "server.max_concurrency must be greater than 0",
+            ),
+            (
+                "siem without an address",
+                |s| {
+                    s.siem.enabled = true;
+                    s.siem.addr = "   ".into();
+                },
+                "siem.addr must be set when siem.enabled is true",
+            ),
+            (
+                "slo with a zero window",
+                |s| {
+                    s.slo.enabled = true;
+                    s.slo.window = 0;
+                },
+                "slo.window must be greater than 0 when slo.enabled is true",
+            ),
+            (
+                "slo rate out of range",
+                |s| {
+                    s.slo.enabled = true;
+                    s.slo.max_error_rate = 1.5;
+                },
+                "slo.max_error_rate (1.5) must be between 0.0 and 1.0",
+            ),
+            (
+                "tenancy without a header",
+                |s| {
+                    s.tenancy.enabled = true;
+                    s.tenancy.header = " ".into();
+                },
+                "tenancy.header must be set when tenancy.enabled is true",
+            ),
+            (
+                "rbac with an empty key",
+                |s| {
+                    s.rbac.enabled = true;
+                    s.rbac.keys = vec![crate::rbac::ApiKeyEntry {
+                        key: String::new(),
+                        role: crate::rbac::Role::Admin,
+                        tenant: None,
+                        note: String::new(),
+                    }];
+                },
+                "rbac.keys contains an entry with an empty key",
+            ),
+            (
+                "rule distribution without a signing key",
+                |s| {
+                    s.rules_dist.enabled = true;
+                    s.rules_dist.signing_key = String::new();
+                },
+                "rules_dist.signing_key must be set when rules_dist.enabled is true \
+                 (unsigned rule distribution is a detection-disablement channel)",
+            ),
+            (
+                "model distribution without a signing key",
+                |s| {
+                    s.model_dist.enabled = true;
+                    s.model_dist.signing_key = String::new();
+                },
+                "model_dist.signing_key must be set when model_dist.enabled is true \
+                 (unsigned model distribution would let the source replace every AI verdict)",
+            ),
+            (
+                "model name with a path separator",
+                |s| {
+                    // A signing key must be present too, or the earlier
+                    // signing_key check fires first and this row would be
+                    // pinning the wrong message.
+                    s.model_dist.enabled = true;
+                    s.model_dist.signing_key = "k".into();
+                    s.model_dist.model_name = "dir/model.onnx".into();
+                },
+                "model_dist.model_name must be a plain file name",
+            ),
+        ];
+
+        for (what, introduce, expected) in faults {
+            let mut s = Settings::default();
+            introduce(&mut s);
+            let err = match s.validate() {
+                Ok(()) => panic!("{what}: expected a validation error, got Ok"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(expected),
+                "{what}: message changed.\n  expected to contain: {expected}\n  got: {err}"
+            );
+        }
+    }
+
+    /// Positive: the defaults still validate, so the delegation chain reaches
+    /// every section and none of them rejects a default.
+    #[test]
+    fn defaults_still_validate_through_the_delegation_chain() {
+        let s = Settings::default();
+        s.server.validate().expect("server defaults");
+        s.scan.validate().expect("scan defaults");
+        s.tls.validate().expect("tls defaults");
+        s.async_tasks.validate().expect("async_tasks defaults");
+        s.reload.validate().expect("reload defaults");
+        s.siem.validate().expect("siem defaults");
+        s.slo.validate().expect("slo defaults");
+        s.tenancy.validate().expect("tenancy defaults");
+        s.rbac.validate().expect("rbac defaults");
+        s.rules_dist.validate().expect("rules_dist defaults");
+        s.model_dist.validate().expect("model_dist defaults");
+        s.validate().expect("and the whole configuration together");
+    }
 
     #[test]
     fn defaults_are_valid() {

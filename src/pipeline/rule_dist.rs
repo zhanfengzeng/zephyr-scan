@@ -180,6 +180,70 @@ pub struct Manifest {
     pub hmac_sha256: Option<String>,
 }
 
+impl RuleDistConfig {
+    /// Check the rule distribution settings.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged. Rule distribution
+    /// is a detection-disablement channel (see AGENTS.md): enabled distribution
+    /// without authenticity lets whoever can write the source replace the
+    /// fleet's rules with ones that match nothing, so a key is mandatory.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.signing_key.is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "rules_dist.signing_key must be set when rules_dist.enabled is true \
+                 (unsigned rule distribution is a detection-disablement channel)"
+            )));
+        }
+        if self.interval_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "rules_dist.interval_secs must be greater than 0 when rules_dist.enabled is true"
+            )));
+        }
+        if self.max_files == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "rules_dist.max_files must be greater than 0 when rules_dist.enabled is true"
+            )));
+        }
+        if self.max_total_bytes == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "rules_dist.max_total_bytes must be greater than 0 when rules_dist.enabled is true"
+            )));
+        }
+        match self.source {
+            RuleDistSource::Dir => {
+                if self.dir.as_os_str().is_empty() {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "rules_dist.dir must be set when rules_dist.source = \"dir\""
+                    )));
+                }
+            }
+            RuleDistSource::Http => {
+                if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "rules_dist.url must be an http(s) URL when rules_dist.source = \"http\""
+                    )));
+                }
+                // Over plaintext HTTP anyone on the path can replace the
+                // fleet's rules, so a signature is mandatory there.
+                if self.url.starts_with("http://") && !self.require_signature {
+                    return Err(crate::Error::Other(anyhow::anyhow!(
+                        "rules_dist over plain http:// requires require_signature = true"
+                    )));
+                }
+            }
+        }
+        if self.require_signature && self.signing_key.is_empty() {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "rules_dist.require_signature is true but rules_dist.signing_key is empty"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Manifest {
     /// The exact bytes covered by the signature.
     ///

@@ -269,7 +269,7 @@ command against a locally running engine.
 | False positives, default stack | **0.00%** (0/900) | as above | as above |
 | 10 MB XML scan latency | **143.2 ms** p50 (144.5 ms p99) | full detector stack, no cache, release build | `python3 scripts/benchmark.py --gate` |
 | Throughput | **2,306 req/s** at 100 concurrent | as above | as above |
-| Unit + integration tests | **973 passing / 0 failed** | `--all-features` | `cargo test` |
+| Unit + integration tests | **1005 passing / 0 failed** | `--all-features` | `cargo test` |
 | Line coverage floor | **75% enforced** (77.07% measured at `886be7d`, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these
@@ -313,11 +313,30 @@ security-relevant ones additionally in [SECURITY.md](SECURITY.md).
 
 ## 📚 Signatures
 
-Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — 3,261 YARA files (35,792 compiled rules) and 173,431 IOC entries across 11 community mirrors (as of 2026-12-28, signatures `9786585`). See that repo's README for current counts.
+Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — **775 YARA files (14,437 declared rules, 13,736 compiling under yara-x 1.25)** and **32,449 IOC digests**. Counts below were measured on this checkout on 2026-12-28; that repo's README carries the current figures and the provenance of every entry.
+
+| Corpus | Count | Loaded by default |
+|---|---:|---|
+| Curated YARA rules (`yara/documents`, `yara/binary`) | 16 | ✅ yes — can block |
+| Imported third-party YARA rules (`yara/imported`) | 14,421 | ❌ no — `rules_imported_enabled = true`, observe mode |
+| IOC hash digests (MD5 / SHA-1 / SHA-256) | 29,639 / 964 / 1,846 = 32,449 | ✅ yes |
+
+The imported tier is **opt-in and observe-mode by default**: a community rule's
+`severity = "critical"` is capped to `warn` and cannot drive a block verdict on its own.
+Measured cost of enabling it: **15.8 s** to compile the whole library in a release build,
+with zero false positives across 816 benign samples (745 Windows binaries and DLLs plus
+documents, scripts and libraries). Raise `rules_scan_timeout_ms` to `2000` when the
+library is enabled.
 
 ```toml
 [scan]
 rules_dir = "./zephyr-scan-signatures/yara"
+ioc_dir   = "./zephyr-scan-signatures/hashes"
+
+# Opt in to the third-party rule library (off by default):
+rules_imported_enabled = true
+imported_rules_observe  = true   # keep on unless you have audited every rule
+rules_scan_timeout_ms   = 2000
 ```
 
 Rules hot-reload automatically when files change. Community rules can be imported with `scripts/import_rules.py`.

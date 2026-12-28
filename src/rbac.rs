@@ -165,6 +165,33 @@ pub enum Authenticated<'a> {
     Denied,
 }
 
+impl RbacConfig {
+    /// Check the key list.
+    ///
+    /// Moved out of `Settings::validate`; messages unchanged. The
+    /// anonymous-access warning stays a warning rather than an error: it is
+    /// permitted, but it means unidentified callers fall back to read-only, and
+    /// that is worth surfacing at every load.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.allow_anonymous {
+            tracing::warn!(
+                "rbac.allow_anonymous is true; unauthenticated callers will be treated as read-only"
+            );
+        }
+        for entry in &self.keys {
+            if entry.key.is_empty() {
+                return Err(crate::Error::Other(anyhow::anyhow!(
+                    "rbac.keys contains an entry with an empty key"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Authenticate a presented bearer token against the configured keys.
 ///
 /// Comparison is constant time. Every registered key is compared — the loop
