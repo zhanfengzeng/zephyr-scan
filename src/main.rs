@@ -267,7 +267,61 @@ async fn main() -> Result<()> {
         );
     }
 
-    let state = AppState::new(settings.clone(), cache);
+    let mut state = AppState::new(settings.clone(), cache);
+
+    // Asynchronous task state. The default is a process-local map, which is
+    // correct for one instance and wrong behind a load balancer with more than
+    // one replica — there the submit lands on one replica and the poll on
+    // another, which answers 404 with nothing in the logs. `async_tasks.store =
+    // "redis"` makes task ids valid cluster-wide and across a restart.
+    //
+    // A configured Redis that cannot be reached is FATAL, not a fallback to
+    // per-process state. An operator who asked for a shared task store and
+    // silently got a local one is in exactly the broken multi-replica state
+    // this exists to fix, with nothing to tell them so. The connect is bounded
+    // in time, so this fails in seconds rather than hanging.
+    {
+        let key_prefix = settings
+            .async_tasks
+            .resolved_key_prefix(&settings.cache.key_prefix);
+        match zephyr_scan::server::task_store::build_redis_backend(
+            settings.async_tasks.store,
+            &settings.cache.redis.url,
+            &key_prefix,
+            settings.async_tasks.retention(),
+        )
+        .await
+        {
+            Ok(backend) => {
+                let store = zephyr_scan::server::tasks::TaskStore::with_backend(
+                    settings.async_tasks.retention(),
+                    backend,
+                );
+                tracing::info!(
+                    store = store.backend_name(),
+                    shared = store.is_shared(),
+                    retention_secs = settings.async_tasks.retention_secs,
+                    "async scan task store configured"
+                );
+                if !store.is_shared() {
+                    tracing::info!(
+                        "task state is process-local: task ids do not survive a restart and                          will 404 if more than one replica sits behind a load balancer. Set                          async_tasks.store = \"redis\" to share it."
+                    );
+                }
+                state = state.with_task_store(store);
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    url = %settings.cache.redis.url,
+                    "async_tasks.store is \"redis\" but the task store could not be reached;                      refusing to start rather than silently using process-local state"
+                );
+                return Err(zephyr_scan::Error::Other(anyhow::anyhow!(
+                    "async_tasks.store is \"redis\" but the task store could not be reached: {err}"
+                )));
+            }
+        }
+    }
 
     // Config hot-reload. The task owns the current configuration and swaps it
     // into `AppState` atomically, so a request never sees a half-updated

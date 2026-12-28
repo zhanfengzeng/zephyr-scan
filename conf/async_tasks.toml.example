@@ -43,3 +43,105 @@ callback_allow_hosts = []
 #            the receiver can authenticate them. Keep out of committed
 #            configs; inject via environment or a secret manager.
 callback_hmac_key = ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Where task STATE is stored
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  If more than one ZephyrScan replica sits behind a load balancer, the default
+#  is BROKEN. Set store = "redis".
+#
+# Here is the failure, because it does not look like a configuration problem
+# when you hit it:
+#
+#   POST /api/v1/scan/async   -> lands on replica A, returns a task id
+#   GET  /api/v1/scan/async/X -> load-balanced to replica B
+#
+# Replica B has never heard of task X, so it answers 404. The payload WAS
+# accepted. The scan DID run. The verdict WAS computed. The caller just cannot
+# ever fetch it, and roughly (n-1)/n of their polls fail for n replicas behind a
+# balancer. Nothing appears in the logs, because from replica B's point of view
+# the id genuinely is unknown. It presents to callers as "the scan disappeared"
+# and to operators as a client bug.
+#
+# The second failure mode is simpler: any restart loses every in-flight task, so
+# a caller who submitted a large scan and polls for it gets 404 after a rolling
+# deploy.
+#
+# store = "redis" fixes both. Task ids become valid on every replica and survive
+# a restart. Tenancy is preserved — the submitting tenant is part of the stored
+# record, so one tenant still cannot read another's task.
+
+# Where task state is kept
+#   Type:    String — "memory" | "redis"
+#   Default: "memory"
+#   Values:
+#     "memory"  A map inside this process. Fast, no dependencies, correct for a
+#               SINGLE instance. Lost on restart, and wrong behind a load
+#               balancer with more than one replica.
+#     "redis"   Shared by every replica, survives a restart. Reuses the
+#               connection in [cache.redis] — see conf/cache.toml.example — so
+#               there is one Redis configuration in your deployment rather than
+#               two that can disagree. Independent of cache.enabled, so you can
+#               share task state while keeping the verdict cache off.
+#   Note:    If store = "redis" and Redis cannot be reached, the process
+#            REFUSES TO START — within about 8 seconds, with an error naming the
+#            URL. It does not fall back to process-local state: that would leave
+#            you in precisely the broken multi-replica state this setting exists
+#            to fix, with nothing to tell you so.
+#   Note:    The in-process map is kept even with "redis", as a local
+#            read-through cache. A task this replica accepted can still be
+#            polled here if Redis is briefly unavailable.
+store = "memory"
+
+# How long a finished task is kept
+#   Type:    Integer (seconds)
+#   Default: 300
+#   Range:   1 ~ 604800 (7 days); 0 is rejected at startup
+#   Meaning: How long a caller has to poll for a completed result. With
+#            store = "redis" this becomes the key TTL, so finished tasks
+#            disappear on their own instead of accumulating in Redis until
+#            someone notices the memory.
+#   Note:    0 is rejected because a task that expires the instant it finishes
+#            is indistinguishable from one that was lost.
+#   Note:    Task records contain the VERDICT for a payload, never the payload
+#            itself. Retaining them for months is rarely intended, which is why
+#            more than 7 days is refused.
+retention_secs = 300
+
+# Key prefix for task records
+#   Type:    String
+#   Default: "" (derives from cache.key_prefix, giving "<prefix>:task:<id>")
+#   Note:    Set this when several deployments share one Redis and you want
+#            their task records separated explicitly. Records are already
+#            namespaced as "<prefix>:task:...", so they cannot collide with
+#            scan-result cache entries in the same instance.
+key_prefix = ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Confirming it is working
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# The startup log says which store is in use, and says plainly when it is the
+# process-local one:
+#
+#   {"level":"INFO","message":"async scan task store configured",
+#    "store":"redis","shared":true,"retention_secs":300}
+#
+#   {"level":"INFO","message":"task state is process-local: task ids do not
+#    survive a restart and will 404 if more than one replica sits behind a load
+#    balancer. Set async_tasks.store = \"redis\" to share it."}
+#
+# And /api/v1/status reports it, so you can check a running deployment without
+# reading its config:
+#
+#   curl -s localhost:8080/api/v1/status | jq '{task_store, task_store_shared,
+#     task_store_write_errors, task_store_read_errors, task_retention_secs}'
+#
+# task_store_write_errors and task_store_read_errors are worth alerting on. A
+# lost cache write costs one re-scan; a lost TASK write means a caller who was
+# told `202 Accepted` will poll an id nothing knows about. They are counted
+# separately from the cache counters for that reason, and exposed as
+# zephyrscan_task_store_errors_total on /metrics.

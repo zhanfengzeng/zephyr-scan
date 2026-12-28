@@ -112,6 +112,11 @@ const ENUM_KEYS: &[&str] = &[
     "format",
     "output",
     "backend_type",
+    // `async_tasks.store` is `memory` or `redis`. Like the rest of this list it
+    // cannot take a sentinel string — but an unrecognised value is a hard load
+    // error rather than a silently ignored key, which is the failure mode this
+    // file exists to catch.
+    "store",
 ];
 
 fn is_enum_key(key: &str) -> bool {

@@ -104,6 +104,7 @@ failed to mount cannot quietly revert a section to built-in defaults — which f
 | `tls.enabled` | `true` whenever the API is reachable beyond loopback | API keys and verdicts cross the wire in the clear otherwise, and anyone on the path can rewrite a `Block` into an `Allow` |
 | `tls.client_ca_path` | set it if you can issue client certificates | mTLS authenticates at the transport layer — stronger than a bearer token, nothing on the wire to replay |
 | `reload.enabled` | `false` unless you specifically need live policy edits | Enabling it lets whoever writes the config file change detection policy at runtime, ACLs and RBAC included |
+| `async_tasks.store` | `redis` whenever more than one replica runs behind a load balancer | With `memory`, async task ids are only valid on the replica that issued them, so most polls return 404 for tasks that exist |
 
 ### Enabling TLS and mutual TLS
 
@@ -155,6 +156,44 @@ Two things to plan for:
 * **ICAP stays plaintext.** Terminate TLS for ICAP in a sidecar, or keep that
   listener on a trusted segment. The process warns about this at startup when
   `tls.enabled = true`.
+
+### Async scan task state in a cluster
+
+**If you run more than one replica behind a load balancer, this is not
+optional.**
+
+```toml
+# conf/async_tasks.toml
+[async_tasks]
+store = "redis"
+```
+
+With the default (`memory`), `POST /api/v1/scan/async` lands on one replica and
+the follow-up `GET /api/v1/scan/async/{id}` lands on another, which has never
+heard of the id and answers `404`. The scan ran and the verdict exists — the
+caller just cannot retrieve it. Roughly `(n-1)/n` of polls fail, and nothing
+appears in the logs, because from the serving replica's point of view the id
+really is unknown.
+
+Any restart also loses every in-flight task with the default store, so a rolling
+deploy returns `404` to anyone polling.
+
+Setting `store = "redis"` makes task ids valid cluster-wide and across restarts.
+The connection is taken from `[cache.redis]`, and is independent of
+`cache.enabled`. Tenancy is preserved — the submitting tenant is part of the
+stored record.
+
+**It fails closed, and quickly:** a Redis that cannot be reached stops the
+process from starting within about 8 seconds, with an error naming the URL,
+rather than silently using process-local state.
+
+Confirm what a running deployment is actually doing:
+
+```bash
+curl -s localhost:8080/api/v1/status | jq '{task_store, task_store_shared}'
+```
+
+`task_store_shared: false` means you are still on the process-local store.
 
 ### Live configuration reload
 

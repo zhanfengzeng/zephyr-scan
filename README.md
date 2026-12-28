@@ -42,6 +42,7 @@ ZephyrScan is a modern alternative, built for the gateway from the ground up:
 - **🔄 Clean rolling upgrades** — separate readiness probe, drain delay and a grace cap, so a deploy does not drop in-flight scans
 - **🚢 Fleet-wide rule distribution** — signed, digest-verified rule bundles with replay protection, installed atomically; a bundle that fails any check is refused and the running rules stay untouched
 - **🔐 TLS and mutual TLS** — HTTPS on the API with optional client certificates, so the key that can rewrite your rules does not travel in the clear
+- **🧵 Cluster-safe async tasks** — task ids valid on every replica and across a restart, via Redis; process-local by default and reported honestly as such in `/api/v1/status`
 - **♻️ Live policy reload** — change thresholds, ACLs, RBAC keys and tenant policy without a restart, on SIGHUP or file change; a config that fails to parse or validate is refused and the running one is kept
 - **🔎 Transparent verdicts** — every scan carries an `explain` section: the evidence that drove the score with fusion weights, what the exception list pardoned, which layers ran without a hit; `GET /api/v1/capabilities` declares what the engine can and cannot judge, derived from the live configuration
 - **🧭 String IOCs** — besides payload-hash blocklists, match URLs, domains and IPs from the indicator corpus against extracted document text (word-boundary matching, no substring false positives)

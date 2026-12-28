@@ -294,6 +294,58 @@ policy generation changes — a config reload or rule hot-update invalidates
 cached verdicts immediately rather than at TTL) and reuses a cached report
 when present.
 
+### Where task state is stored
+
+The id returned by `POST /api/v1/scan/async` is only useful if the follow-up
+`GET` can find it. That depends on `[async_tasks] store`:
+
+```toml
+[async_tasks]
+store = "redis"          # "memory" (default) | "redis"
+retention_secs = 300
+```
+
+**The default is process-local, and that has consequences:**
+
+| Deployment | Behaviour with `store = "memory"` |
+|---|---|
+| One instance | Correct |
+| Behind a load balancer, n replicas | **~`(n-1)/n` of polls return `404`** |
+| Any restart or rolling deploy | Every in-flight task is lost → `404` |
+
+The load-balancer case is the damaging one, because it is **silent**. The submit
+lands on replica A, the poll lands on replica B, and replica B has genuinely
+never heard of that id. The payload was accepted, the scan ran, the verdict was
+computed — and the caller can never retrieve it. Nothing is logged, because from
+the serving replica's point of view the id really is unknown. It reads to
+callers as "the scan disappeared" and to operators as a client bug.
+
+Set `store = "redis"` to fix both. Task ids then work on every replica and
+survive a restart. The connection comes from `[cache.redis]`, and is independent
+of `cache.enabled`.
+
+It **fails closed**: if `store = "redis"` and Redis cannot be reached, the
+process exits within about 8 seconds with an error naming the URL, rather than
+falling back to process-local state. The in-process map is kept even with Redis,
+as a local read-through cache, so a task this replica accepted can still be
+polled here if Redis is briefly unavailable. Tenancy is preserved across
+replicas — the submitting tenant is part of the stored record.
+
+Check what a running deployment is actually doing:
+
+```bash
+curl -s localhost:8080/api/v1/status | jq '{task_store, task_store_shared}'
+```
+
+`task_store_shared: false` means you are still on the process-local store. The
+startup log says the same thing in plain language.
+
+`task_store_write_errors` and `task_store_read_errors` are worth alerting on, and
+are counted **separately from the cache counters on purpose**: a lost cache write
+costs one re-scan, whereas a lost task write means a caller who was told `202
+Accepted` will poll an id nothing knows about. Exposed as
+`zephyrscan_task_store_errors_total` on `/metrics`.
+
 ### `GET /api/v1/scan/async/{id}``
 
 Query an asynchronous task. **A task answers only to the tenant that

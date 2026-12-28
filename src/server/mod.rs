@@ -9,6 +9,7 @@ pub mod icap;
 pub mod ops;
 pub mod quarantine;
 pub mod ratelimit;
+pub mod task_store;
 pub mod tasks;
 pub mod tls;
 
@@ -62,12 +63,25 @@ pub struct ScanContext<'a> {
 
 impl AppState {
     pub fn new(settings: Settings, cache: CacheManager) -> Self {
+        let retention = settings.async_tasks.retention();
         Self {
             settings: Arc::new(std::sync::RwLock::new(Arc::new(settings))),
             cache: Arc::new(cache),
             report_store: None,
-            task_store: tasks::TaskStore::new(std::time::Duration::from_secs(300)),
+            task_store: tasks::TaskStore::new(retention),
         }
+    }
+
+    /// Replace the task store, so a shared backend can be attached after
+    /// construction.
+    ///
+    /// Separate from `new` because building the Redis-backed store is `async`
+    /// and can fail, while `AppState::new` is synchronous and infallible — and
+    /// because tests construct an `AppState` constantly without any interest in
+    /// task storage.
+    pub fn with_task_store(mut self, store: tasks::TaskStore) -> Self {
+        self.task_store = store;
+        self
     }
 
     /// The current configuration.

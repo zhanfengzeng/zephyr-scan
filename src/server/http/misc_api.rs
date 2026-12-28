@@ -148,5 +148,16 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         "alerts_url_configured": !alerts.url.is_empty(),
         "config_reloads_applied": reloads_applied,
         "config_reloads_rejected": reloads_rejected,
+        // Where async task state lives. `shared: false` means task ids are only
+        // valid in THIS process — correct for a single instance, and the thing
+        // that silently breaks behind a load balancer with more than one
+        // replica, where a poll lands on a replica that never issued the id and
+        // answers 404 for a task that exists. Reported so an operator can check
+        // a running deployment rather than infer it.
+        "task_store": state.task_store.backend_name(),
+        "task_store_shared": state.task_store.is_shared(),
+        "task_store_write_errors": state.task_store.stats().0,
+        "task_store_read_errors": state.task_store.stats().1,
+        "task_retention_secs": settings.async_tasks.retention_secs,
     }))
 }

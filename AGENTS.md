@@ -46,6 +46,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | ACL | `src/acl.rs` | IP filtering + API key authentication, constant-time key compare |
 | Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; refuses to start rather than serve plaintext |
 | Config Reload | `src/config/reload.rs` | Live policy reload on SIGHUP or file change; refuses a bad config and keeps the running one |
+| Task Storage | `src/server/task_store.rs` | Async scan task state — process-local by default, or Redis shared across replicas |
 | RBAC | `src/rbac.rs` | Role-based permissions per API key |
 | Tenancy | `src/tenant.rs` | Per-tenant policy isolation |
 | Config | `src/config/mod.rs` | Layered TOML + env vars |
@@ -62,6 +63,7 @@ Rule distribution is a **detection-disablement channel**: whoever can write to t
 4. **Resource limits** — `max_body_bytes`, `MAX_NODES = 200_000`, `MAX_DEPTH = 128`.
 5. **Transport security fails closed** — with `tls.enabled = true`, an unloadable certificate stops the process from starting. Never add a plaintext fallback.
 6. **Config reload never half-applies** — a file that fails to load or validate is refused and the running configuration is kept. Listener, TLS, logging and cache-connection settings are never swapped at runtime.
+7. **Shared state fails closed** — `async_tasks.store = "redis"` with an unreachable Redis stops the process rather than silently falling back to process-local task state, and the connect is bounded so it fails in seconds rather than hanging.
 
 ## Development Commands
 

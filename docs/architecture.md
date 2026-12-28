@@ -47,6 +47,7 @@ ZephyrScan is a content security scanning engine for structured documents — su
 | HTTP API | `src/server/http.rs` | Scan endpoint, health check, status query |
 | Transport Security | `src/server/tls.rs` | Inbound TLS / mTLS on the HTTP listener; fails closed at startup |
 | Config Reload | `src/config/reload.rs` | Live policy reload on SIGHUP or file change; refuses a bad config, never half-applies |
+| Task Storage | `src/server/task_store.rs` | Async scan task state: process-local by default, or Redis shared across replicas |
 | Pipeline | `src/pipeline/mod.rs` | Stage orchestration, `ScanRequest`/`ScanReport` |
 | Precheck | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards |
 | Format Detection | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
@@ -967,6 +968,90 @@ A certificate that is valid but signed by a CA outside the bundle is also refuse
 - **No certificate hot reload.** Rotation needs a restart. A partial reload — new connections get the new cert, existing ones keep the old — invites believing a rotation completed when it did not.
 - **No revocation checking.** Chain verification and validity periods are enforced; OCSP/CRL are not.
 - **Handshakes are bounded** by `handshake_timeout_ms`, so a peer that opens a socket and never sends a `ClientHello` cannot hold a connection slot.
+
+## Async Task Storage
+
+`POST /api/v1/scan/async` accepts a payload and returns a task id; the caller
+polls `GET /api/v1/scan/async/{id}`. The registry backing this was a `HashMap`
+inside the process, which is correct for one instance and wrong for everything
+else.
+
+```
+POST /scan/async ──> replica A ──> local map ──┐
+                                               ├──> backend (Redis, optional)
+GET  /scan/async/{id} ──> replica B ──> local map (miss) ──> backend ──> found
+```
+
+### The two failure modes it removes
+
+| | Process-local store | With `store = "redis"` |
+|---|---|---|
+| Poll served by another replica | `404` for a task that exists | Found |
+| Process restart / rolling deploy | Every in-flight task lost | Survives |
+
+The first is the damaging one, because it is **silent**. Replica B has genuinely
+never seen the id, so there is nothing to log — no error, no warning. Under a
+load balancer with `n` backends roughly `(n-1)/n` of polls fail, the payload was
+accepted, the scan ran, the verdict was computed, and the caller cannot retrieve
+it. It reads as a client bug.
+
+### Task state is not a cache
+
+This distinction drives the design, and it is worth stating because the obvious
+implementation is to reuse the cache layer:
+
+| | Scan-result cache | Task state |
+|---|---|---|
+| On a miss | Re-scan; correct, just slower | A caller is told `404` for work that was done |
+| On a failed write | Log and swallow | `ERROR`, counted, alerted on |
+| Expiry | Any policy is fine | Must outlast a caller's polling |
+
+So: writes are not fire-and-forget; a failed read is reported as an
+**infrastructure error** rather than as "not found" (a Redis outage surfacing as
+a wave of 404s gets diagnosed as a client bug); and the TTL is set on the stored
+value rather than enforced by each reader sweeping, because the replica that
+would sweep may never receive the request.
+
+The counters are separate from the cache counters for the same reason, and
+exposed as `zephyrscan_task_store_errors_total`.
+
+### Tenancy survives the trip
+
+The task record carries the submitting tenant, and `get_for_tenant` re-checks it
+on every read — on every replica. Moving the state into Redis does not weaken
+the isolation property the registry already had: one tenant's task cannot be
+read by another, whatever replica answers.
+
+### Still local-first
+
+The in-process map is kept even with an external backend, and acts as a
+read-through cache. A task this replica accepted can be polled here if Redis is
+briefly unavailable, and a single-instance deployment pays no network round-trip.
+`is_shared()` exists so `/api/v1/status` can tell an operator which of the two
+configurations they actually have, rather than leaving them to infer it.
+
+### Failure to reach a configured store is fatal — and bounded
+
+`async_tasks.store = "redis"` with an unreachable Redis stops the process.
+Falling back to process-local state would restore precisely the broken
+multi-replica behaviour the setting was set to fix, and would do so invisibly.
+
+That guarantee is only worth anything if the refusal actually happens, so the
+connect is wrapped in an explicit `tokio::time::timeout`. Relying on the redis
+crate's own timeout is not safe: in 0.27 `set_connection_timeout` was stored and
+never applied to the TCP connect, and an unreachable Redis hung startup instead
+of returning an error. Startup now fails in about 8 seconds with a message
+naming the URL. The crate's settings are still passed in, so a version that
+honours them makes this faster rather than slower.
+
+### Ids are validated at the boundary
+
+The id comes from a URL path and is concatenated into a store key, so
+`is_valid_task_id` restricts it to `[A-Za-z0-9_-]{1,128}`. Redis keys are opaque
+strings — there is no filesystem traversal in the literal sense — but an
+unvalidated id still lets a crafted request reach keys this component has no
+business touching, and lets one caller deliberately collide with another's
+record. A malformed id is `404`, never an error, and never reaches the backend.
 
 ## Live Configuration Reload
 

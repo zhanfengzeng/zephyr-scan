@@ -133,12 +133,24 @@ pub enum BatchOutcome {
     Error(String),
 }
 
-/// Process-local task registry.
+/// Asynchronous task registry.
+///
+/// Holds the in-process map, and optionally an external backend shared between
+/// replicas. Every method works against both: writes go to the map first — so
+/// this replica can always answer for tasks it accepted — and then to the
+/// backend; reads consult the map and fall back to the backend.
 #[derive(Clone)]
 pub struct TaskStore {
     inner: Arc<RwLock<HashMap<String, StoredTask>>>,
     /// How long finished tasks are retained before eviction.
     retention: Duration,
+    /// Shared backend, when configured. `None` means this process is the only
+    /// holder of task state — correct for a single instance, and the reason
+    /// [`TaskStore::is_shared`] exists so an operator can see which they have.
+    backend: Option<Arc<dyn crate::server::task_store::TaskBackend>>,
+    /// Write/read failures, so a broken external store is visible rather than
+    /// showing up as mysterious 404s.
+    stats: Arc<crate::server::task_store::TaskStoreStats>,
 }
 
 struct StoredTask {
@@ -146,17 +158,74 @@ struct StoredTask {
     created: Instant,
 }
 
-/// Maximum number of tasks retained; the oldest are evicted past this.
+/// Maximum number of tasks retained in memory; the oldest are evicted past this.
+///
+/// Only bounds the local map. With a shared backend the bound is the Redis key
+/// TTL, which is the right place for it — the replica that would evict may
+/// never receive the request.
 const MAX_TASKS: usize = 10_000;
 
 /// Maximum number of items accepted in a single batch scan request.
 pub const MAX_BATCH_ITEMS: usize = 100;
 
 impl TaskStore {
+    /// A process-local store. No external dependencies.
     pub fn new(retention: Duration) -> Self {
+        Self::with_backend(retention, None)
+    }
+
+    /// A store that also writes through to `backend`.
+    pub fn with_backend(
+        retention: Duration,
+        backend: Option<Arc<dyn crate::server::task_store::TaskBackend>>,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             retention,
+            backend,
+            stats: Arc::new(crate::server::task_store::TaskStoreStats::default()),
+        }
+    }
+
+    /// Which backend is in use, for logs and `/api/v1/status`.
+    pub fn backend_name(&self) -> &str {
+        match &self.backend {
+            Some(b) => b.name(),
+            None => "memory",
+        }
+    }
+
+    /// True when task state is shared between replicas and survives a restart.
+    pub fn is_shared(&self) -> bool {
+        self.backend
+            .as_ref()
+            .map(|b| b.is_shared())
+            .unwrap_or(false)
+    }
+
+    /// `(write_errors, read_errors, evicted)`.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        self.stats.snapshot()
+    }
+
+    /// Write through to the external backend, if there is one.
+    ///
+    /// A failure here is logged at ERROR and counted, **not** swallowed the way
+    /// a cache write failure is. The difference matters: a lost cache write
+    /// costs one re-scan, while a lost task write means a caller who was told
+    /// `202 Accepted` will poll an id nothing knows about.
+    async fn write_through(&self, task: &Task) {
+        let Some(backend) = &self.backend else { return };
+        if let Err(err) = backend.put(task).await {
+            self.stats.record_write_error();
+            crate::util::metrics::global().record_task_store_error();
+            tracing::error!(
+                error = %err,
+                task_id = %task.id,
+                backend = backend.name(),
+                "failed to persist task state; a caller polling this id may get 404 \
+                 (the scan itself is unaffected)"
+            );
         }
     }
 
@@ -174,24 +243,29 @@ impl TaskStore {
         // Amortised retention sweep (P1-8) — see sweep_expired.
         self.sweep_expired().await;
 
-        let mut guard = self.inner.write().await;
-        // Evict the oldest if we are over the cap.
-        if guard.len() >= MAX_TASKS {
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, t)| t.created)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest);
+        {
+            let mut guard = self.inner.write().await;
+            // Evict the oldest if we are over the cap. Only relevant for the
+            // in-memory map; a shared store relies on the key TTL.
+            if guard.len() >= MAX_TASKS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, t)| t.created)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                    self.stats.record_eviction();
+                }
             }
+            guard.insert(
+                id,
+                StoredTask {
+                    task: task.clone(),
+                    created: Instant::now(),
+                },
+            );
         }
-        guard.insert(
-            id,
-            StoredTask {
-                task: task.clone(),
-                created: Instant::now(),
-            },
-        );
+        self.write_through(&task).await;
         task
     }
 
@@ -220,11 +294,51 @@ impl TaskStore {
         .await;
     }
 
+    /// Apply a change to a task and persist it.
+    ///
+    /// The closure runs exactly once, wherever the record is found. `FnOnce`
+    /// cannot be used in two branches of a `match` — the compiler is right that
+    /// it would be consumed twice — so the record is located first and the
+    /// change applied once afterwards.
     async fn update(&self, id: &str, f: impl FnOnce(&mut Task)) {
-        let mut guard = self.inner.write().await;
-        if let Some(stored) = guard.get_mut(id) {
-            f(&mut stored.task);
+        let found = {
+            let guard = self.inner.read().await;
+            guard.get(id).map(|stored| stored.task.clone())
+        };
+        // Not in this replica's map. With a shared backend the task is
+        // perfectly real — it was submitted elsewhere, or the map was rebuilt —
+        // so it is read back rather than the update being dropped, which would
+        // leave a caller polling a task stuck at `running` forever.
+        let found = match found {
+            Some(task) => Some(task),
+            None if self.backend.is_some() => self.get(id).await,
+            None => None,
+        };
+
+        let Some(mut task) = found else {
+            tracing::warn!(
+                task_id = %id,
+                "task state was lost before it could be updated; the result cannot be \
+                 reported to the caller"
+            );
+            return;
+        };
+
+        f(&mut task);
+
+        // Keep the local map in step, so this replica answers correctly for its
+        // own tasks even if the external store is briefly unavailable.
+        {
+            let mut guard = self.inner.write().await;
+            guard.insert(
+                task.id.clone(),
+                StoredTask {
+                    task: task.clone(),
+                    created: Instant::now(),
+                },
+            );
         }
+        self.write_through(&task).await;
     }
 
     /// Look up a task by id. Returns `None` if unknown or expired.
@@ -235,13 +349,56 @@ impl TaskStore {
     /// against the background `complete`/`fail` writes on the same lock.
     /// Retention is still enforced — expired entries are filtered here and
     /// swept in bulk by [`TaskStore::sweep_expired`] on the register path.
+    ///
+    /// The local map is consulted first and the shared backend second. An id
+    /// that could never have been issued is rejected before it is used to build
+    /// a backend key.
     pub async fn get(&self, id: &str) -> Option<Task> {
-        let guard = self.inner.read().await;
-        let retention = self.retention;
-        guard
-            .get(id)
-            .filter(|t| !(t.task.finished_at.is_some() && t.created.elapsed() > retention))
-            .map(|t| t.task.clone())
+        if !crate::server::task_store::is_valid_task_id(id) {
+            return None;
+        }
+
+        {
+            let guard = self.inner.read().await;
+            let retention = self.retention;
+            if let Some(stored) = guard.get(id) {
+                if stored.task.finished_at.is_none() || stored.created.elapsed() <= retention {
+                    return Some(stored.task.clone());
+                }
+            }
+        }
+
+        let backend = self.backend.as_ref()?;
+        match backend.get(id).await {
+            Ok(Some(task)) => {
+                // Cache it locally so a caller polling repeatedly does not pay a
+                // network round-trip every time. `created` is reset to now,
+                // which only affects local eviction — the backend's TTL is the
+                // authoritative expiry.
+                let mut guard = self.inner.write().await;
+                guard.insert(
+                    task.id.clone(),
+                    StoredTask {
+                        task: task.clone(),
+                        created: Instant::now(),
+                    },
+                );
+                Some(task)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                self.stats.record_read_error();
+                crate::util::metrics::global().record_task_store_error();
+                tracing::error!(
+                    error = %err,
+                    task_id = %id,
+                    backend = backend.name(),
+                    "task store lookup failed; this is an infrastructure error, not a \
+                     missing task"
+                );
+                None
+            }
+        }
     }
 
     /// Drop expired finished tasks in one pass (P1-8). Called from
@@ -637,6 +794,7 @@ fn decode_b64(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn store() -> TaskStore {
         TaskStore::new(Duration::from_secs(60))
@@ -681,10 +839,14 @@ mod tests {
     // ── R2: callback URL validation ───────────────────────────────────
 
     fn cb_cfg(allow: &[&str]) -> crate::config::AsyncTasksConfig {
+        // `..Default::default()` rather than listing every field: this test is
+        // about callback URL validation, and spelling out the whole struct meant
+        // adding a task-storage setting to the config broke it. Fields this
+        // helper does not care about should track the defaults.
         crate::config::AsyncTasksConfig {
             callback_enabled: true,
             callback_allow_hosts: allow.iter().map(|s| s.to_string()).collect(),
-            callback_hmac_key: String::new(),
+            ..Default::default()
         }
     }
 
@@ -778,5 +940,299 @@ mod tests {
             explain: None,
             coverage: Vec::new(),
         }
+    }
+
+    // ── shared (external) task state ───────────────────────────────────
+    //
+    // A mock backend rather than a real Redis, so the behaviour that matters —
+    // a task submitted to one replica being visible to another — is covered by
+    // tests that run anywhere, including CI, where no Redis is available. The
+    // Redis backend itself is exercised by the connection tests in
+    // `server::task_store`.
+
+    /// A backend shared between two `TaskStore` instances, standing in for
+    /// Redis. Optionally broken, to exercise the error paths.
+    #[derive(Default)]
+    struct MockBackend {
+        data: std::sync::RwLock<HashMap<String, Task>>,
+        fail_writes: std::sync::atomic::AtomicBool,
+        fail_reads: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl MockBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+        fn break_writes(&self, v: bool) {
+            self.fail_writes.store(v, Ordering::SeqCst);
+        }
+        fn break_reads(&self, v: bool) {
+            self.fail_reads.store(v, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::server::task_store::TaskBackend for MockBackend {
+        async fn get(&self, id: &str) -> crate::Result<Option<Task>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(crate::Error::Cache("mock read failure".into()));
+            }
+            Ok(self.data.read().unwrap().get(id).cloned())
+        }
+        async fn put(&self, task: &Task) -> crate::Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(crate::Error::Cache("mock write failure".into()));
+            }
+            self.data
+                .write()
+                .unwrap()
+                .insert(task.id.clone(), task.clone());
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "mock"
+        }
+        fn is_shared(&self) -> bool {
+            true
+        }
+    }
+
+    /// Positive: a task submitted on one replica is visible on another. This is
+    /// the entire feature — without it, `POST /scan/async` and the follow-up
+    /// `GET /scan/async/{id}` land on different replicas under any load balancer
+    /// and the caller gets 404 for a task that exists.
+    #[tokio::test]
+    async fn a_task_is_visible_from_another_replica() {
+        let shared = MockBackend::new();
+        let replica_a = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+        let replica_b = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        replica_a
+            .register("shared-1".into(), "default".into())
+            .await;
+        replica_a.mark_running("shared-1").await;
+        replica_a.complete("shared-1", completed_report()).await;
+
+        // Replica B has never seen this id locally.
+        assert!(replica_b.is_empty().await, "replica B must start empty");
+        let seen = replica_b.get("shared-1").await.expect(
+            "a task submitted to replica A must be visible from replica B; without shared \
+             task state every multi-replica deployment returns 404 for valid task ids",
+        );
+        assert_eq!(seen.status, TaskStatus::Completed);
+        assert!(seen.report.is_some());
+    }
+
+    /// Positive: an update made on one replica is visible on the other, not
+    /// just the original registration.
+    #[tokio::test]
+    async fn an_update_is_visible_from_another_replica() {
+        let shared = MockBackend::new();
+        let replica_a = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+        let replica_b = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        replica_a
+            .register("shared-2".into(), "default".into())
+            .await;
+        assert_eq!(
+            replica_b.get("shared-2").await.unwrap().status,
+            TaskStatus::Pending
+        );
+        replica_a.fail("shared-2", "upstream exploded".into()).await;
+
+        // Clear B's local copy so this really reads the backend again.
+        replica_b.inner.write().await.clear();
+        let seen = replica_b
+            .get("shared-2")
+            .await
+            .expect("must still be found");
+        assert_eq!(seen.status, TaskStatus::Failed);
+        assert_eq!(seen.error.as_deref(), Some("upstream exploded"));
+    }
+
+    /// Positive: tenancy survives the trip through a shared backend — the
+    /// tenant is part of the stored record, so one tenant cannot read another's
+    /// task on any replica.
+    #[tokio::test]
+    async fn tenancy_is_enforced_across_replicas() {
+        let shared = MockBackend::new();
+        let replica_a = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+        let replica_b = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        replica_a.register("tenant-1".into(), "acme".into()).await;
+
+        assert!(
+            replica_b.get_for_tenant("tenant-1", "acme").await.is_some(),
+            "the owning tenant must see its own task on another replica"
+        );
+        assert!(
+            replica_b
+                .get_for_tenant("tenant-1", "widgets")
+                .await
+                .is_none(),
+            "another tenant must not read it, on this replica or any other"
+        );
+    }
+
+    /// Positive: a local hit does not touch the backend, so a single-instance
+    /// deployment configured with a shared store pays no round-trip for tasks it
+    /// accepted itself.
+    #[tokio::test]
+    async fn a_local_hit_does_not_query_the_backend() {
+        let shared = MockBackend::new();
+        let store = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        store.register("local-1".into(), "default".into()).await;
+        let reads_before = shared.reads.load(Ordering::SeqCst);
+        assert!(store.get("local-1").await.is_some());
+        assert!(store.get("local-1").await.is_some());
+        assert_eq!(
+            shared.reads.load(Ordering::SeqCst),
+            reads_before,
+            "a task held locally must not be fetched from the backend"
+        );
+    }
+
+    /// Positive: `is_shared` and `backend_name` report what is actually in use,
+    /// so `/api/v1/status` can tell an operator whether their deployment has
+    /// the property they think it has.
+    #[tokio::test]
+    async fn the_store_reports_whether_it_is_shared() {
+        let local = TaskStore::new(Duration::from_secs(60));
+        assert!(!local.is_shared(), "the default store is process-local");
+        assert_eq!(local.backend_name(), "memory");
+
+        let shared = TaskStore::with_backend(Duration::from_secs(60), Some(MockBackend::new()));
+        assert!(shared.is_shared());
+        assert_eq!(shared.backend_name(), "mock");
+    }
+
+    /// Negative: a backend write failure is counted and does not lose the local
+    /// record. The scan verdict is unaffected; what matters is that the failure
+    /// is visible rather than silent.
+    #[tokio::test]
+    async fn a_failed_backend_write_is_counted_and_the_local_copy_survives() {
+        let shared = MockBackend::new();
+        shared.break_writes(true);
+        let store = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        store.register("w-1".into(), "default".into()).await;
+        store.complete("w-1", completed_report()).await;
+
+        let (write_errors, _, _) = store.stats();
+        assert!(
+            write_errors >= 2,
+            "both failed writes must be counted, got {write_errors}"
+        );
+
+        // The local record is still correct — a broken external store must not
+        // also break the replica that accepted the task.
+        let task = store.get("w-1").await.expect("local copy must survive");
+        assert_eq!(task.status, TaskStatus::Completed);
+    }
+
+    /// Negative: a backend read failure is counted and reported to the caller as
+    /// "not found", but is distinguishable from a genuine miss in the counters —
+    /// a store outage presenting as a wave of 404s must not look like a wave of
+    /// client bugs.
+    #[tokio::test]
+    async fn a_failed_backend_read_is_counted_separately_from_a_miss() {
+        let shared = MockBackend::new();
+        let store = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        assert!(store.get("never-existed").await.is_none());
+        assert_eq!(store.stats().1, 0, "a genuine miss is not an error");
+
+        shared.break_reads(true);
+        assert!(store.get("some-other-id").await.is_none());
+        assert_eq!(
+            store.stats().1,
+            1,
+            "an unreachable store must be counted as an error, not as a missing task"
+        );
+    }
+
+    /// Negative: a malformed id never reaches the backend, so a crafted URL
+    /// cannot probe or overwrite keys outside the task namespace.
+    #[tokio::test]
+    async fn a_malformed_id_never_reaches_the_backend() {
+        let shared = MockBackend::new();
+        let store = TaskStore::with_backend(Duration::from_secs(60), Some(shared.clone()));
+
+        for bad in ["../../etc/passwd", "zephyr:scan:abc", "a b", ""] {
+            assert!(store.get(bad).await.is_none(), "{bad:?} must be rejected");
+        }
+        assert_eq!(
+            shared.reads.load(Ordering::SeqCst),
+            0,
+            "a malformed id must be rejected before the backend is consulted"
+        );
+    }
+
+    /// Boundary: with no backend, behaviour is exactly what it was before this
+    /// feature existed — so the default configuration is unchanged.
+    #[tokio::test]
+    async fn without_a_backend_the_store_is_purely_local() {
+        let store = TaskStore::new(Duration::from_secs(60));
+        store.register("plain-1".into(), "default".into()).await;
+        assert_eq!(store.len().await, 1);
+        assert!(store.get("plain-1").await.is_some());
+        assert!(!store.is_shared());
+        assert_eq!(store.stats(), (0, 0, 0));
+    }
+
+    /// Switch: the default configuration is process-local, so a fresh clone
+    /// needs no Redis and behaves exactly as documented.
+    #[test]
+    fn the_default_config_is_process_local() {
+        let cfg = crate::config::AsyncTasksConfig::default();
+        assert_eq!(
+            cfg.store,
+            crate::server::task_store::TaskStoreKind::Memory,
+            "the default must need no external service"
+        );
+        assert_eq!(cfg.retention_secs, 300);
+        assert!(cfg.validate().is_ok(), "the defaults must be valid");
+    }
+
+    /// Boundary: a zero retention is refused, because a task that expires the
+    /// instant it finishes is indistinguishable from one that was lost.
+    #[test]
+    fn a_zero_retention_is_refused() {
+        let cfg = crate::config::AsyncTasksConfig {
+            retention_secs: 0,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("retention_secs"), "unhelpful message: {err}");
+    }
+
+    /// Boundary: an absurdly long retention is refused, because task records
+    /// hold verdicts about payloads and keeping them for months is rarely
+    /// intended.
+    #[test]
+    fn an_unbounded_retention_is_refused() {
+        let cfg = crate::config::AsyncTasksConfig {
+            retention_secs: 365 * 24 * 3600,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("retention_secs"), "unhelpful message: {err}");
+    }
+
+    /// Boundary: the key prefix derives from the cache prefix when unset, so
+    /// task records are namespaced apart from scan results in the same Redis.
+    #[test]
+    fn the_task_key_prefix_defaults_to_the_cache_prefix() {
+        let cfg = crate::config::AsyncTasksConfig::default();
+        assert_eq!(cfg.resolved_key_prefix("zephyr"), "zephyr");
+
+        let explicit = crate::config::AsyncTasksConfig {
+            key_prefix: "  other  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(explicit.resolved_key_prefix("zephyr"), "other");
     }
 }

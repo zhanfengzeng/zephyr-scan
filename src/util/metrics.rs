@@ -57,6 +57,13 @@ pub struct Metrics {
     /// Backend read/write errors (P2-5) — previously log-only, invisible to
     /// alerting while the cache silently degraded to a no-op.
     cache_backend_errors: AtomicU64,
+    /// Asynchronous task-store reads and writes that failed.
+    ///
+    /// Deliberately separate from `cache_backend_errors`: a lost cache write
+    /// costs one re-scan, whereas a lost TASK write means a caller who was told
+    /// `202 Accepted` will poll an id nothing knows about. Alerting on the two
+    /// together would bury the second in the noise of the first.
+    task_store_errors: AtomicU64,
     verdict_clean: AtomicU64,
     verdict_suspicious: AtomicU64,
     verdict_malicious: AtomicU64,
@@ -104,6 +111,7 @@ impl Default for Metrics {
             rule_sandbox_tests: AtomicU64::new(0),
             config_drift_checks: AtomicU64::new(0),
             cache_backend_errors: AtomicU64::new(0),
+            task_store_errors: AtomicU64::new(0),
             verdict_clean: AtomicU64::new(0),
             verdict_suspicious: AtomicU64::new(0),
             verdict_malicious: AtomicU64::new(0),
@@ -232,6 +240,16 @@ impl Metrics {
         self.cache_backend_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a failed async task-store read or write.
+    pub fn record_task_store_error(&self) {
+        self.task_store_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Async task-store operations that have failed (for tests).
+    pub fn task_store_errors(&self) -> u64 {
+        self.task_store_errors.load(Ordering::Relaxed)
+    }
+
     /// Total scans recorded (for tests).
     pub fn scans_total(&self) -> u64 {
         self.scans_total.load(Ordering::Relaxed)
@@ -342,6 +360,17 @@ impl Metrics {
             "zephyrscan_cache_backend_errors_total",
             &[],
             self.cache_backend_errors.load(Ordering::Relaxed),
+        );
+        out.push_str(
+            "# HELP zephyrscan_task_store_errors_total Async scan task-store              reads and writes that failed. A caller polling a task id may see              404 when this rises; the scan itself is unaffected.
+",
+        );
+        out.push_str("# TYPE zephyrscan_task_store_errors_total counter\n");
+        counter(
+            &mut out,
+            "zephyrscan_task_store_errors_total",
+            &[],
+            self.task_store_errors.load(Ordering::Relaxed),
         );
 
         out.push_str("# TYPE zephyrscan_scans_by_source_total counter\n");

@@ -644,7 +644,11 @@ pub struct LlmConfig {
 /// The `callback_url` of an async submission is caller-controlled and would
 /// otherwise be an SSRF + report-exfiltration channel; these switches keep
 /// it closed by default and allowlisted when open.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// This section also carries where task **state** is stored — an operational
+/// concern about the same subsystem, rather than a reason to add a second
+/// config file whose settings could disagree with these.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AsyncTasksConfig {
     /// Allow task callbacks at all. Default false: a POST to a
@@ -659,6 +663,85 @@ pub struct AsyncTasksConfig {
     /// (`X-ZephyrScan-Signature: hmac-sha256=<hex>`). Optional; when set,
     /// receivers can authenticate deliveries.
     pub callback_hmac_key: String,
+    /// Where task state is kept: `memory` (default) or `redis`.
+    ///
+    /// `memory` is a map inside this process. Correct for a single instance;
+    /// **wrong behind a load balancer with more than one replica**, where the
+    /// submit lands on one replica and the poll lands on another and answers
+    /// `404` for a task that exists — silently, because from the serving
+    /// replica's point of view the id really is unknown. Task ids also do not
+    /// survive a restart with this setting.
+    ///
+    /// `redis` makes task ids valid across every replica and across a restart.
+    /// It reuses the `cache.redis` connection, so a deployment has one Redis
+    /// configuration rather than two that can disagree.
+    ///
+    /// The default stays `memory` because a fresh clone must start without a
+    /// Redis. The choice is reported by `/api/v1/status` rather than left to be
+    /// discovered through a wave of 404s.
+    pub store: crate::server::task_store::TaskStoreKind,
+    /// How long a finished task is retained, in seconds.
+    ///
+    /// 300 (five minutes), which was the hard-coded value before this was
+    /// configurable. With `store = "redis"` this becomes the key TTL, so
+    /// finished tasks expire on their own instead of accumulating in Redis. 0
+    /// is rejected — a task that expires the instant it finishes is
+    /// indistinguishable from one that was lost.
+    pub retention_secs: u64,
+    /// Key prefix for task records, so several deployments can share one Redis.
+    ///
+    /// Empty means derive it from `cache.key_prefix`, giving
+    /// `<prefix>:task:<id>` — visibly distinct from the scan-result cache in
+    /// the same instance.
+    pub key_prefix: String,
+}
+
+impl Default for AsyncTasksConfig {
+    fn default() -> Self {
+        Self {
+            callback_enabled: false,
+            callback_allow_hosts: Vec::new(),
+            callback_hmac_key: String::new(),
+            store: crate::server::task_store::TaskStoreKind::Memory,
+            retention_secs: 300,
+            key_prefix: String::new(),
+        }
+    }
+}
+
+impl AsyncTasksConfig {
+    /// Check the settings that can be judged without touching the network.
+    pub fn validate(&self) -> Result<()> {
+        if self.retention_secs == 0 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "async_tasks.retention_secs must be greater than 0; a task that expires the \
+                 moment it finishes cannot be polled"
+            )));
+        }
+        if self.retention_secs > 7 * 24 * 3600 {
+            return Err(crate::Error::Other(anyhow::anyhow!(
+                "async_tasks.retention_secs ({}) exceeds 7 days; task records hold verdicts for \
+                 payloads and retaining them that long is rarely intended",
+                self.retention_secs
+            )));
+        }
+        Ok(())
+    }
+
+    /// The Redis key prefix to use, resolving "empty means derive from the
+    /// cache prefix" in one place rather than at each use site.
+    pub fn resolved_key_prefix(&self, cache_prefix: &str) -> String {
+        if self.key_prefix.trim().is_empty() {
+            cache_prefix.to_string()
+        } else {
+            self.key_prefix.trim().to_string()
+        }
+    }
+
+    /// Retention as a [`std::time::Duration`].
+    pub fn retention(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.retention_secs)
+    }
 }
 
 /// Prompt mode for LLM analysis.
@@ -1020,6 +1103,7 @@ impl Settings {
         // startup, where failing is fatal. See `server::tls::TlsConfig::validate`
         // for why the existence check is deliberately not at load time.
         self.tls.validate()?;
+        self.async_tasks.validate()?;
         self.reload.validate()?;
         if self.siem.enabled && self.siem.addr.trim().is_empty() {
             return Err(crate::Error::Other(anyhow::anyhow!(

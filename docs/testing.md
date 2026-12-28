@@ -101,15 +101,22 @@ re-ran after the fusion change (its mandated regression): 88.0% detection /
 
 | Suite | Count | Result |
 |---|---|---|
-| Unit (lib) | 605 | pass |
+| Unit (lib) | 857 | pass |
 | `tests/test_parser.rs` | 34 | pass |
 | `tests/test_rules.rs` | 15 | pass |
 | `tests/test_cdr.rs` | 8 | pass |
 | `tests/test_robustness.rs` | 7 | pass |
 | `tests/test_corpus_regression.rs` | 11 | pass |
-| `tests/test_example_config.rs` | 7 | pass |
+| `tests/test_example_config.rs` | 8 | pass |
 | `tests/test_tls.rs` | 9 | pass |
 | `tests/test_config_reload.rs` | 12 | pass |
+| `tests/property_invariants.rs` | 4 | pass |
+
+**857 unit + 108 integration = 965 passing, 0 failed** (executed 2026-12-28,
+`cargo test -j1 -- --test-threads=4`, and the unit suite also at
+`--test-threads=8` to prove the shared-state tests are isolated). `cargo fmt
+--check` clean and `cargo clippy --all-targets --all-features` clean under
+`RUSTFLAGS="-D warnings"`, which is the command CI runs.
 
 The 2026-12-24 run covered everything written since the previous run, in
 batches: rule distribution (24 in `rule_dist.rs`), lifecycle and the shutdown
@@ -356,8 +363,9 @@ assertions, so the bound now fails the build rather than a test.
 | `report/mod.rs` | 4 | `ScanRecord` serialization, new-field round-trip, missing-field rejection |
 | `http.rs` (mod + tests.rs) | 85 | Health check, status query, scan endpoint, rule reload, concurrency limit, deadline, async task API, batch scan, OpenAPI, metrics, FP/FN feedback incl. switch off, limit clamping, feedback persistence without database 503 (submit + summary), persistence precedence under disabled switch, memory-mode acceptance, CDR endpoint paths, RBAC per-role allow/deny incl. rule mutation, unknown and missing key 401, RBAC-off switch, health stays open under RBAC and under require_tenant, tenant policy override changes action, other tenant unaffected, untrusted header ignored, disabled tenant 403, require_tenant, tenancy-off switch, key binding beats header, readiness decision across all four lifecycle states, require_rules gating, corpus reason precedence, /ready body/status consistency, /health stays 200 while not ready, /ready exempt from RBAC and require_tenant; peer-address ACL (P0-2): denied peer rejected with no XFF, allowed peer passes, spoofed XFF cannot satisfy an allowlist, trusted-proxy XFF honored, missing peer fails closed under ACL-on and passes with ACL-off; live-settings auth (P0-3): a revoked API key fails on the next request after a settings swap; ops-endpoint contracts (P2): rules sandbox fires on the matching sample only with severity-meta surfacing and the "warn" default, rejects 0/11-sample lists, reports invalid rules as 422 with detail, quarantine list answers its full shape when disabled, key generation returns unique `zeph_`-prefixed CSPRNG keys with role/tenant echo, lint degrades to the manifest shape, alerts status reports disabled defaults, config drift reports zero against the reference and names a changed field with both values, replay without a report store is a visible 503 |
 | `icap.rs` | 28 | Protocol-level: OPTIONS, 204 no body, 403 res-hdr/res-body, 405, preview continue, malformed request, ISTag; fail-closed parsing (P0-5/P0-6): preview `ieof` answers directly without 100 Continue (terminating chunk and data-chunk forms), malformed chunk-size rejected rather than treated as end-of-stream, huge Encapsulated offset rejected before allocating, endless chunk-size line capped, null-body answers 204 and preserves keep-alive framing for the next request, missing Encapsulated rejected, connection closed mid-body never scans clean |
+| `server/task_store.rs` | 8 | Memory is the default, well-formed and pipeline-generated ids pass the validator, malformed ids rejected (traversal shape, foreign namespace, control characters, glob metacharacters, over-length, and the inclusive 128 bound), stats counters independent, memory backend builds without a connection, **an unreachable Redis is an error and not a silent fallback**, **an unreachable Redis fails fast instead of hanging**, a silently dropped connection also fails fast |
 | `server/tls.rs` | 19 | Off by default, disabled section ignores its own fields, enabled-without-cert and enabled-without-key rejected, cert and key must differ, empty `client_ca_path` rejected rather than read as "mTLS off", zero handshake timeout means unbounded, mode summary names the CA without leaking material, missing certificate names the path, empty/non-PEM certificate rejected distinctly, empty CA bundle named explicitly; and against real `rcgen` certificates: a valid pair loads and reports its chain length, a client CA turns on mTLS, a mismatched key is refused, a certificate file used as the key is reported as a missing key, disabled TLS never touches the files, `require_tls13` still loads, a full chain reports every certificate |
-| `tasks.rs` | 11 | Task lifecycle: register/complete, failure, unknown task, running status, tenant-scoped lookup, callback URL validation (allowlist pass, non-allowlist/credentials/suffix-confusion refuse, infrastructure IP literals refuse, empty allowlist refuses all), CSPRNG task ids, callbacks-off defaults |
+| `tasks.rs` | 24 | Task lifecycle: register/complete, failure, unknown task, running status, tenant-scoped lookup, callback URL validation (allowlist pass, non-allowlist/credentials/suffix-confusion refuse, infrastructure IP literals refuse, empty allowlist refuses all), CSPRNG task ids, callbacks-off defaults. Plus shared-backend behaviour via a mock: **a task is visible from another replica**, an update is visible from another replica, **tenancy is enforced across replicas**, a local hit does not query the backend, the store reports whether it is shared, a failed backend write is counted and the local copy survives, a failed backend read is counted separately from a genuine miss, a malformed id never reaches the backend, with no backend the store is purely local, the default config is process-local, zero and unbounded retention refused, key prefix derivation |
 | `server/ratelimit.rs` | 5 | Per-IP token bucket (P1-1): within-limit allows, over-limit refuses, zero disables, buckets are per-IP, refill over time |
 
 ### Integration Tests

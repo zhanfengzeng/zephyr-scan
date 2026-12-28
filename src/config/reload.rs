@@ -167,7 +167,23 @@ const SECTION_POLICIES: &[(&str, Policy)] = &[
             },
         ]),
     ),
-    ("async_tasks", Policy::FrozenFields(&[])),
+    (
+        "async_tasks",
+        Policy::FrozenFields(&[
+            FrozenField {
+                field: "store",
+                reason: "the task store connection is established at startup",
+            },
+            FrozenField {
+                field: "retention_secs",
+                reason: "the task store's retention/TTL is fixed when it is built",
+            },
+            FrozenField {
+                field: "key_prefix",
+                reason: "the task store's key namespace is fixed when it is built",
+            },
+        ]),
+    ),
     (
         "server",
         Policy::FrozenSection {
@@ -429,12 +445,21 @@ fn section_changed(a: &Settings, b: &Settings, section: &'static str) -> bool {
         // H3: cache.enabled / redis / persistence are startup-frozen
         // (connections are made once); key_prefix is the live knob.
         "cache" => diff_excluding(&a.cache, &b.cache, &["enabled", "redis", "persistence"]),
-        // M1/R1: read live per request by the async/batch endpoints. (The
-        // arm was added with the section name, then silently deleted by a
-        // later cleanup script — the section was in the list but ALWAYS
-        // compared as unchanged, which the empty self-clone test could
-        // never catch.)
-        "async_tasks" => diff(&a.async_tasks, &b.async_tasks),
+        // M1/R1: the callback settings are read live per request by the
+        // async/batch endpoints. (The arm was added with the section name, then
+        // silently deleted by a later cleanup script — the section was in the
+        // list but ALWAYS compared as unchanged, which the empty self-clone
+        // test could never catch.)
+        //
+        // H3: store / retention_secs / key_prefix are startup-frozen — the task
+        // store is built once at startup and owns its connection, TTL and key
+        // namespace. A change to only those must report as restart-required,
+        // never also as a live section change.
+        "async_tasks" => diff_excluding(
+            &a.async_tasks,
+            &b.async_tasks,
+            &["store", "retention_secs", "key_prefix"],
+        ),
         _ => false,
     }
 }
@@ -1425,6 +1450,14 @@ mod tests {
                 "siem.format" => candidate.siem.format = crate::util::siem::SiemFormat::Leef,
                 "sandbox.endpoint" => candidate.sandbox.endpoint = "http://elsewhere:8090".into(),
                 "slo.window" => candidate.slo.window += 1,
+                // Task storage: the store connection, its retention/TTL and
+                // its key namespace are all fixed when the store is built, so
+                // none of the three can be swapped under a running process.
+                "async_tasks.store" => {
+                    candidate.async_tasks.store = crate::server::task_store::TaskStoreKind::Redis
+                }
+                "async_tasks.retention_secs" => candidate.async_tasks.retention_secs += 1,
+                "async_tasks.key_prefix" => candidate.async_tasks.key_prefix = "rekeyed".into(),
                 other => panic!("no way to change {other} in this test — add one"),
             }
 
