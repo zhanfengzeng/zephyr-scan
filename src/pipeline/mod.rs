@@ -507,16 +507,26 @@ fn run_at_depth(
 
     // Stage 4.55 — custom policy DSL (X4): operator-authored structural
     // rules evaluated against the parsed document's fields.
-    if !parsed_opt.as_ref().is_none_or(|p| p.values.is_empty()) {
-        findings.extend(policy::evaluate(parsed_opt.as_ref().unwrap()));
+    //
+    // Bound with `let ... else` rather than a negated condition plus `unwrap`.
+    // The old form — `if !parsed_opt.as_ref().is_none_or(|p| p.values.is_empty())
+    // { … parsed_opt.as_ref().unwrap() }` — was correct, because the negation
+    // implies `Some`, but it was correct only as a chain of reasoning. In a
+    // fail-closed gateway the scan path should contain no expression that CAN
+    // panic, so a later edit to the condition cannot turn a scan into a 500.
+    // Stage 4.5 above already used this shape; these two now match it.
+    if let Some(parsed) = &parsed_opt {
+        if !parsed.values.is_empty() {
+            findings.extend(policy::evaluate(parsed));
+        }
     }
 
     // Stage 4.65 — semantic injection probe (V4 / v3 continuation B):
     // always-on, text-only, no external LLM. Catches multi-language
     // prompt-injection attempts as a BASE defense, not an optional L3.
-    if !parsed_opt.as_ref().is_none_or(|p| p.text.is_empty()) {
-        let text = &parsed_opt.as_ref().unwrap().text;
-        let hit = llm::injection_markers().iter().any(|m| text.contains(m));
+    if let Some(parsed) = &parsed_opt {
+        let text = &parsed.text;
+        let hit = !text.is_empty() && llm::injection_markers().iter().any(|m| text.contains(m));
         if hit {
             findings.push(Finding::new(
                 Engine::Ai,
