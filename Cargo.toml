@@ -94,6 +94,10 @@ zip = { version = "9", default-features = false, features = ["deflate", "bzip2",
 tar = "0.4"
 goblin = "0.10"
 sevenz-rust2 = "0.30"
+# RAR extraction, behind the `rar-support` feature (OFF by default). See the
+# [features] section below and docs/architecture.md for why this is opt-in
+# rather than a plain dependency.
+unrar = { version = "0.5", optional = true }
 
 # --- caching ---
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
@@ -121,6 +125,32 @@ url = "2"
 # --- errors ---
 thiserror = "2"
 anyhow = "1"
+
+[features]
+default = []
+# RAR archive extraction via the native unrar library (libunrar, C++).
+#
+# OFF by default, and that is deliberate on three counts:
+#
+#   * It compiles vendored C++ (~30 translation units) in build.rs, so enabling
+#     it requires a C++ toolchain on every build target. The default build stays
+#     pure Rust and stays a single static binary.
+#   * It adds a native dependency to a security gateway's supply chain, which is
+#     a decision an operator should make rather than inherit.
+#   * Distribution carries an attribution obligation: the RARLAB unrar licence
+#     requires its text be reproduced. See NOTICE.
+#
+# The licence itself is not an obstacle and costs nothing — it permits use "in
+# any software to handle RAR archives without limitations free of charge" and
+# explicitly allows distribution inside other software packages. It only forbids
+# using the source to build a RAR-compatible *archiver* or to re-create the RAR
+# compression algorithm, neither of which this project does: it only extracts.
+#
+# WITHOUT this feature a RAR archive is detected and REJECTED, fail-closed, with
+# a Critical `binary.unsupported_archive` finding. With it, the archive is
+# unpacked under the same limits as every other format and every entry goes
+# through the full detection pipeline.
+rar-support = ["dep:unrar"]
 
 [dev-dependencies]
 tempfile = "3"

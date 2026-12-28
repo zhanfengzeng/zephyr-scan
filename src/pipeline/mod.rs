@@ -668,6 +668,12 @@ fn run_binary(
                 binary::BinaryType::Tar => unpack::unpack_tar(&req.body, cfg),
                 binary::BinaryType::Gzip => unpack::unpack_gzip(&req.body, cfg),
                 binary::BinaryType::SevenZ => unpack::unpack_7z(&req.body, cfg),
+                // RAR reaches here only when it was NOT rejected above, i.e.
+                // the rar-support feature is compiled in and rar_unpack_enabled
+                // is set. Without the feature this arm does not exist and the
+                // `_` case below returns an empty result.
+                #[cfg(feature = "rar-support")]
+                binary::BinaryType::Rar => unpack::unpack_rar(&req.body, cfg),
                 _ => unpack::UnpackResult {
                     entries: vec![],
                     findings: vec![],

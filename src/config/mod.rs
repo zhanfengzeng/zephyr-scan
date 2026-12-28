@@ -569,6 +569,35 @@ pub struct ScanConfig {
     /// Binary unpack: maximum compression ratio (decompressed/compressed).
     /// Exceeding this indicates a decompression bomb.
     pub binary_unpack_max_compression_ratio: f64,
+    /// Unpack RAR archives instead of rejecting them.
+    ///
+    /// **Requires the `rar-support` cargo feature at build time** — without it
+    /// there is no RAR unpacker compiled in, and this setting has no effect: a
+    /// RAR archive is detected and rejected, fail-closed, exactly as before.
+    ///
+    /// # Why this is a separate switch and not implied by the feature
+    ///
+    /// libunrar's C API opens archives **by file path** — `RAROpenArchiveDataEx`
+    /// has only an `ArcName` field and there is no memory-based open. So
+    /// unpacking a RAR means writing the submitted bytes to a temporary file,
+    /// which the rest of this pipeline never does: ZIP, TAR, GZIP and 7z are all
+    /// unpacked entirely in memory.
+    ///
+    /// Enabling the build feature makes that *possible*; this switch makes it
+    /// *happen*. Splitting them means an operator who builds with
+    /// `--features rar-support` for evaluation can still keep the never-touches-
+    /// disk property in production by leaving this false, and an operator who
+    /// wants RAR support has made an explicit decision to let untrusted bytes
+    /// reach a temp file. Both halves are off by default.
+    pub rar_unpack_enabled: bool,
+    /// Directory for the temporary file RAR unpacking writes.
+    ///
+    /// Empty means the system temp directory. Set this to a directory on
+    /// `tmpfs`/`noexec` where the payload never reaches persistent storage —
+    /// the file is created with owner-only permissions and deleted as soon as
+    /// the archive has been read, but pointing this at volatile storage removes
+    /// the question entirely.
+    pub rar_temp_dir: PathBuf,
     /// Binary: enable PE/ELF structural heuristics.
     pub binary_heuristic_enabled: bool,
     /// Binary heuristic: section entropy threshold for packing detection.
@@ -656,6 +685,8 @@ impl Default for ScanConfig {
             binary_unpack_max_total_bytes: 64 * 1024 * 1024,
             binary_unpack_max_entry_bytes: 16 * 1024 * 1024,
             binary_unpack_max_entries: 1000,
+            rar_unpack_enabled: false,
+            rar_temp_dir: PathBuf::new(),
             binary_unpack_max_compression_ratio: 100.0,
             binary_heuristic_enabled: true,
             binary_heuristic_section_entropy_threshold: 7.0,

@@ -1067,6 +1067,71 @@ unvalidated id still lets a crafted request reach keys this component has no
 business touching, and lets one caller deliberately collide with another's
 record. A malformed id is `404`, never an error, and never reaches the backend.
 
+## RAR Support (optional)
+
+A RAR archive is **detected and rejected, fail-closed**, with a Critical
+`binary.unsupported_archive` finding. That is the default build's behaviour and
+it is deliberate: there is no usable pure-Rust RAR decompressor. The `rar` crate
+parses archive headers but its extractor never reads the compression field — its
+own README lists FASTEST, FAST, NORMAL, GOOD and BEST as unimplemented, and only
+STORED entries work. Real archives use NORMAL or better, so using it would return
+undecompressed bytes while reporting success, which is worse for a scanning
+gateway than refusing.
+
+### Enabling real RAR extraction
+
+Two switches, both off by default, and **both required**:
+
+```bash
+cargo build --release --features rar-support   # 1. compile libunrar in
+```
+
+```toml
+[scan]
+rar_unpack_enabled = true                      # 2. actually use it
+# rar_temp_dir = "/dev/shm/zephyrscan"         # optional: stage on volatile storage
+```
+
+With either switch off, behaviour is exactly the default above. Verified: a
+default build rejects RAR and creates no staging file **even when**
+`rar_unpack_enabled = true`, because the unpacker was never compiled in.
+
+### Why RAR is the one exception to "never writes to disk"
+
+Every other format in `unpack.rs` is extracted entirely in memory. libunrar's C
+API cannot do that: `RAROpenArchiveDataEx` carries only an `ArcName` field and
+there is no memory-based open, so the archive must exist as a file path. The
+submitted bytes are therefore staged to a temporary file for the duration of the
+call.
+
+That makes it the only place in the scan path where attacker-controlled bytes
+reach the filesystem, so `ScratchFile` handles it explicitly:
+
+| Property | How |
+|---|---|
+| Not readable by other local users | created `0600` on Unix |
+| Not predictable | name from a CSPRNG, not a counter or timestamp |
+| No collision between concurrent scans | one unique file per scan |
+| Not leaked on error or panic | `Drop` removes it on every exit path |
+| Not on persistent storage, if you prefer | `rar_temp_dir` — point it at `tmpfs` |
+
+Verified against a running process: three real RAR archives scanned through the
+HTTP API, zero files left in the staging directory after each.
+
+A `SIGKILL` between creation and drop still leaves the file — nothing in a
+userspace process can prevent that, which is why the location is configurable
+and why both switches default to off.
+
+### Licence
+
+The UnRAR licence permits use "in any software to handle RAR archives without
+limitations free of charge" and explicitly allows distribution inside other
+software. It forbids using the source to build a RAR-compatible archiver or to
+re-create the RAR compression algorithm — this project only extracts. Its terms
+require the licence text be reproduced; it is, in `NOTICE`. No fee, and
+`cargo deny check licenses` is unaffected because the crates declare
+`MIT OR Apache-2.0`.
+
 ## Startup
 
 `src/startup/` holds one function per component, and `main()` is the

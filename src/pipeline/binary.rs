@@ -289,16 +289,33 @@ pub fn is_allowed(binary_type: &BinaryType, cfg: &ScanConfig) -> bool {
         .any(|t| t.eq_ignore_ascii_case(binary_type.as_str()))
 }
 
+/// Whether a RAR archive will actually be unpacked, rather than rejected.
+///
+/// True only when the `rar-support` cargo feature is compiled in **and**
+/// `cfg.rar_unpack_enabled` is set. Either being false means a RAR cannot be
+/// unpacked here, and an undecidable container must be rejected rather than
+/// passed through — see [`should_reject`].
+pub fn rar_unpack_available(cfg: &ScanConfig) -> bool {
+    cfg!(feature = "rar-support") && cfg.rar_unpack_enabled
+}
+
 /// Check if a binary type should be rejected outright.
 ///
-/// RAR is rejected because pure-Rust support is incomplete. 7z is now
-/// supported via `sevenz-rust2`.
+/// RAR is rejected because there is no usable pure-Rust RAR decompressor: the
+/// `rar` crate can only read STORED entries, so real archives (NORMAL or better)
+/// would return undecompressed bytes while reporting success. 7z is supported
+/// via `sevenz-rust2`.
+///
+/// When the `rar-support` feature is compiled in and `rar_unpack_enabled` is
+/// set, RAR is no longer undecidable and is unpacked instead — see
+/// `unpack::unpack_rar`.
 pub fn should_reject(binary_type: &BinaryType, cfg: &ScanConfig) -> Option<Finding> {
     if !cfg.binary_enabled {
         return None;
     }
 
     match binary_type {
+        BinaryType::Rar if rar_unpack_available(cfg) => None,
         BinaryType::Rar => Some(Finding::new(
             Engine::Precheck,
             "binary.unsupported_archive",

@@ -1,0 +1,76 @@
+ZephyrScan
+Copyright 2026 ZephyrScan contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full text.
+
+================================================================================
+Optional component: RAR archive support (--features rar-support)
+================================================================================
+
+ZephyrScan's RAR extraction is OPTIONAL and is NOT part of the default build.
+
+When built with the `rar-support` cargo feature, ZephyrScan links the UnRAR
+library through the `unrar` / `unrar_sys` crates. Those Rust crates are
+themselves licensed "MIT OR Apache-2.0", but they vendor and compile the
+UnRAR C++ source, which is licensed separately by its author.
+
+The UnRAR licence (reproduced verbatim below, as its terms require) permits
+use "in any software to handle RAR archives without limitations free of
+charge" and explicitly allows distribution inside other software packages. It
+forbids using the source to develop a RAR-compatible archiver or to re-create
+the RAR compression algorithm — neither of which ZephyrScan does: it only
+extracts and inspects archive content.
+
+Because the licence requires that its text be reproduced, it is reproduced
+here in full, together with the copyright notice.
+
+--------------------------------------------------------------------------------
+ ******    *****   ******   UnRAR - free utility for RAR archives
+ **   **  **   **  **   **  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ ******   *******  ******    License for use and distribution of
+ **   **  **   **  **   **   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ **   **  **   **  **   **         FREE portable version
+                                   ~~~~~~~~~~~~~~~~~~~~~
+
+      The source code of UnRAR utility is freeware. This means:
+
+   1. All copyrights to RAR and the utility UnRAR are exclusively
+      owned by the author - Alexander Roshal.
+
+   2. UnRAR source code may be used in any software to handle
+      RAR archives without limitations free of charge, but cannot be
+      used to develop RAR (WinRAR) compatible archiver and to
+      re-create RAR compression algorithm, which is proprietary.
+      Distribution of modified UnRAR source code in separate form
+      or as a part of other software is permitted, provided that
+      full text of this paragraph, starting from "UnRAR source code"
+      words, is included in license, or in documentation if license
+      is not available, and in source code comments of resulting package.
+
+   3. The UnRAR utility may be freely distributed. It is allowed
+      to distribute UnRAR inside of other software packages.
+
+   4. THE RAR ARCHIVER AND THE UnRAR UTILITY ARE DISTRIBUTED "AS IS".
+      NO WARRANTY OF ANY KIND IS EXPRESSED OR IMPLIED.  YOU USE AT
+      YOUR OWN RISK. THE AUTHOR WILL NOT BE LIABLE FOR DATA LOSS,
+      DAMAGES, LOSS OF PROFITS OR ANY OTHER KIND OF LOSS WHILE USING
+      OR MISUSING THIS SOFTWARE.
+
+   5. Installing and using the UnRAR utility signifies acceptance of
+      these terms and conditions of the license.
+
+   6. If you don't agree with terms of the license you must remove
+      UnRAR files from your storage devices and cease to use the
+      utility.
+
+      Thank you for your interest in RAR and UnRAR.
+--------------------------------------------------------------------------------
+
+The vendored source is obtained from the `unrar_sys` crate
+(https://github.com/muja/unrar.rs) and is unmodified by this project.
+
+If you build ZephyrScan WITHOUT `--features rar-support`, no UnRAR source is
+compiled or linked, and this section does not apply to your binary. A RAR
+archive is then detected and rejected, fail-closed, with a Critical
+`binary.unsupported_archive` finding.

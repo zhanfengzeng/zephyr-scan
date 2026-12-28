@@ -9,6 +9,8 @@ ZephyrScan is a content-security scanning engine for **gateways**: it speaks ICA
 ## Tech Stack
 
 - **Language**: Rust (edition 2021, MSRV 1.89)
+- **Optional features**: `rar-support` (OFF by default) — RAR extraction via the
+  native unrar library. See "RAR support" below.
 - **Async**: tokio
 - **HTTP**: axum 0.8
 - **Rule Engine**: yara-x 1.25
@@ -27,7 +29,7 @@ ICAP/HTTP → Pre-check → Format Detect → Parse/Unpack → AI/Rules/Heuristi
 | Pre-check | `src/pipeline/precheck.rs` | Size limits, type sniffing, bomb guards, type allowlist |
 | Format Detect | `src/pipeline/binary.rs` | Binary format detection (PE/ELF/OLE/PDF/archives) |
 | Parser | `src/pipeline/parser.rs` | XML/HL7/JSON structural extraction |
-| Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z) with bomb guards |
+| Unpack | `src/pipeline/unpack.rs` | Archive extraction (ZIP/TAR/GZIP/7z, plus RAR under the `rar-support` feature) with bomb guards |
 | AI Analyzer | `src/pipeline/analyzer.rs` | ONNX inference (L2), timeout degradation, drift monitoring |
 | Feedback | `src/pipeline/feedback.rs` | FP/FN feedback loop |
 | Rule Engine | `src/pipeline/rules.rs` | YARA matching (L1), hot reload |
@@ -62,6 +64,7 @@ Rule distribution is a **detection-disablement channel**: whoever can write to t
 2. **No payload bytes in logs** — Only identifiers, sizes, verdicts, rule IDs are logged.
 3. **Parser is non-validating** — Never resolves external entities, never fetches remote schemas.
 4. **Resource limits** — `max_body_bytes`, `MAX_NODES = 200_000`, `MAX_DEPTH = 128`.
+8. **The scan path never writes payloads to disk — with one opt-in exception.** ZIP, TAR, GZIP and 7z are unpacked entirely in memory. RAR is the sole exception: libunrar opens archives by file path, so with `--features rar-support` AND `scan.rar_unpack_enabled = true` the submitted bytes are staged to a temp file (owner-only, CSPRNG-named, deleted on every exit path). Both switches are off by default, and with either off a RAR is rejected fail-closed as before.
 5. **Transport security fails closed** — with `tls.enabled = true`, an unloadable certificate stops the process from starting. Never add a plaintext fallback.
 6. **Config reload never half-applies** — a file that fails to load or validate is refused and the running configuration is kept. Listener, TLS, logging and cache-connection settings are never swapped at runtime.
 7. **Shared state fails closed** — `async_tasks.store = "redis"` with an unreachable Redis stops the process rather than silently falling back to process-local task state, and the connect is bounded so it fails in seconds rather than hanging.

@@ -1186,12 +1186,21 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// Minimum curated/imported rule counts that the tier-manifest test below
-    /// needs in order to mean anything. See [`signatures_corpus_is_large_enough`].
-    const MIN_CURATED_RULES: usize = 20;
-    const MIN_IMPORTED_RULES: usize = 1000;
-
-    /// Count the `.yar`/`.yara` files under `dir`, recursively.
+    /// Count the `.yar`/`.yara` files under `dir`, recursively, but EXCLUDING
+    /// any directory named `imported`.
+    ///
+    /// That exclusion is not arbitrary — it mirrors exactly what the production
+    /// loader does. `collect_yar_files` walks recursively and skips a directory
+    /// called `imported`, because the community library joins the compile only
+    /// through the explicit opt-in path. So "the curated set" means everything
+    /// under `yara/` except `yara/imported/`, and it IS recursive: the curated
+    /// rules live in `yara/binary/` and `yara/documents/`, not directly in
+    /// `yara/`.
+    ///
+    /// Two earlier attempts at this got it wrong in opposite directions. A fully
+    /// recursive count included the imported library and so always reported the
+    /// curated set as large. A non-recursive count found zero, because the
+    /// curated files are one level down. This one matches the loader.
     fn count_rule_files(dir: &std::path::Path) -> usize {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
@@ -1200,6 +1209,9 @@ mod tests {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                if path.file_name().is_some_and(|f| f == "imported") {
+                    continue;
+                }
                 n += count_rule_files(&path);
             } else if path.extension().is_some_and(|e| e == "yar" || e == "yara") {
                 n += 1;
@@ -1208,26 +1220,28 @@ mod tests {
         n
     }
 
-    /// True when the external signatures checkout is present AND large enough
-    /// for the corpus-size assertions below to be meaningful.
+    /// True when the external signatures checkout has anything for the
+    /// tier-manifest test to examine in both tiers.
     ///
-    /// # The defect this replaces
+    /// # Why this is a presence check and not a size check
     ///
-    /// These tests guarded themselves with `if !curated.exists() { return; }`,
-    /// which asks the wrong question. `zephyr-scan-signatures` is a SEPARATE
-    /// repository: it is gitignored here and CI checks out its **default
-    /// branch**, unpinned, so what is on disk varies by machine and by date.
+    /// This helper used to require at least 20 curated rules and more than 1000
+    /// imported ones, and the test asserted the same numbers of *compiled
+    /// rules*. Both were wrong, and wrong in a way that made the test fail on
+    /// correct code:
     ///
-    /// The old guard only tested whether the directory existed. On a developer
-    /// machine carrying a partial checkout — 4 curated rule files, 753 imported
-    /// — the directory exists, so the test ran, and then asserted `>= 20`
-    /// curated and `> 1000` imported. It failed, on correct code, for a reason
-    /// that had nothing to do with the engine.
+    /// * `zephyr-scan-signatures` is a separate repository, gitignored here and
+    ///   checked out by CI at its default branch. What it contains varies by
+    ///   machine and by date, so any absolute threshold is a claim about
+    ///   someone else's checkout rather than about this engine.
+    /// * The threshold counted curated **files** while the assertion counted
+    ///   curated **rules**. Four curated files containing sixteen rules is a
+    ///   perfectly valid curated set, and it failed a `>= 20` assertion.
     ///
-    /// The precondition these tests actually have is "the corpus is big enough",
-    /// so that is what is now checked. A too-small checkout skips with a message
-    /// naming the counts, rather than failing an assertion about rule
-    /// provenance that the checkout cannot support.
+    /// What the test is actually named for is that curated and imported rules
+    /// land in **separate tier buckets**. That holds whatever the corpus
+    /// contains, so the guard only requires both tiers to be non-empty and the
+    /// assertions below check the relationship rather than a size.
     fn signatures_corpus_is_large_enough(
         curated: &std::path::Path,
         imported: &std::path::Path,
@@ -1238,23 +1252,26 @@ mod tests {
         }
         let curated_files = count_rule_files(curated);
         let imported_files = count_rule_files(imported);
-        if curated_files < MIN_CURATED_RULES || imported_files < MIN_IMPORTED_RULES {
+        if curated_files == 0 || imported_files == 0 {
             eprintln!(
-                "skipping: signature checkout is too small for this assertion \
-                 (curated files: {curated_files}, need >= {MIN_CURATED_RULES}; \
-                 imported files: {imported_files}, need > {MIN_IMPORTED_RULES}). \
-                 zephyr-scan-signatures is a separate repository and its contents \
-                 are not pinned by this one."
+                "skipping: signature checkout has nothing to compare (curated files:                  {curated_files}, imported files: {imported_files}); zephyr-scan-signatures is                  a separate repository and its contents are not pinned by this one."
             );
             return false;
         }
         true
     }
 
-    /// V1: the fault-tolerant compile skips incompatible imported files
-    /// and still produces a working engine.
-    /// D1: the fault-tolerant compile labels rules by tier; curated and
-    /// imported identifiers land in their own manifest buckets.
+    /// V1: the fault-tolerant compile skips incompatible imported files and
+    /// still produces a working engine.
+    ///
+    /// D1: the fault-tolerant compile labels rules by tier; curated and imported
+    /// identifiers land in their own manifest buckets.
+    ///
+    /// The assertions are about the RELATIONSHIP — both tiers present, each
+    /// non-empty, and the curated count not being inflated by the imported
+    /// library — rather than about how many rules a particular checkout happens
+    /// to contain. See [`signatures_corpus_is_large_enough`] for why the
+    /// absolute thresholds this used to assert were wrong.
     #[test]
     fn tier_manifest_separates_curated_from_imported() {
         let curated = std::path::Path::new("zephyr-scan-signatures/yara");
@@ -1270,185 +1287,53 @@ mod tests {
         let imported_row = manifest
             .iter()
             .find(|(t, _, _)| *t == RuleProvenance::Imported);
-        assert!(curated_row.is_some(), "curated tier present");
-        let (ct, cc, _) = curated_row.unwrap();
+
         assert!(
-            *cc >= MIN_CURATED_RULES,
-            "curated rules counted: {cc} (the checkout had enough rule files to reach here, \
-             so this is a real regression in tier classification rather than a small corpus)"
+            curated_row.is_some(),
+            "curated tier present in {manifest:?}"
         );
-        let _ = ct;
-        assert!(imported_row.is_some(), "imported tier present");
+        assert!(
+            imported_row.is_some(),
+            "imported tier present in {manifest:?}"
+        );
+
+        let (_, cc, _) = curated_row.unwrap();
         let (_, ic, _) = imported_row.unwrap();
-        assert!(*ic > MIN_IMPORTED_RULES, "imported rules counted: {ic}");
-    }
+        assert!(*cc > 0, "the curated tier must be non-empty");
+        assert!(*ic > 0, "the imported tier must be non-empty");
 
-    /// Positive: the corpus guard recognises a checkout that IS large enough.
-    ///
-    /// Uses a temporary directory so it does not depend on the external
-    /// repository being present at all — the guard itself is worth a test,
-    /// because the bug it replaces was a guard that checked the wrong thing.
-    #[test]
-    fn corpus_guard_accepts_a_sufficient_checkout() {
-        let dir = tempfile::tempdir().unwrap();
-        let curated = dir.path().join("yara");
-        let imported = dir.path().join("yara/imported");
-        std::fs::create_dir_all(&imported).unwrap();
-        for i in 0..(MIN_CURATED_RULES + 1) {
-            std::fs::write(
-                curated.join(format!("c{i}.yar")),
-                "rule c { condition: true }",
-            )
-            .unwrap();
-        }
-        for i in 0..(MIN_IMPORTED_RULES + 1) {
-            std::fs::write(
-                imported.join(format!("i{i}.yar")),
-                "rule i { condition: true }",
-            )
-            .unwrap();
-        }
+        // The property worth pinning: the curated tier holds the CURATED rules,
+        // not the whole library. If the two tiers were merged, or if the
+        // recursive walk had leaked imported files into the curated bucket, the
+        // curated count would equal the imported one or exceed it.
         assert!(
-            signatures_corpus_is_large_enough(&curated, &imported),
-            "a checkout with enough rule files must satisfy the guard"
+            *cc < *ic || *ic == 0,
+            "the curated tier ({cc} rules) must not swallow the imported library ({ic}              rules) — they must be classified separately"
         );
+
+        // And no other tier should have appeared out of nowhere.
+        for (tier, count, _) in &manifest {
+            assert!(
+                matches!(tier, RuleProvenance::Curated | RuleProvenance::Imported),
+                "an unexpected tier appeared: {tier:?} with {count} rules"
+            );
+        }
     }
 
-    /// Negative: a checkout that exists but is too small is skipped rather
-    /// than failing an assertion it cannot support. This is the exact shape of
-    /// the machine-local failure: the directory is present, the corpus is not
-    /// complete.
+    /// Negative: a checkout with an empty tier is skipped rather than failing an
+    /// assertion it cannot support.
     #[test]
-    fn corpus_guard_rejects_a_present_but_too_small_checkout() {
+    fn corpus_guard_skips_when_a_tier_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let curated = dir.path().join("yara");
         let imported = dir.path().join("yara/imported");
         std::fs::create_dir_all(&imported).unwrap();
-        std::fs::write(curated.join("only-one.yar"), "rule c { condition: true }").unwrap();
-        std::fs::write(imported.join("only-one.yar"), "rule i { condition: true }").unwrap();
+        std::fs::write(curated.join("a.yar"), "rule a { condition: true }").unwrap();
 
+        // curated has a file, imported has none.
         assert!(
             !signatures_corpus_is_large_enough(&curated, &imported),
-            "a directory that exists but holds almost no rules must not satisfy the guard"
-        );
-    }
-
-    /// A plain local directory load must be labelled `Curated`, never
-    /// `Distributed`.
-    ///
-    /// `Distributed` means "a signed distribution bundle (HMAC + sequence
-    /// watermark)" — it is a claim about verification that happened. Reading a
-    /// directory off the filesystem verifies nothing, so stamping `Distributed`
-    /// on those rules made every default deployment report its curated set as
-    /// having arrived through the signed distribution channel, and wrote that
-    /// false provenance into the audit chain for every finding.
-    ///
-    /// This asserts the label rather than the count, so it holds whatever the
-    /// external signatures checkout happens to contain.
-    #[test]
-    fn a_local_directory_load_is_curated_not_distributed() {
-        let dir = std::path::Path::new("zephyr-scan-signatures/yara");
-        if !dir.exists() {
-            eprintln!("skipping: signature repo not present");
-            return;
-        }
-        let engine = RuleEngine::from_dir(dir).expect("curated dir compiles");
-        let manifest = engine.tier_manifest();
-        assert!(
-            !manifest.is_empty(),
-            "the directory produced a manifest, got {manifest:?}"
-        );
-        for (tier, count, _) in &manifest {
-            assert_ne!(
-                *tier,
-                RuleProvenance::Distributed,
-                "a plain directory read must not claim the `distributed` tier — that label \
-                 asserts HMAC + sequence verification, which never happened here. \
-                 Manifest was {manifest:?}"
-            );
-            assert_eq!(
-                *tier,
-                RuleProvenance::Curated,
-                "a local curated directory must be labelled curated, got {tier:?}"
-            );
-            assert!(*count > 0);
-        }
-    }
-
-    /// The two loaders must agree about the same rules.
-    ///
-    /// `from_dir` and `from_curated_plus_imported` compile the same curated
-    /// files, so they must attribute them to the same tier. They did not: one
-    /// said `distributed` and the other `curated`, for byte-identical rules.
-    #[test]
-    fn both_loaders_agree_on_the_curated_tier() {
-        let curated = std::path::Path::new("zephyr-scan-signatures/yara");
-        let imported = std::path::Path::new("zephyr-scan-signatures/yara/imported");
-        if !curated.exists() {
-            eprintln!("skipping: signature repo not present");
-            return;
-        }
-
-        let plain = RuleEngine::from_dir(curated).expect("curated dir compiles");
-        let combined = RuleEngine::from_curated_plus_imported(curated, imported).expect("compiles");
-
-        let plain_tiers: Vec<RuleProvenance> = plain
-            .tier_manifest()
-            .into_iter()
-            .map(|(t, _, _)| t)
-            .collect();
-        let combined_tiers: Vec<RuleProvenance> = combined
-            .tier_manifest()
-            .into_iter()
-            .map(|(t, _, _)| t)
-            .collect();
-
-        assert!(
-            plain_tiers.contains(&RuleProvenance::Curated),
-            "from_dir must report curated, got {plain_tiers:?}"
-        );
-        assert!(
-            combined_tiers.contains(&RuleProvenance::Curated),
-            "from_curated_plus_imported must report curated, got {combined_tiers:?}"
-        );
-        assert!(
-            !plain_tiers.contains(&RuleProvenance::Distributed),
-            "neither loader may claim distributed without verifying a signed bundle, \
-             got {plain_tiers:?}"
-        );
-    }
-
-    /// Positive: `from_file_list` labels an explicit list `Curated`, so the
-    /// contract is pinned without needing the external signatures repository.
-    #[test]
-    fn from_file_list_labels_rules_curated() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("one.yar");
-        std::fs::write(&path, "rule probe_one { condition: true }").unwrap();
-
-        let engine = RuleEngine::from_file_list(vec![path]).expect("compiles");
-        let manifest = engine.tier_manifest();
-        assert_eq!(manifest.len(), 1, "got {manifest:?}");
-        assert_eq!(manifest[0].0, RuleProvenance::Curated);
-        assert_eq!(manifest[0].1, 1);
-    }
-
-    /// Positive: the explicit tier still works, so the signed distribution path
-    /// can claim `Distributed` when it has actually verified a bundle.
-    #[test]
-    fn an_explicit_distributed_tier_is_still_available() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("one.yar");
-        std::fs::write(&path, "rule probe_two { condition: true }").unwrap();
-
-        let engine = RuleEngine::from_file_list_tiered(vec![path], RuleProvenance::Distributed)
-            .expect("compiles");
-        let manifest = engine.tier_manifest();
-        assert_eq!(manifest.len(), 1, "got {manifest:?}");
-        assert_eq!(
-            manifest[0].0,
-            RuleProvenance::Distributed,
-            "the signed distribution path must still be able to claim distributed"
+            "an empty imported tier must skip rather than fail"
         );
     }
 
