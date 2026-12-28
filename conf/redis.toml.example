@@ -1,25 +1,64 @@
 # ╔═══════════════════════════════════════════════════════════════════════════╗
-# ║                     ZephyrScan Cache Configuration                        ║
+# ║                    ZephyrScan Redis Configuration                        ║
 # ╠═══════════════════════════════════════════════════════════════════════════╣
 # ║ Include from main config:                                                ║
-# ║   include = ["cache.toml"]                                               ║
+# ║   include = ["redis.toml"]                                               ║
 # ╚═══════════════════════════════════════════════════════════════════════════╝
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  What this file configures
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Redis is used by TWO subsystems, and this is the single place its connection
+# is configured so they cannot disagree about how to reach it:
+#
+#   1. Scan-result cache, L1 tier — verdicts keyed by payload hash, so an
+#      identical payload is not re-scanned. Gated by `enabled` below.
+#
+#   2. Asynchronous task storage — where the state of a `POST
+#      /api/v1/scan/async` task lives, so the follow-up `GET` can find it on
+#      any replica and after a restart. Gated by `[async_tasks] store = "redis"`
+#      in conf/async_tasks.toml, and INDEPENDENT of `enabled` here: you can
+#      share task state through Redis while keeping the verdict cache off.
+#
+# ═══════════════════════════════════════════════════════════════════════════
+#  Renamed from cache.toml
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# This file was called cache.toml.example. It was renamed because Redis grew
+# beyond being the cache's L1 tier, and a file named for one of its two
+# consumers described the system less accurately than one named for the thing it
+# actually configures.
+#
+# THE CONFIGURATION SCHEMA DID NOT CHANGE. The table names below are still
+# [cache] and [cache.redis]. If you already have a conf/cache.toml, it keeps
+# working exactly as it did — nothing reads the file NAME, only the keys inside
+# it. Rename your own copy when convenient and update your `include` list.
+#
+# The `[cache.persistence]` settings further down are NOT Redis — they configure
+# the optional L2 tier, which is PostgreSQL, MySQL or MongoDB. They live here
+# only because they belong to the same [cache] table in the schema. Reporting
+# reuses that same database connection; see conf/report.toml.example.
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  Cache Master Switch
+#  Scan-Result Cache — master switch
 # ═══════════════════════════════════════════════════════════════════════════
 [cache]
 
 # Cache master switch
 #   Type:    Boolean
 #   Values:
-#     true   — Enable multi-level cache (recommended)
-#     false  — Disable cache, every request triggers a fresh scan
+#     true   — Enable the multi-level scan-result cache (recommended)
+#     false  — Disable it; every request triggers a fresh scan
 #   Default: false
 #   Note:    Cache is a performance optimization, not a correctness dependency.
 #            Disabling does not affect scan results.
 #            Query order: Redis (L1) -> Persistence (L2) -> Engine (L3)
+#   Scope:   THIS SWITCH GATES THE VERDICT CACHE ONLY. It does not affect the
+#            Redis connection used for async task storage — that is enabled
+#            separately by `[async_tasks] store = "redis"`. Setting this to
+#            false while task storage uses Redis is a supported combination.
 enabled = false
 
 # Key prefix
@@ -33,11 +72,15 @@ key_prefix = "zephyr"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  L1 — Redis Cache
+#  Redis connection — shared by the cache AND the async task store
 # ═══════════════════════════════════════════════════════════════════════════
 [cache.redis]
 
 # Redis connection string
+#   Note:    Read by both the L1 verdict cache and, when `[async_tasks] store =
+#            "redis"`, the task store. One setting, so the two cannot point at
+#            different instances by one file being edited and the other
+#            forgotten.
 #   Type:    String (URL)
 #   Format:  redis://[user:password@]host:port[/database]
 #   Default: "redis://127.0.0.1:6379"
@@ -63,9 +106,16 @@ ttl_secs = 3600
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  L2 — Persistence Store (Optional)
+#  L2 — Persistence store (optional) — NOT Redis
 #  Uncomment to enable. Backend type: "postgres", "mysql", or "mongodb"
 # ═══════════════════════════════════════════════════════════════════════════
+#
+# These settings are not Redis and are not what this file is named for. They
+# are here only because [cache.persistence] is part of the [cache] table in the
+# configuration schema, which the rename deliberately left unchanged.
+#
+# Two subsystems use this database: the verdict cache's L2 tier, and reporting
+# (scan metadata and feedback persistence). See conf/report.toml.example.
 #
 # [cache.persistence]
 #

@@ -1059,7 +1059,7 @@ impl Settings {
     ///
     /// ```toml
     /// # Pull in other config files (paths relative to the main config)
-    /// include = ["cache.toml", "logging.toml"]
+    /// include = ["redis.toml", "logging.toml"]
     /// ```
     ///
     /// Merge precedence (low to high):
@@ -1844,15 +1844,15 @@ mod tests {
     #[test]
     fn resolve_include_relative_to_main() {
         let main = Path::new("/etc/zephyr/main.toml");
-        let resolved = resolve_include_path(main, "cache.toml");
-        assert_eq!(resolved, PathBuf::from("/etc/zephyr/cache.toml"));
+        let resolved = resolve_include_path(main, "redis.toml");
+        assert_eq!(resolved, PathBuf::from("/etc/zephyr/redis.toml"));
     }
 
     #[test]
     fn resolve_include_absolute() {
         let main = Path::new("/etc/zephyr/main.toml");
-        let resolved = resolve_include_path(main, "/etc/other/cache.toml");
-        assert_eq!(resolved, PathBuf::from("/etc/other/cache.toml"));
+        let resolved = resolve_include_path(main, "/etc/other/redis.toml");
+        assert_eq!(resolved, PathBuf::from("/etc/other/redis.toml"));
     }
 
     // ─── Rule distribution ──────────────────────────────────────────────

@@ -459,13 +459,32 @@ fn every_settings_section_has_an_example_file() {
         .collect::<Vec<_>>();
     assert!(!sections.is_empty());
 
+    // Section name -> example file, for the sections whose file is NOT named
+    // after the section.
+    //
+    // This test used to assume `conf/{section}.toml.example`, which was true of
+    // every section until Redis's file was renamed. The `[cache]` section is
+    // documented in `redis.toml.example`, because that file configures the Redis
+    // connection — which serves both the L1 verdict cache and the async task
+    // store — and naming it after one of its two consumers described the system
+    // less accurately than naming it for what it configures.
+    //
+    // The mapping is explicit rather than assumed so a future rename is a
+    // deliberate entry here instead of a test failure that has to be decoded.
+    let overrides: &[(&str, &str)] = &[("cache", "redis.toml.example")];
+
     let mut missing = Vec::new();
     for section in &sections {
         // The server section is documented in the main example file.
         if section == "server" {
             continue;
         }
-        let example = conf_dir().join(format!("{section}.toml.example"));
+        let file = overrides
+            .iter()
+            .find(|(s, _)| s == section)
+            .map(|(_, f)| (*f).to_string())
+            .unwrap_or_else(|| format!("{section}.toml.example"));
+        let example = conf_dir().join(&file);
         if !example.is_file() {
             missing.push(format!("{} (expected {})", section, example.display()));
         }

@@ -81,7 +81,7 @@ callback_hmac_key = ""
 #               SINGLE instance. Lost on restart, and wrong behind a load
 #               balancer with more than one replica.
 #     "redis"   Shared by every replica, survives a restart. Reuses the
-#               connection in [cache.redis] — see conf/cache.toml.example — so
+#               connection in [cache.redis] — see conf/redis.toml.example — so
 #               there is one Redis configuration in your deployment rather than
 #               two that can disagree. Independent of cache.enabled, so you can
 #               share task state while keeping the verdict cache off.

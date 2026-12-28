@@ -362,7 +362,7 @@ conf/
 ├── scan.toml          # Scan pipeline
 ├── llm.toml           # LLM (prompts in prompts/)
 ├── sandbox.toml       # Sandbox (optional)
-├── cache.toml         # Redis → Database
+├── redis.toml         # Redis (L1 cache + task store)
 ├── logging.toml       # Structured logs + rotation
 ├── report.toml        # Scan reporting
 ├── acl.toml           # IP allowlist + API keys

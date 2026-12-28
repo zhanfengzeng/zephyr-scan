@@ -10,7 +10,7 @@
 # ║   ├── scan.toml.example         ← Scan pipeline config                   ║
 # ║   ├── llm.toml.example          ← LLM analysis config                    ║
 # ║   ├── sandbox.toml.example      ← Sandbox analysis config                ║
-# ║   ├── cache.toml.example        ← Cache config                           ║
+# ║   ├── redis.toml.example        ← Cache config                           ║
 # ║   ├── logging.toml.example      ← Logging config                         ║
 # ║   ├── report.toml.example       ← Reporting config                       ║
 # ║   ├── acl.toml.example          ← Access control (IP + API key)          ║
@@ -32,7 +32,7 @@
 # ║   cp conf/scan.toml.example       conf/scan.toml                         ║
 # ║   cp conf/llm.toml.example        conf/llm.toml                          ║
 # ║   cp conf/sandbox.toml.example    conf/sandbox.toml                      ║
-# ║   cp conf/cache.toml.example      conf/cache.toml                        ║
+# ║   cp conf/redis.toml.example      conf/redis.toml                        ║
 # ║   cp conf/logging.toml.example    conf/logging.toml                      ║
 # ║   cp conf/report.toml.example     conf/report.toml                       ║
 # ║   cp conf/cdr.toml.example        conf/cdr.toml                          ║
@@ -83,7 +83,7 @@
 # then uncomment the line below. An include naming a file that does not exist is
 # reported at WARN level on startup rather than being silently ignored, so a typo
 # or a failed ConfigMap mount cannot quietly revert a section to defaults.
-#include = ["scan.toml", "llm.toml", "cache.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml", "tls.toml", "reload.toml"]
+#include = ["scan.toml", "llm.toml", "redis.toml", "logging.toml", "report.toml", "acl.toml", "cdr.toml", "siem.toml", "slo.toml", "rbac.toml", "tenancy.toml", "rules_dist.toml", "tls.toml", "reload.toml"]
 include = []
 
 

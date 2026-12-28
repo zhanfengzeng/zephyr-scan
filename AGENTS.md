@@ -111,7 +111,7 @@ conf/
 ├── zephyrscan.toml.example   ← Main config (server + includes)
 ├── scan.toml.example         ← Scan pipeline (structured + binary)
 ├── llm.toml.example          ← LLM
-├── cache.toml.example        ← Cache
+├── redis.toml.example        ← Redis: L1 verdict cache + async task store
 ├── logging.toml.example      ← Logging (with rotation)
 ├── report.toml.example       ← Reporting
 ├── acl.toml.example          ← Access control (IP + API key)
@@ -128,6 +128,11 @@ conf/
 ```
 
 Files are included via the `include` key. Precedence: included files < main file < env vars.
+
+`redis.toml.example` was called `cache.toml.example`. The **configuration schema
+did not change** — the tables are still `[cache]` and `[cache.redis]`, so an
+existing `conf/cache.toml` keeps working exactly as before. Nothing reads the
+file name, only the keys inside it.
 
 ## Testing Requirements
 

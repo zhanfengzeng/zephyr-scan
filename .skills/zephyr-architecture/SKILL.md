@@ -160,7 +160,7 @@ conf/
 ├── zephyrscan.toml    ← Main (server + include)
 ├── scan.toml          ← Scan pipeline
 ├── llm.toml           ← LLM
-├── cache.toml         ← Cache
+├── redis.toml         ← Redis (L1 cache + task store)
 ├── logging.toml       ← Logging (with rotation)
 └── report.toml        ← Reporting
 ```

@@ -1153,7 +1153,7 @@ Pull other TOML files into the main config via the `include` key:
 
 ```toml
 # Paths relative to the main config file, or absolute
-include = ["cache.toml", "logging.toml"]
+include = ["redis.toml", "logging.toml"]
 ```
 
 Included files have lower precedence than the main file — keys in the main file override included files of the same name. Useful for splitting config by responsibility.
