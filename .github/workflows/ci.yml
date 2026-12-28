@@ -102,6 +102,14 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+      # The cheap `--check` above compares the documents against facts.json,
+      # which proves they agree with each other but NOT that the number is true
+      # — `tests` is hand-maintained, so it can go stale while CI stays green.
+      # It did: the suite ran 965 while facts.json, README and docs/testing.md
+      # all said 889, and the docs check passed. Running the suite here is
+      # already paid for, so this grounds the number at the same time.
+      - name: Facts consistency against the real test run
+        run: python3 scripts/facts.py --check --against-run
       - name: Real-backend integration tests (redis + postgres)
         if: matrix.os == 'ubuntu-latest'
         env:

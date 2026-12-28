@@ -20,7 +20,27 @@ Detection is deliberately split (remediation-tracking-2026-12-28):
 Usage:
   facts.py --set tests=849 detection=89.0 ...   # update the truth
   facts.py --check                               # verify every doc matches
+  facts.py --check --against-run                 # ...and that the test count is real
   facts.py                                        # print the truth
+
+Why --against-run exists
+------------------------
+
+``--check`` compares the documents against ``docs/facts.json`` — it proves
+they agree with each other, NOT that the number is true. ``tests`` is
+hand-maintained, so it can drift from reality indefinitely while CI stays
+green: the documents and the truth-holder all repeat the same stale number.
+
+That is not hypothetical. On 2026-12-28 the suite ran 965 tests while
+``facts.json``, README.md and docs/testing.md all said 889, and
+``facts.py --check`` reported "all documented numbers agree" — correctly, and
+uselessly.
+
+``--against-run`` executes ``cargo test --all-targets`` and compares the
+measured total against ``facts.json``, so the number is grounded. It is
+opt-in rather than the default because it compiles and runs the whole suite,
+which is too slow for a docs-only check; CI runs the cheap form on every push
+and this one in the test job, where the suite has just run anyway.
 """
 from __future__ import annotations
 
@@ -126,10 +146,71 @@ def check(facts: dict) -> list[str]:
     return problems
 
 
+def measured_test_count() -> tuple[int, int] | None:
+    """Run the suite the way CI does and return (passed, failed).
+
+    Returns None when cargo is unavailable, so the caller can report that it
+    could not verify rather than silently passing.
+    """
+    import shutil
+    import subprocess
+
+    if shutil.which("cargo") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["cargo", "test", "--all-targets"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            # The suite takes minutes on a cold build; a bound is better than
+            # hanging a CI step forever.
+            timeout=1800,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+    passed = failed = 0
+    # One "test result:" line per test binary.
+    for m in re.finditer(
+        r"^test result: \w+\. (\d+) passed; (\d+) failed;", proc.stdout, re.M
+    ):
+        passed += int(m.group(1))
+        failed += int(m.group(2))
+    if passed == 0 and failed == 0:
+        return None
+    return passed, failed
+
+
+def check_against_run(facts: dict) -> list[str]:
+    """Compare the recorded test count against what the suite actually runs."""
+    measured = measured_test_count()
+    if measured is None:
+        return [
+            "could not run `cargo test --all-targets` to verify the test count "
+            "(is cargo on PATH?)"
+        ]
+    passed, failed = measured
+    problems: list[str] = []
+    if failed:
+        problems.append(f"the test run reported {failed} failing test(s)")
+    if passed != facts["tests"]:
+        problems.append(
+            f"docs/facts.json says tests={facts['tests']} but the suite actually runs "
+            f"{passed} passing — update with `facts.py --set tests={passed}`"
+        )
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--set", nargs="*", default=[], help="key=value updates")
     ap.add_argument("--check", action="store_true", help="verify docs match facts.json")
+    ap.add_argument(
+        "--against-run",
+        action="store_true",
+        help="with --check: also run the suite and verify the test count is real",
+    )
     args = ap.parse_args()
 
     facts = load()
@@ -151,13 +232,25 @@ def main() -> int:
 
     if args.check:
         problems = check(facts)
+        if args.against_run:
+            problems += check_against_run(facts)
         if problems:
             print(f"facts --check: {len(problems)} mismatch(es):")
             for p in problems:
                 print(f"  {p}")
             print("\nUpdate docs/facts.json (--set) or the documents to agree.")
             return 1
-        print("facts --check: all documented numbers agree with docs/facts.json")
+        if args.against_run:
+            print(
+                "facts --check --against-run: documents agree with docs/facts.json, "
+                "and the recorded test count matches a real run"
+            )
+        else:
+            print("facts --check: all documented numbers agree with docs/facts.json")
+            print(
+                "  (note: this compares documents against facts.json, not against reality — "
+                "use --check --against-run to verify the test count)"
+            )
         return 0
 
     print(json.dumps(facts, indent=2, sort_keys=True))
