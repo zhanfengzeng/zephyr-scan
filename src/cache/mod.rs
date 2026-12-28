@@ -371,11 +371,26 @@ mod tests {
 
     // ── R6: policy generation in keys ──────────────────────────────────
 
+    /// Serialises the tests in this module that change the process-global
+    /// policy generation.
+    ///
+    /// `POLICY_GENERATION` is one `AtomicU64` for the whole process, and
+    /// `cargo test` runs tests in parallel, so `generation_bump_changes_keys`
+    /// used to bump it while other tests were deriving keys from it. Holding
+    /// this lock for the duration keeps the mutation and its assertions
+    /// together. Tests that only *read* a key still strip the generation before
+    /// comparing, because they cannot rely on holding this lock.
+    static GENERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Positive: bumping the policy generation changes every cache key, so a
     /// verdict cached under the old policy cannot be served under the new
     /// one — the fix for "stale up to TTL after reload / rule hot-update".
     #[test]
     fn generation_bump_changes_keys() {
+        let _guard = match GENERATION_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let a = key_for_tenant("zc", "t1", b"payload");
         bump_policy_generation();
         let b = key_for_tenant("zc", "t1", b"payload");
@@ -430,13 +445,40 @@ mod tests {
         );
     }
 
-    /// Boundary: the same tenant and payload always produce the same key.
+    /// Boundary: the same tenant and payload always produce the same key —
+    /// within one policy generation.
+    ///
+    /// The generation is stripped before comparing, for the same reason
+    /// `default_tenant_keeps_unscoped_key` above strips it: `policy_generation()`
+    /// is a **process-global** counter, and `generation_bump_changes_keys`
+    /// below increments it. Running the suite in parallel therefore made this
+    /// test fail with `g1` against `g3` — not because key derivation is
+    /// non-deterministic, but because a sibling test had bumped the counter
+    /// between the two calls. The property being asserted (same inputs → same
+    /// key, generation aside) is unchanged; only the shared mutable state is
+    /// excluded from the comparison.
     #[test]
     fn tenant_key_is_deterministic() {
         let body = b"<root>x</root>";
+        let strip = |k: String| {
+            k.split_once(":g")
+                .and_then(|(_, rest)| rest.split_once(':').map(|(_, hash)| hash.to_string()))
+                .unwrap_or(k)
+        };
+        let a = key_for_tenant("z", "acme", body);
+        let b = key_for_tenant("z", "acme", body);
         assert_eq!(
-            key_for_tenant("z", "acme", body),
-            key_for_tenant("z", "acme", body)
+            strip(a.clone()),
+            strip(b),
+            "same tenant and payload, same key"
+        );
+
+        // And the generation that IS embedded must be the current one — the
+        // stripping above must not be hiding a genuinely absent generation.
+        let gen = policy_generation();
+        assert!(
+            a.contains(&format!(":g{gen}:")),
+            "the key must embed the current policy generation {gen}, got {a}"
         );
     }
 

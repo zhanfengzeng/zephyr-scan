@@ -184,7 +184,10 @@ fn declares_content_type(name: &str, value: &str) -> bool {
 /// every qualifying run.
 fn is_pure_base64(value: &str) -> bool {
     let n = value.len();
-    if n < 32 || n % 4 != 0 {
+    // `is_multiple_of` rather than `% 4 != 0`: clippy 1.100 flags the manual
+    // form, and CI runs with `RUSTFLAGS="-D warnings"`, so the lint is a build
+    // error there.
+    if n < 32 || !n.is_multiple_of(4) {
         return false;
     }
     // Padding only at the tail, at most two characters.

@@ -179,10 +179,45 @@ mod tests {
         }
     }
 
-    /// Restore the process-global config after every test in this module
-    /// — deep_health reads it, and a leaked enabled config would change
-    /// another test's endpoint output.
-    struct Restore;
+    /// Serialise the tests in this module that touch the process-global alert
+    /// config, and restore it afterwards.
+    ///
+    /// # The bug this fixes
+    ///
+    /// `ALERT_CONFIG` is a `OnceLock<RwLock<AlertConfig>>` — one value for the
+    /// whole process. Three tests here call `set_config`, and the old guard only
+    /// reset it *on drop*; it did nothing to stop two tests running at once
+    /// from writing and reading the same slot. Under `cargo test` with the
+    /// default parallelism they therefore clobbered each other, and
+    /// `default_is_off_and_config_round_trips` failed with
+    /// `left: "" right: "secret"` — its own `hmac_key` had been reset by a
+    /// sibling test dropping its `Restore` between the write and the assertion.
+    ///
+    /// It passed in isolation and failed in company, which is the worst shape a
+    /// test bug can take: it looks like a flaky product rather than a broken
+    /// test. Holding a mutex for the whole test fixes both halves — the
+    /// serialisation while it runs, and the reset when it ends.
+    struct Restore(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    /// Guards `ALERT_CONFIG` across the tests in this module.
+    static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl Restore {
+        fn acquire() -> Self {
+            // A poisoned lock means a previous test panicked while holding it.
+            // Recovering is right here: the config slot itself is a plain value
+            // that `Drop` is about to overwrite anyway, so refusing to run the
+            // remaining tests would turn one panic into many.
+            let guard = match CONFIG_LOCK.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Start from a known state rather than whatever the last test left.
+            set_config(AlertConfig::default());
+            Restore(guard)
+        }
+    }
+
     impl Drop for Restore {
         fn drop(&mut self) {
             set_config(AlertConfig::default());
@@ -244,7 +279,7 @@ mod tests {
             vec!["malicious".to_string(), "error".to_string()]
         );
 
-        let _restore = Restore;
+        let _restore = Restore::acquire();
         set_config(cfg(true, "http://example/hook", "secret", &["malicious"]));
         assert_eq!(current().url, "http://example/hook");
         assert_eq!(current().hmac_key, "secret");
@@ -255,7 +290,7 @@ mod tests {
     /// nor dispatches — the early return is the whole contract here.
     #[test]
     fn fire_on_disabled_config_is_a_silent_no_op() {
-        let _restore = Restore;
+        let _restore = Restore::acquire();
         set_config(AlertConfig::default());
         fire_if_matching(&malicious_report("no-op"), "t");
     }
@@ -266,7 +301,7 @@ mod tests {
     /// the configured key when one is set.
     #[tokio::test]
     async fn webhook_is_delivered_signed_and_metadata_only() {
-        let _restore = Restore;
+        let _restore = Restore::acquire();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

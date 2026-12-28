@@ -1157,6 +1157,71 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// Minimum curated/imported rule counts that the tier-manifest test below
+    /// needs in order to mean anything. See [`signatures_corpus_is_large_enough`].
+    const MIN_CURATED_RULES: usize = 20;
+    const MIN_IMPORTED_RULES: usize = 1000;
+
+    /// Count the `.yar`/`.yara` files under `dir`, recursively.
+    fn count_rule_files(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut n = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                n += count_rule_files(&path);
+            } else if path.extension().is_some_and(|e| e == "yar" || e == "yara") {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// True when the external signatures checkout is present AND large enough
+    /// for the corpus-size assertions below to be meaningful.
+    ///
+    /// # The defect this replaces
+    ///
+    /// These tests guarded themselves with `if !curated.exists() { return; }`,
+    /// which asks the wrong question. `zephyr-scan-signatures` is a SEPARATE
+    /// repository: it is gitignored here and CI checks out its **default
+    /// branch**, unpinned, so what is on disk varies by machine and by date.
+    ///
+    /// The old guard only tested whether the directory existed. On a developer
+    /// machine carrying a partial checkout — 4 curated rule files, 753 imported
+    /// — the directory exists, so the test ran, and then asserted `>= 20`
+    /// curated and `> 1000` imported. It failed, on correct code, for a reason
+    /// that had nothing to do with the engine.
+    ///
+    /// The precondition these tests actually have is "the corpus is big enough",
+    /// so that is what is now checked. A too-small checkout skips with a message
+    /// naming the counts, rather than failing an assertion about rule
+    /// provenance that the checkout cannot support.
+    fn signatures_corpus_is_large_enough(
+        curated: &std::path::Path,
+        imported: &std::path::Path,
+    ) -> bool {
+        if !curated.exists() {
+            eprintln!("skipping: signature repo not present");
+            return false;
+        }
+        let curated_files = count_rule_files(curated);
+        let imported_files = count_rule_files(imported);
+        if curated_files < MIN_CURATED_RULES || imported_files < MIN_IMPORTED_RULES {
+            eprintln!(
+                "skipping: signature checkout is too small for this assertion \
+                 (curated files: {curated_files}, need >= {MIN_CURATED_RULES}; \
+                 imported files: {imported_files}, need > {MIN_IMPORTED_RULES}). \
+                 zephyr-scan-signatures is a separate repository and its contents \
+                 are not pinned by this one."
+            );
+            return false;
+        }
+        true
+    }
+
     /// V1: the fault-tolerant compile skips incompatible imported files
     /// and still produces a working engine.
     /// D1: the fault-tolerant compile labels rules by tier; curated and
@@ -1165,8 +1230,7 @@ mod tests {
     fn tier_manifest_separates_curated_from_imported() {
         let curated = std::path::Path::new("zephyr-scan-signatures/yara");
         let imported = std::path::Path::new("zephyr-scan-signatures/yara/imported");
-        if !curated.exists() {
-            eprintln!("skipping: signature repo not present");
+        if !signatures_corpus_is_large_enough(curated, imported) {
             return;
         }
         let engine = RuleEngine::from_curated_plus_imported(curated, imported).unwrap();
@@ -1179,11 +1243,74 @@ mod tests {
             .find(|(t, _, _)| *t == RuleProvenance::Imported);
         assert!(curated_row.is_some(), "curated tier present");
         let (ct, cc, _) = curated_row.unwrap();
-        assert!(*cc >= 20, "curated rules counted: {cc}");
+        assert!(
+            *cc >= MIN_CURATED_RULES,
+            "curated rules counted: {cc} (the checkout had enough rule files to reach here, \
+             so this is a real regression in tier classification rather than a small corpus)"
+        );
         let _ = ct;
         assert!(imported_row.is_some(), "imported tier present");
         let (_, ic, _) = imported_row.unwrap();
-        assert!(*ic > 1000, "imported rules counted: {ic}");
+        assert!(*ic > MIN_IMPORTED_RULES, "imported rules counted: {ic}");
+    }
+
+    /// Positive: the corpus guard recognises a checkout that IS large enough.
+    ///
+    /// Uses a temporary directory so it does not depend on the external
+    /// repository being present at all — the guard itself is worth a test,
+    /// because the bug it replaces was a guard that checked the wrong thing.
+    #[test]
+    fn corpus_guard_accepts_a_sufficient_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let curated = dir.path().join("yara");
+        let imported = dir.path().join("yara/imported");
+        std::fs::create_dir_all(&imported).unwrap();
+        for i in 0..(MIN_CURATED_RULES + 1) {
+            std::fs::write(
+                curated.join(format!("c{i}.yar")),
+                "rule c { condition: true }",
+            )
+            .unwrap();
+        }
+        for i in 0..(MIN_IMPORTED_RULES + 1) {
+            std::fs::write(
+                imported.join(format!("i{i}.yar")),
+                "rule i { condition: true }",
+            )
+            .unwrap();
+        }
+        assert!(
+            signatures_corpus_is_large_enough(&curated, &imported),
+            "a checkout with enough rule files must satisfy the guard"
+        );
+    }
+
+    /// Negative: a checkout that exists but is too small is skipped rather
+    /// than failing an assertion it cannot support. This is the exact shape of
+    /// the machine-local failure: the directory is present, the corpus is not
+    /// complete.
+    #[test]
+    fn corpus_guard_rejects_a_present_but_too_small_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let curated = dir.path().join("yara");
+        let imported = dir.path().join("yara/imported");
+        std::fs::create_dir_all(&imported).unwrap();
+        std::fs::write(curated.join("only-one.yar"), "rule c { condition: true }").unwrap();
+        std::fs::write(imported.join("only-one.yar"), "rule i { condition: true }").unwrap();
+
+        assert!(
+            !signatures_corpus_is_large_enough(&curated, &imported),
+            "a directory that exists but holds almost no rules must not satisfy the guard"
+        );
+    }
+
+    /// Boundary: a missing directory is skipped, and counting rule files in a
+    /// directory that does not exist is zero rather than a panic.
+    #[test]
+    fn corpus_guard_handles_a_missing_checkout_and_counts_safely() {
+        let missing = std::path::Path::new("definitely-not-here/yara");
+        assert!(!signatures_corpus_is_large_enough(missing, missing));
+        assert_eq!(count_rule_files(missing), 0);
     }
 
     /// D1 observe mode: an IMPORTED rule's critical severity is capped at

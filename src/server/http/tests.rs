@@ -2081,3 +2081,132 @@ async fn scan_replay_without_report_store_is_503() {
     let body = json_body(res).await;
     assert_eq!(body["error"], "report store unavailable");
 }
+
+// ─── route registration (regression guard) ───────────────────────────────
+
+/// Every documented operational endpoint must be registered with the DEFAULT
+/// configuration.
+///
+/// # The defect this exists to prevent
+///
+/// Fourteen operator-facing routes were registered inside the
+/// `if report.api_enabled { ... }` block in `router()`. That switch defaults to
+/// **false**, so on a fresh clone — and in every deployment that has not
+/// enabled reporting — all of them answered `404`:
+///
+/// * `GET /health/deep` — the deep health probe, the endpoint a load balancer
+///   is told to use;
+/// * config drift, rule linting, scan diffing, alerting state, audit-chain
+///   verification, quarantine listing, key generation, rule testing.
+///
+/// None of them touches the report database, and the setting that hid them is
+/// documented as "Expose reporting HTTP API". `docs/api.md` documents each of
+/// them unconditionally. So an operator who followed the documentation found
+/// a 404 and had no way to distinguish "this feature is off" from "you have the
+/// wrong URL" — and no way to turn it on, because nothing said it was related
+/// to reporting.
+///
+/// This asserts registration, not behaviour: each route must answer with
+/// something other than `404 Not Found` from the ROUTER. A feature that is
+/// disabled still answers with its own documented shape.
+#[tokio::test]
+async fn operational_endpoints_are_registered_with_default_settings() {
+    // Default settings — in particular report.api_enabled = false, which is
+    // exactly the condition that used to hide these.
+    let app = app();
+
+    let operational: &[(&str, &str)] = &[
+        ("/health/deep", "GET"),
+        ("/api/v1/config/drift", "GET"),
+        ("/api/v1/rules/lint", "GET"),
+        ("/api/v1/alerts/status", "GET"),
+        ("/api/v1/quarantine/list", "GET"),
+        ("/api/v1/audit/verify", "GET"),
+        ("/api/v1/scan/diff", "POST"),
+        ("/api/v1/rules/test", "POST"),
+        ("/api/v1/keys/generate", "POST"),
+    ];
+
+    let mut missing = Vec::new();
+    for (path, method) in operational {
+        let req = Request::builder()
+            .method(*method)
+            .uri(*path)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        // 404 from axum's router means the path is not registered at all. Any
+        // other status — 200, 400, 503, 403 — means it IS registered and the
+        // handler answered.
+        if res.status() == axum::http::StatusCode::NOT_FOUND {
+            missing.push(format!("{method} {path}"));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "these documented endpoints are not registered under the default configuration \
+         (report.api_enabled = false):\n  {}\n\n\
+         They must be registered unconditionally. Whether the feature behind each one is \
+         enabled is that feature's own config's business — a disabled endpoint answers with \
+         its own documented shape, it does not vanish from the router.",
+        missing.join("\n  ")
+    );
+}
+
+/// Positive: the core endpoints are registered with the default configuration
+/// too. Included so a future refactor of `router()` cannot silently drop one of
+/// the routes every deployment depends on.
+#[tokio::test]
+async fn core_endpoints_are_registered_with_default_settings() {
+    let app = app();
+    let core = [
+        "/health",
+        "/ready",
+        "/api/v1/status",
+        "/api/v1/capabilities",
+        "/metrics",
+        "/api/v1/openapi.json",
+        "/api/v1/rules/reputation",
+    ];
+    for path in core {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_ne!(
+            res.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{path} must always be registered"
+        );
+    }
+}
+
+/// Switch: the report endpoints ARE still gated on `report.api_enabled`, which
+/// is what that setting says it does. Turning it on must register them — so
+/// this fix did not simply delete the switch's effect.
+#[tokio::test]
+async fn report_endpoints_appear_only_when_the_report_api_is_enabled() {
+    let disabled = app();
+    for path in ["/api/v1/report/summary", "/api/v1/report/recent"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = disabled.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{path} must stay gated behind report.api_enabled"
+        );
+    }
+
+    let mut settings = Settings::default();
+    settings.report.api_enabled = true;
+    let enabled = app_with(settings);
+    for path in ["/api/v1/report/summary", "/api/v1/report/recent"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = enabled.clone().oneshot(req).await.unwrap();
+        assert_ne!(
+            res.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{path} must be registered when report.api_enabled = true"
+        );
+    }
+}

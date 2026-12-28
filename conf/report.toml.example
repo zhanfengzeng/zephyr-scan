@@ -34,10 +34,27 @@ enabled = false
 # Expose reporting HTTP API
 #   Type:    Boolean
 #   Values:
-#     true   — Expose /api/v1/report/* endpoints
-#     false  — CLI only, no HTTP endpoints (default)
+#     true   — Expose the report-QUERY endpoints:
+#                /api/v1/report/summary, /api/v1/report/recent,
+#                /api/v1/report/trend, /api/v1/coverage/trend,
+#                /api/v1/correlation
+#     false  — CLI only, no report endpoints (default)
 #   Default: false
 #   Note:    CLI mode is unaffected by this switch
+#   Scope:   THIS GATES REPORT QUERIES AND NOTHING ELSE.
+#
+#            Every other operational endpoint — /health/deep,
+#            /api/v1/config/drift, /api/v1/rules/lint, /api/v1/scan/diff,
+#            /api/v1/alerts/status, /api/v1/audit/verify,
+#            /api/v1/quarantine/list, /api/v1/keys/generate,
+#            /api/v1/scan/replay/{id} — is registered whether this is true or
+#            false. None of them reads the report database, so none of them is
+#            affected by this setting.
+#
+#            An earlier build registered all of them inside this switch, which
+#            meant a default deployment returned 404 for /health/deep and eight
+#            other documented endpoints. See docs/api.md; a regression test
+#            now fails if any of them moves back behind it.
 api_enabled = false
 
 # Data retention days

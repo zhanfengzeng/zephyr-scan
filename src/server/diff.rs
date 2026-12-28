@@ -198,16 +198,17 @@ mod tests {
     /// reliably non-clean in every environment.
     const EICAR: &str = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
+    /// A benign payload that must scan clean. Named because the test asserts
+    /// on its byte length as well as its verdict — see below.
+    const BENIGN: &str = "<doc><note>ordinary clinical message</note></doc>";
+
     /// Positive: a benign payload vs a detectably malicious one reports
     /// verdict_changed, per-side sizes, and attributes rules to the side
     /// that fired them.
     #[tokio::test]
     async fn diff_reports_verdict_change_and_attribution() {
         let res = app()
-            .oneshot(diff_request(
-                &b64("<doc><note>ordinary clinical message</note></doc>"),
-                &b64(EICAR),
-            ))
+            .oneshot(diff_request(&b64(BENIGN), &b64(EICAR)))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -215,7 +216,17 @@ mod tests {
         assert_eq!(body["verdict_changed"], true);
         assert_eq!(body["verdict_a"], "clean");
         assert_ne!(body["verdict_b"], "clean");
-        assert_eq!(body["size_a"], 46);
+        // Derived from the literal rather than hard-coded. The previous
+        // version asserted `46`, but the payload below is 49 bytes, so the
+        // assertion failed against a correct implementation — a magic number
+        // that silently goes stale the moment the sample string is edited.
+        // Pinning the relationship instead of the number keeps the test about
+        // what it means: the reported size is the size of the payload.
+        assert_eq!(
+            body["size_a"],
+            BENIGN.len(),
+            "size_a must be the byte length of the benign payload"
+        );
         assert_eq!(body["size_b"], EICAR.len());
         // The malicious side carries findings the clean side lacks —
         // attribution is the endpoint's whole point.

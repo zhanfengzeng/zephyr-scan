@@ -79,25 +79,61 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/rules/rollback", post(rules_rollback))
         .route("/api/v1/rules/redo", post(rules_redo));
 
-    // Report API — only registered when report.api_enabled = true.
+    // Report API — only registered when report.api_enabled = true. These are the
+    // endpoints that QUERY the report database, so gating them on the switch
+    // that exposes that database is what the setting says it does.
     if state.settings().report.api_enabled {
         router = router
             .route("/api/v1/report/summary", get(report_summary))
             .route("/api/v1/report/recent", get(report_recent))
             .route("/api/v1/report/trend", get(report_trend))
             .route("/api/v1/coverage/trend", get(coverage_trend))
-            .route("/api/v1/correlation", get(correlation_check))
-            .route("/api/v1/scan/replay/{id}", post(scan_replay))
-            .route("/api/v1/rules/test", post(rules_test))
-            .route("/api/v1/config/drift", get(config_drift))
-            .route("/api/v1/alerts/status", get(alerts_status))
-            .route("/api/v1/scan/diff", post(scan_diff_pub))
-            .route("/health/deep", get(deep_health))
-            .route("/api/v1/rules/lint", get(rules_lint))
-            .route("/api/v1/audit/verify", get(audit_verify))
-            .route("/api/v1/quarantine/list", get(quarantine_list))
-            .route("/api/v1/keys/generate", post(key_generate))
+            .route("/api/v1/correlation", get(correlation_check));
     }
+
+    // Operational endpoints — ALWAYS registered.
+    //
+    // These used to sit inside the `report.api_enabled` block above, and that
+    // was a real defect rather than a design choice. `report.api_enabled`
+    // defaults to **false**, so on a fresh clone — and in every deployment that
+    // has not enabled reporting — all fourteen of these answered `404`:
+    //
+    //   GET  /health/deep            the deep health probe itself
+    //   GET  /api/v1/config/drift    config drift detection
+    //   GET  /api/v1/rules/lint      rule linting
+    //   POST /api/v1/scan/diff       scan diffing
+    //   GET  /api/v1/alerts/status   alerting state
+    //   GET  /api/v1/audit/verify    audit-chain verification
+    //   GET  /api/v1/quarantine/list quarantine listing
+    //   POST /api/v1/keys/generate   API key generation
+    //   POST /api/v1/rules/test      rule testing against a sample
+    //
+    // None of them reads the report database, and the setting that gated them
+    // is documented as "Expose reporting HTTP API" — nothing about health,
+    // linting or key generation. So an operator who read `docs/api.md` and
+    // configured alerting had no alerting endpoint, and `/health/deep` — the
+    // endpoint a load balancer is told to probe — was missing entirely.
+    //
+    // Whether each feature is ENABLED remains its own config's business: they
+    // answer with their own "disabled" shape (404/503/200 as documented) rather
+    // than vanishing from the router. An endpoint that disappears cannot tell
+    // an operator that it is off; it can only tell them they typed the URL
+    // wrong.
+    router = router
+        .route("/api/v1/rules/test", post(rules_test))
+        .route("/api/v1/config/drift", get(config_drift))
+        .route("/api/v1/alerts/status", get(alerts_status))
+        .route("/api/v1/scan/diff", post(scan_diff_pub))
+        // Replay reads a stored scan, so it needs the report store — but when
+        // there isn't one it must SAY SO with a 503, not disappear. The
+        // documented contract is that an operator gets a visible refusal, and
+        // `scan_replay_without_report_store_is_503` asserts exactly that.
+        .route("/api/v1/scan/replay/{id}", post(scan_replay))
+        .route("/health/deep", get(deep_health))
+        .route("/api/v1/rules/lint", get(rules_lint))
+        .route("/api/v1/audit/verify", get(audit_verify))
+        .route("/api/v1/quarantine/list", get(quarantine_list))
+        .route("/api/v1/keys/generate", post(key_generate));
 
     // Concurrency limit + per-request deadline. `server.max_concurrency`
     // caps in-flight scans (excess requests wait for a permit); a request

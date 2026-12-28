@@ -439,6 +439,37 @@ Per-dependency health check — every component the scan path depends on
 (rules, IOC, AI model, cache, report store, provenance, policy DSL,
 alerts). Returns "healthy" or "degraded" with per-component status.
 
+#### Which endpoints `report.api_enabled` gates
+
+**Only the report-query endpoints.** With `report.api_enabled = false` (the
+default) these four are not registered, and return `404`:
+
+| Gated on `report.api_enabled` |
+|---|
+| `GET /api/v1/report/summary` |
+| `GET /api/v1/report/recent` |
+| `GET /api/v1/report/trend` |
+| `GET /api/v1/coverage/trend`, `GET /api/v1/correlation` |
+
+Everything else documented in this file — including `/health/deep`,
+`/api/v1/config/drift`, `/api/v1/rules/lint`, `/api/v1/scan/diff`,
+`/api/v1/alerts/status`, `/api/v1/audit/verify`, `/api/v1/quarantine/list`,
+`/api/v1/keys/generate` and `/api/v1/scan/replay/{id}` — is **always
+registered**, regardless of that setting.
+
+This is worth stating because it was previously wrong. All fourteen of those
+operational endpoints sat inside the `report.api_enabled` block in the router,
+and since that switch defaults to `false`, they returned `404` on a fresh clone
+and in every deployment that had not enabled reporting — including
+`/health/deep`, the probe a load balancer is pointed at. None of them reads the
+report database, and the setting is documented as "Expose reporting HTTP API",
+so there was no way for an operator to discover the connection. Whether each
+feature is *enabled* is still decided by its own config; a disabled feature now
+answers with its own documented shape instead of vanishing from the router.
+
+`operational_endpoints_are_registered_with_default_settings` in
+`src/server/http/tests.rs` fails if any of them is moved back behind a switch.
+
 ### `GET /api/v1/alerts/status`
 
 The webhook alert configuration: enabled, URL configured, HMAC
