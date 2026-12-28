@@ -49,16 +49,24 @@ pub(crate) async fn scan_uncached(
     key: &str,
     payload_hash: &str,
     tenant: &str,
+    settings: &crate::config::Settings,
 ) -> ScanReport {
-    let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
-        pipeline::run_deep(
-            req,
-            cfg,
-            &state.settings().llm,
-            &state.settings().sandbox,
-            key,
-        )
-        .await
+    // ONE snapshot, passed in by the caller, for the whole decision.
+    //
+    // This used to make four separate `state.settings()` calls: `llm.enabled`,
+    // `sandbox.enabled`, then `llm`, then `sandbox`. Each call returns the
+    // configuration as of that instant, so a config reload landing between them
+    // produced a decision made under one policy and executed under another — the
+    // guard could see `llm.enabled = true` from config N while the `&llm`
+    // handed to `run_deep` came from config N+1. That is exactly what
+    // invariant 6 ("config reload never half-applies") forbids, in the code
+    // path that runs L3 analysis.
+    //
+    // Taking the snapshot as an argument rather than re-reading it here also
+    // means this request is evaluated under the same configuration as the
+    // tenant-scoped `cfg` the caller already derived from it.
+    let report = if settings.llm.enabled || settings.sandbox.enabled {
+        pipeline::run_deep(req, cfg, &settings.llm, &settings.sandbox, key).await
     } else {
         // CPU-bound scan on the blocking pool (P1-2), not the async worker.
         pipeline::run_blocking(req.clone(), cfg.clone()).await
@@ -180,11 +188,11 @@ pub(crate) async fn scan(
         })
     });
 
-    let key = cache::key_for_tenant(&state.settings().cache.key_prefix, &tenant, &req.body);
+    let key = cache::key_for_tenant(&settings.cache.key_prefix, &tenant, &req.body);
     // SHA-256 of the payload feeds the cache (tamper check) and the audit
     // record — with the cache disabled it is pure cost (~35 ms per 10 MiB),
     // so compute it only when at least one consumer is active.
-    let payload_hash = if state.cache.is_enabled() || state.settings().report.enabled {
+    let payload_hash = if state.cache.is_enabled() || settings.report.enabled {
         cache::hash_payload(&req.body)
     } else {
         String::new()
@@ -230,7 +238,7 @@ pub(crate) async fn scan(
             hit.cached = true;
             hit
         }
-        None => scan_uncached(&state, &req, cfg, &key, &payload_hash, &tenant).await,
+        None => scan_uncached(&state, &req, cfg, &key, &payload_hash, &tenant, &settings).await,
     };
 
     tracing::info!(
@@ -250,7 +258,7 @@ pub(crate) async fn scan(
         // Use the original request's body (the pipeline cloned it, the
         // original Bytes are still available via req.body).
         let quarantine_body: Vec<u8> = req.body.to_vec();
-        let cfg = state.settings().quarantine.clone();
+        let cfg = settings.quarantine.clone();
         let rules: Vec<String> = report
             .findings
             .iter()

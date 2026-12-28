@@ -111,10 +111,15 @@ where
         };
 
         // ACL check — reject connections from denied IPs.
-        if state.settings().acl.enabled {
+        //
+        // One snapshot: `enabled` and the list it guards must come from the
+        // same configuration, or a reload between them can evaluate an IP
+        // against a list from a different policy than the one that enabled the
+        // check.
+        let acl = state.settings().acl.clone();
+        if acl.enabled {
             if let Some(ip) = crate::acl::extract_ip(&peer.to_string()) {
-                if crate::acl::check_ip(ip, &state.settings().acl) == crate::acl::AclDecision::Deny
-                {
+                if crate::acl::check_ip(ip, &acl) == crate::acl::AclDecision::Deny {
                     tracing::warn!(peer = %peer, "ICAP connection rejected by ACL");
                     drop(stream);
                     continue;
@@ -149,7 +154,10 @@ where
 
     // Listener is dropped here, so nothing new arrives. Wait for the
     // connections already being served.
-    let grace = std::time::Duration::from_millis(state.settings().server.shutdown_grace_ms);
+    // One snapshot for the drain: the grace period and the value reported when
+    // it expires must be the same number.
+    let grace_ms = state.settings().server.shutdown_grace_ms;
+    let grace = std::time::Duration::from_millis(grace_ms);
     let deadline = if grace.is_zero() {
         None
     } else {
@@ -166,7 +174,7 @@ where
             if Instant::now() >= deadline {
                 tracing::warn!(
                     abandoned = remaining,
-                    grace_ms = state.settings().server.shutdown_grace_ms,
+                    grace_ms,
                     "ICAP grace period expired; abandoning in-flight connections"
                 );
                 break;
@@ -469,9 +477,15 @@ async fn handle_scan(
     }
 
     // No Preview — read the complete encapsulated body, then scan.
-    let body = read_chunked(reader, state.settings().scan.max_body_bytes).await?;
+    //
+    // One snapshot for this request: the size limit and the scan must come from
+    // the same configuration, or a reload between them applies one tenant's
+    // limit to another tenant's scan.
+    let settings = state.settings();
+    let body = read_chunked(reader, settings.scan.max_body_bytes).await?;
     let body_len = body.len();
-    let (report, payload_hash) = scan_body(Bytes::from(body), content_type.as_deref(), state).await;
+    let (report, payload_hash) =
+        scan_body(Bytes::from(body), content_type.as_deref(), state, &settings).await;
 
     tracing::info!(
         id = %report.id,
@@ -555,8 +569,14 @@ async fn handle_preview(
     // a refcount bump. The original is kept for the miss path below, where
     // the full body = preview + continuation.
     let preview_bytes = Bytes::from(std::mem::take(&mut preview_body));
-    let (early_report, early_hash) =
-        scan_body(preview_bytes.clone(), content_type.as_deref(), state).await;
+    let settings = state.settings();
+    let (early_report, early_hash) = scan_body(
+        preview_bytes.clone(),
+        content_type.as_deref(),
+        state,
+        &settings,
+    )
+    .await;
 
     // The transfer is COMPLETE (ieof seen, or the whole preview arrived
     // without the client promising more): the early report IS the final
@@ -654,8 +674,14 @@ async fn handle_preview(
     full_body.extend_from_slice(&rest);
 
     // Full scan (the hash comes back once, reused for the record below).
-    let (report, payload_hash) =
-        scan_body(Bytes::from(full_body), content_type.as_deref(), state).await;
+    let settings = state.settings();
+    let (report, payload_hash) = scan_body(
+        Bytes::from(full_body),
+        content_type.as_deref(),
+        state,
+        &settings,
+    )
+    .await;
 
     tracing::info!(
         id = %report.id,
@@ -698,9 +724,19 @@ async fn scan_body(
     body: Bytes,
     content_type: Option<&str>,
     state: &AppState,
+    settings: &crate::config::Settings,
 ) -> (pipeline::ScanReport, String) {
+    // ONE snapshot for the whole scan, passed in by the caller.
+    //
+    // This function used to read `state.settings()` seven times — once for the
+    // cache key, then `llm.enabled`, `sandbox.enabled`, `scan`, `llm`, `sandbox`
+    // and `scan` again — inside a single decision. Each read returns the
+    // configuration as of that instant, so a config reload landing mid-way
+    // produced an engine that had chosen the deep path under one policy and
+    // then taken its L3 settings from another. Invariant 6 says config reload
+    // never half-applies; this is where it did.
     let payload_hash = crate::cache::hash_payload(&body);
-    let key = crate::cache::key_for_hash(&state.settings().cache.key_prefix, &payload_hash);
+    let key = crate::cache::key_for_hash(&settings.cache.key_prefix, &payload_hash);
     let scan_req = ScanRequest::new(
         Source::Icap,
         content_type.map(|c| c.to_owned()),
@@ -730,18 +766,18 @@ async fn scan_body(
                 hit
             }
             None => {
-                let report = if state.settings().llm.enabled || state.settings().sandbox.enabled {
+                let report = if settings.llm.enabled || settings.sandbox.enabled {
                     pipeline::run_deep(
                         &scan_req,
-                        &state.settings().scan,
-                        &state.settings().llm,
-                        &state.settings().sandbox,
+                        &settings.scan,
+                        &settings.llm,
+                        &settings.sandbox,
                         &key,
                     )
                     .await
                 } else {
                     // CPU-bound scan on the blocking pool (P1-2).
-                    pipeline::run_blocking(scan_req.clone(), state.settings().scan.clone()).await
+                    pipeline::run_blocking(scan_req.clone(), settings.scan.clone()).await
                 };
 
                 if state.cache.is_enabled() {

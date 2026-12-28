@@ -53,6 +53,10 @@ bytes = "1"
 # explicitly keeps this consistent with that default instead of selecting a
 # deprecated one by hand. aws-lc-rs is already compiled in this tree, so this
 # does not add a new cryptographic stack to the build.
+# Lock-free atomic pointer swap for the live configuration. Already compiled in
+# this tree via redis, so naming it directly adds no new dependency.
+arc-swap = "1"
+
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 rustls-pki-types = "1"

@@ -1093,15 +1093,43 @@ changed                           ▼                  ▼            ▼       
    above `block_threshold` cannot be installed at runtime, exactly as it cannot
    be installed at startup.
 
-2. **No request sees a mixture.** `AppState` holds `Arc<RwLock<Arc<Settings>>>`
-   and the swap is a single `Arc` store, so a reader gets one complete
+2. **No request sees a mixture.** `AppState` holds `ArcSwap<Settings>` and the
+   swap is a single atomic pointer store, so a reader gets one complete
    configuration. Handlers take **one snapshot per request** — reading `scan`
    from the old config and `cdr` from the new would evaluate a payload against
    a policy that never existed in any file.
 
-   `settings()` returns a cloned `Arc`, not a guard. That is deliberate: a
-   request awaiting a scan must not hold a read lock, or a reload would block
-   for the duration of the slowest in-flight scan.
+   `settings()` returns an owned `Arc`, not a guard. That is deliberate: a
+   request awaiting a scan must not hold anything, or a reload would block for
+   the duration of the slowest in-flight scan.
+
+   **The lock-free swap is an algorithm choice, not a stylistic one.** The
+   configuration is read on essentially every request — over sixty call sites
+   across the HTTP and ICAP request paths — and written almost never. That is the
+   worst possible ratio for an `RwLock`: even an uncontended read increments and
+   decrements a reader count in shared memory, so one cache line bounces
+   between every core serving traffic, and it gets *worse* as concurrency rises.
+   Measured on the dev box, 8 threads reading the same state:
+
+   | Representation | 8 threads |
+   |---|---|
+   | `ArcSwap<Settings>` (now) | ~44 ns/read |
+   | `RwLock<Arc<Settings>>` (before) | ~97 ns/read |
+
+   The measurement is reproducible: `cargo test --lib
+   settings_read_cost -- --ignored --nocapture`.
+
+   **Taking one snapshot per operation is a correctness requirement, not just a
+   tidiness one, and it was violated.** `scan_uncached` read `llm.enabled`,
+   `sandbox.enabled`, `llm` and `sandbox` in four separate calls; the ICAP path
+   read those plus `scan` seven times inside one decision; the ACL check read
+   `acl.enabled` and then `acl` separately. Each call returns the configuration
+   as of that instant, so a reload landing between them produced an engine that
+   had chosen a path under one policy and taken its settings from another —
+   exactly what this invariant forbids. Those sites now bind one snapshot and
+   pass it down, and
+   `a_single_snapshot_is_never_half_applied_under_concurrent_reloads` fails if a
+   swap ever becomes non-atomic.
 
 3. **Only policy is reloaded, and that is enforced rather than documented.**
    `merge()` copies every restart-required field back from the running
