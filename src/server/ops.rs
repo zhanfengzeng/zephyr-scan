@@ -23,6 +23,7 @@ use crate::server::AppState;
 pub(crate) async fn scan_replay(
     State(state): State<AppState>,
     Path(scan_id): Path<String>,
+    extensions: axum::http::Extensions,
 ) -> Response {
     crate::util::metrics::global().record_scan_replay();
 
@@ -37,8 +38,17 @@ pub(crate) async fn scan_replay(
         }
     };
 
-    // Find the original record.
-    let records = match store.recent_scans(1000, "default").await {
+    // Find the original record, within the CALLER's tenant.
+    //
+    // This used to pass the literal "default", so a replay request from a key
+    // bound to a specific tenant searched the default tenant's history: it could
+    // not find its own scans, and it could read another tenant's scan ids and
+    // verdicts. Same defect as `correlation_check`, same cause — each handler
+    // resolved the tenant for itself rather than reading the one the middleware
+    // had already resolved.
+    let tenant = super::http::tenant_label(&extensions);
+
+    let records = match store.recent_scans(1000, &tenant).await {
         Ok(r) => r,
         Err(_) => {
             return (

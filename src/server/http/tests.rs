@@ -2210,3 +2210,92 @@ async fn report_endpoints_appear_only_when_the_report_api_is_enabled() {
         );
     }
 }
+
+// ─── tenant resolution (regression guard) ────────────────────────────────
+
+/// No handler may hardcode the `"default"` tenant when querying the report
+/// store.
+///
+/// # The defect this prevents
+///
+/// `correlation_check` and `scan_replay` both called
+/// `store.recent_scans(n, "default")` — a literal, not the caller's tenant. The
+/// other report handlers in the same file read the real tenant, so a key bound
+/// to a specific tenant:
+///
+/// * could not find its own records through those two endpoints, and
+/// * could read the default tenant's scan ids, verdicts and timestamps.
+///
+/// The second half is a cross-tenant metadata exposure, not just a bug. Both
+/// handlers resolved the tenant for themselves instead of reading the one
+/// `access_middleware` had already resolved, which is why the fix was to add
+/// `tenant_label()` and route every handler through it.
+///
+/// This check is static — it reads the source — so it runs in the ordinary
+/// suite with no database and no server.
+#[test]
+fn no_handler_hardcodes_the_default_tenant_in_a_store_query() {
+    let files = [
+        (
+            "src/server/http/report_api.rs",
+            include_str!("report_api.rs"),
+        ),
+        ("src/server/ops.rs", include_str!("../ops.rs")),
+    ];
+
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, src) in files {
+        // Production code only: this test's own source quotes the pattern.
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        for (n, line) in src.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue; // a comment describing the defect is not the defect
+            }
+            // `recent_scans(<n>, "default")` and any similar store call.
+            if t.contains("recent_scans(") && t.contains("\"default\"") {
+                offenders.push(format!("{name}:{}: {t}", n + 1));
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "these lines query the report store with a hardcoded default tenant instead of the \\
+         caller's own:\\n  {}\\n\\n\
+         Read the tenant with `tenant_label(&extensions)`. A hardcoded default means a key \\
+         bound to a tenant cannot see its own records and can read the default tenant's.",
+        offenders.join("\\n  ")
+    );
+}
+
+/// Positive: the shared helper exists and is what the handlers use.
+///
+/// Five handlers each carried their own copy of the resolve-and-default block
+/// before `tenant_label` existed. This pins that they now go through one place,
+/// so a future handler cannot quietly re-derive it.
+#[test]
+fn report_handlers_resolve_the_tenant_through_one_helper() {
+    let src = include_str!("report_api.rs");
+    let src = match src.find("#[cfg(test)]") {
+        Some(i) => &src[..i],
+        None => src,
+    };
+
+    let helper_uses = src.matches("tenant_label(&extensions)").count();
+    assert!(
+        helper_uses >= 5,
+        "the report handlers should all resolve the tenant through tenant_label(); found {helper_uses} \
+         use(s). Each handler deriving the tenant for itself is how two of them got it wrong."
+    );
+
+    // And no handler should still carry the longhand form.
+    let longhand = src.matches("tenant_from(&extensions)").count();
+    assert_eq!(
+        longhand, 0,
+        "found {longhand} handler(s) still calling tenant_from directly; use tenant_label(&extensions)"
+    );
+}

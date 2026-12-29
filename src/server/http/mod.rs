@@ -413,6 +413,24 @@ fn tenant_from(extensions: &axum::http::Extensions) -> crate::tenant::ResolvedTe
         })
 }
 
+/// The tenant label for this request, as a string.
+///
+/// The single place a handler should get the tenant from. `access_middleware`
+/// has already resolved it — from the API key binding, or a trusted header, or
+/// the default — so handlers must read that answer rather than work it out
+/// again.
+///
+/// They did work it out again, and two of them got it wrong:
+/// `correlation_check` and `scan_replay` both passed the literal `"default"` to
+/// the report store, so a key bound to a specific tenant could not see its own
+/// records and could read the default tenant's. A single helper is what makes
+/// that class of mistake unavailable rather than merely discouraged.
+pub(crate) fn tenant_label(extensions: &axum::http::Extensions) -> String {
+    tenant_from(extensions)
+        .id
+        .unwrap_or_else(|| "default".to_string())
+}
+
 /// The scan configuration in force for this request.
 ///
 /// When tenancy is off this is just a clone of the global configuration. When

@@ -269,7 +269,7 @@ command against a locally running engine.
 | False positives, default stack | **0.00%** (0/900) | as above | as above |
 | 10 MB XML scan latency | **143.2 ms** p50 (144.5 ms p99) | full detector stack, no cache, release build | `python3 scripts/benchmark.py --gate` |
 | Throughput | **2,306 req/s** at 100 concurrent | as above | as above |
-| Unit + integration tests | **1005 passing / 0 failed** | `--all-features` | `cargo test` |
+| Unit + integration tests | **1011 passing / 0 failed** | `--all-features` | `cargo test` |
 | Line coverage floor | **75% enforced** (77.07% measured at `886be7d`, lcov) | CI `coverage` job | `cargo llvm-cov --all-features --workspace --lcov` |
 
 Honest scope: the corpus is synthetic (`scripts/build_dataset.py`) — these

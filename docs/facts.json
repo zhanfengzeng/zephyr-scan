@@ -1,10 +1,10 @@
 {
-  "anchor": "2026-12-28 main (async task storage + operational endpoint fix)",
+  "anchor": "2026-12-29 main (RAR support, report store fixes)",
   "corpus_detection_frac": "300/300",
   "corpus_detection_pct": 100.0,
   "fp_frac": "0/900",
   "fp_pct": 0.0,
   "holdout_detection_frac": null,
   "holdout_detection_pct": null,
-  "tests": 1005
+  "tests": 1011
 }

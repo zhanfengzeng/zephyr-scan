@@ -58,7 +58,6 @@ impl ReportStore {
                 payload_hash VARCHAR(64) NOT NULL DEFAULT '',
                 tenant VARCHAR(64) NOT NULL DEFAULT 'default',
                 explain TEXT,
-                coverage TEXT,
                 coverage TEXT
             )",
         )
@@ -77,9 +76,10 @@ impl ReportStore {
             "ALTER TABLE scan_records ADD COLUMN tenant VARCHAR(64) NOT NULL DEFAULT 'default'",
             // V2: the verdict explanation persists with the record.
             "ALTER TABLE scan_records ADD COLUMN explain TEXT",
-            "ALTER TABLE scan_records ADD COLUMN coverage TEXT",
             // W1: the coverage vector persists per scan — the trend
-            // endpoint's data source.
+            // endpoint's data source. Declared once: it was listed twice here
+            // AND twice in the CREATE TABLE above, which made the DDL fail
+            // outright on a fresh database.
             "ALTER TABLE scan_records ADD COLUMN coverage TEXT",
         ] {
             sqlx::query(column).execute(&self.pool).await.ok();
@@ -201,7 +201,7 @@ impl ReportStore {
                 AVG(body_size) as avg_size,
                 SUM(body_size) as total_bytes
              FROM scan_records
-             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ? AND tenant = ?",
+             WHERE timestamp >= ? AND timestamp <= ? AND tenant = ?",
         )
         .bind(from)
         .bind(to)
@@ -608,4 +608,200 @@ mod tests {
         let (fp, _fn) = store.feedback_counts().await.expect("counts");
         assert!(fp >= 1, "counted at least the record just inserted");
     }
+}
+
+// ─── Static checks: these need no database ─────────────────────────
+//
+// Both defects these guard against shipped, and neither was caught,
+// because the only tests that touch the report store end to end are
+// `#[ignore]`d (they need a throwaway PostgreSQL). So reporting was
+// completely unusable on a fresh database while `cargo test` was green.
+//
+// The checks below are pure string analysis of this source file. They run
+// in the ordinary suite, in CI, with no database, and they fail on exactly
+// the two defects that got through.
+
+/// The schema DDL must not declare any column twice.
+///
+/// `CREATE TABLE IF NOT EXISTS scan_records` declared `coverage TEXT` on two
+/// consecutive lines. On a fresh database that DDL fails outright —
+/// PostgreSQL with `column "coverage" specified more than once`, MySQL with
+/// `Duplicate column name` — so `init_schema` returned Err, `connect` failed,
+/// `report_store` became None, every `/api/v1/report/*` answered 503, and
+/// feedback persistence broke too. It shipped in 7b44f28 and was invisible
+/// because nothing exercised the schema.
+#[test]
+fn the_schema_declares_each_column_once() {
+    let src = include_str!("store.rs");
+
+    // Isolate the CREATE TABLE statement for scan_records. It is a single
+    // Rust string literal, so it runs from the quote before `CREATE TABLE`
+    // to the next quote that closes the literal.
+    let anchor = "CREATE TABLE IF NOT EXISTS scan_records";
+    let at = src.find(anchor).expect("the schema statement must exist");
+    let open = src[..at]
+        .rfind('"')
+        .expect("the literal must open somewhere");
+    let close = at + src[at..].find('"').expect("the literal must close");
+    let ddl = &src[open + 1..close];
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for line in ddl.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if t.is_empty() || t.starts_with("CREATE") || t.starts_with(')') {
+            continue;
+        }
+        let Some(name) = t.split_whitespace().next() else {
+            continue;
+        };
+        let name = name.trim_matches('"').to_ascii_lowercase();
+        // Skip table-level constraints rather than columns.
+        if matches!(
+            name.as_str(),
+            "primary" | "unique" | "foreign" | "constraint"
+        ) {
+            continue;
+        }
+        if seen.contains(&name) {
+            duplicated.push(name);
+        } else {
+            seen.push(name);
+        }
+    }
+
+    assert!(
+        duplicated.is_empty(),
+        "the CREATE TABLE statement declares these columns more than once: {duplicated:?}.\n\
+             On a fresh database this DDL fails, so the report store never connects and every \
+             /api/v1/report/* endpoint returns 503."
+    );
+    assert!(
+        seen.len() >= 15,
+        "the column parse found only {} columns, so this test is not examining the DDL it \
+             thinks it is",
+        seen.len()
+    );
+}
+
+/// Every query's `?` placeholders must match its `.bind()` calls.
+///
+/// `summary()` had four placeholders — including a duplicated `AND tenant = ?
+/// AND tenant = ?` — but only three binds. sqlx sends exactly as many
+/// parameters as were bound, so the server rejects the statement
+/// (`bind message supplies 3 parameters, but prepared statement requires 4`),
+/// and `GET /api/v1/report/summary` failed on both documented backends.
+#[test]
+fn every_query_binds_exactly_as_many_parameters_as_it_declares() {
+    let src = include_str!("store.rs");
+    let lines: Vec<&str> = src.lines().collect();
+
+    let mut checked = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].contains("sqlx::query") && lines[i].contains('(') {
+            // Collect to the end of the statement.
+            let mut stmt = String::new();
+            let mut j = i;
+            while j < lines.len() {
+                stmt.push_str(lines[j]);
+                stmt.push('\n');
+                if lines[j].trim_end().ends_with(';') {
+                    break;
+                }
+                j += 1;
+            }
+            // Count '?' only inside SQL string literals, and only ones that
+            // look like statements rather than prose.
+            let mut placeholders = 0usize;
+            for lit in stmt.split('"').skip(1).step_by(2) {
+                let upper = lit.to_ascii_uppercase();
+                let is_sql = ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER"]
+                    .iter()
+                    .any(|k| upper.contains(k));
+                if is_sql {
+                    placeholders += lit.matches('?').count();
+                }
+            }
+            let binds = stmt.matches(".bind(").count();
+            if placeholders > 0 || binds > 0 {
+                checked += 1;
+                if placeholders != binds {
+                    mismatches.push(format!(
+                        "line {}: {} placeholder(s) but {} .bind() call(s)",
+                        i + 1,
+                        placeholders,
+                        binds
+                    ));
+                }
+            }
+            i = j;
+        }
+        i += 1;
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "queries whose placeholders and binds disagree:\n  {}\n\n\
+             sqlx sends exactly as many parameters as were bound, so a statement declaring \
+             more is rejected by the server and the endpoint fails at runtime.",
+        mismatches.join("\n  ")
+    );
+    assert!(
+        checked >= 8,
+        "only {checked} queries were examined, so this test is not looking at what it thinks"
+    );
+}
+
+/// No query repeats the same condition twice.
+///
+/// `summary()` carried `AND tenant = ? AND tenant = ?`, which is redundant
+/// on its own and was half of why the bind count was wrong. This catches the
+/// redundancy directly rather than only through the bind count.
+#[test]
+fn no_query_repeats_a_condition() {
+    // Production code only. `include_str!` pulls in this test module too, so
+    // scanning the whole file would find the example `AND tenant = ? AND
+    // tenant = ?` quoted in this very comment and fail on correct code.
+    let full = include_str!("store.rs");
+    let src = match full.find("#[cfg(test)]") {
+        Some(i) => &full[..i],
+        None => full,
+    };
+    let mut repeated: Vec<String> = Vec::new();
+
+    for (n, line) in src.lines().enumerate() {
+        // Collect every `<identifier> = ?` predicate on this line.
+        let parts: Vec<&str> = line.split('=').collect();
+        let mut predicates: Vec<String> = Vec::new();
+        for k in 0..parts.len().saturating_sub(1) {
+            let ident = parts[k]
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if ident.is_empty() {
+                continue;
+            }
+            if parts[k + 1].trim_start().starts_with('?') {
+                predicates.push(ident.to_string());
+            }
+        }
+        for (idx, pred) in predicates.iter().enumerate() {
+            if predicates[..idx].contains(pred) {
+                repeated.push(format!(
+                    "line {}: `{pred} = ?` appears more than once in the same query",
+                    n + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        repeated.is_empty(),
+        "redundant SQL conditions found:\n  {}",
+        repeated.join("\n  ")
+    );
 }

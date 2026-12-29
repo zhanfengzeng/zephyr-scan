@@ -22,10 +22,7 @@ pub(crate) async fn coverage_trend(
     State(state): State<AppState>,
     extensions: axum::http::Extensions,
 ) -> Response {
-    let tenant = tenant_from(&extensions)
-        .id
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
+    let tenant = tenant_label(&extensions);
 
     let store = match open_report_store(&state).await {
         Ok(s) => s,
@@ -103,8 +100,19 @@ pub(crate) async fn coverage_trend(
 /// allow-with-expiry: "has this indicator appeared before, and how often?"
 pub(crate) async fn correlation_check(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
     Query(q): Query<CorrelationQuery>,
 ) -> Response {
+    // The caller's tenant, resolved by `access_middleware`.
+    //
+    // This used to pass the literal "default" to `recent_scans`, so a key bound
+    // to a specific tenant could not see its own correlation data — and saw the
+    // default tenant's scan ids and verdicts instead. Both halves were wrong: a
+    // correctness defect and a cross-tenant metadata exposure. The other report
+    // handlers in this file all read the real tenant; these two did not,
+    // because each handler worked out the tenant for itself.
+    let tenant = tenant_label(&extensions);
+
     let store = match open_report_store(&state).await {
         Ok(s) => s,
         Err(_) => {
@@ -120,7 +128,7 @@ pub(crate) async fn correlation_check(
 
     // W4: pull recent records and filter in Rust — the rule_ids column is
     // comma-separated, so a substring match catches prefixed ids.
-    let records = match store.recent_scans(500, "default").await {
+    let records = match store.recent_scans(500, &tenant).await {
         Ok(r) => r,
         Err(_) => {
             return (
@@ -203,10 +211,7 @@ pub(crate) async fn report_summary(
     // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
     // its own records; history written before the tenant column existed
     // reads as `default`.
-    let tenant = tenant_from(&extensions)
-        .id
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
+    let tenant = tenant_label(&extensions);
 
     let (from, to) = default_time_range(&query.from, &query.to);
 
@@ -245,10 +250,7 @@ pub(crate) async fn report_recent(
     // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
     // its own records; history written before the tenant column existed
     // reads as `default`.
-    let tenant = tenant_from(&extensions)
-        .id
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
+    let tenant = tenant_label(&extensions);
 
     // Clamp like every other listing endpoint (P1-8): an unbounded ?limit
     // used to be pushed straight into SQL LIMIT and could pull the whole
@@ -290,10 +292,7 @@ pub(crate) async fn report_trend(
     // P1-4: reports are tenant-scoped. A key bound to a tenant sees only
     // its own records; history written before the tenant column existed
     // reads as `default`.
-    let tenant = tenant_from(&extensions)
-        .id
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
+    let tenant = tenant_label(&extensions);
 
     let (from, to) = default_time_range(&query.from, &query.to);
 
