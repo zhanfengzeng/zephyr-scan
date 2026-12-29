@@ -1078,6 +1078,23 @@ STORED entries work. Real archives use NORMAL or better, so using it would retur
 undecompressed bytes while reporting success, which is worse for a scanning
 gateway than refusing.
 
+### Detection switches are independent
+
+Each detection layer is disabled by its own switch and by nothing else. Two
+exceptions were found and fixed (audit §3): macro detection and PDF threat
+detection both required `binary_heuristic_enabled`, so turning off PE/ELF
+structural analysis — a narrow, reasonable decision — silently disabled Office
+macro detection and PDF threat detection as well, with nothing in the log or the
+configuration saying the three were connected. `vba.rs` and `pdf.rs` are called
+as independent analyzers in the pipeline, not as sub-features of
+`binary_heuristic`, so the config taxonomy now matches the module taxonomy:
+`scan.vba_enabled` and `scan.pdf_enabled` stand alone.
+
+The older per-feature names (`binary_heuristic_detect_vba`,
+`binary_heuristic_detect_pdf`) still disable their feature when set to false, so
+existing configurations keep their behaviour. What changed is that
+`binary_heuristic_enabled = false` no longer does.
+
 ### Enabling real RAR extraction
 
 Two switches, both off by default, and **both required**:

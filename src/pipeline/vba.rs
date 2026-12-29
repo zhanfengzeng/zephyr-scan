@@ -67,7 +67,13 @@ const SUSPICIOUS_FILE: &[&str] = &["kill", "rmdir", "filecopy", "open ", "write"
 /// Works on both OOXML (ZIP-based) and legacy OLE documents.
 /// Returns findings for suspicious macro indicators.
 pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
-    if !cfg.binary_heuristic_enabled || !cfg.binary_heuristic_detect_vba {
+    // Gated on its OWN switches only. This used to also require
+    // `cfg.binary_heuristic_enabled`, so turning off PE/ELF structural analysis
+    // silently disabled Office macro detection as well — two unrelated
+    // capabilities sharing a master switch that named only one of them.
+    // `vba_enabled` is now the master switch; `binary_heuristic_detect_vba` is
+    // honoured as a deprecated alias so existing configurations keep working.
+    if !cfg.vba_enabled || !cfg.binary_heuristic_detect_vba {
         return vec![];
     }
 
@@ -851,5 +857,100 @@ End Sub"#;
     #[test]
     fn empty_vba_content_is_safe() {
         assert!(findings_for("").is_empty());
+    }
+
+    fn macro_payload() -> Vec<u8> {
+        // A minimal OOXML document carrying a VBA project, matching the shape the
+        // analyzer actually extracts from. A bare text blob is not enough: `analyze`
+        // only inspects content it has extracted from an OOXML or OLE container.
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("word/vbaProject.bin", options).unwrap();
+            std::io::Write::write_all(&mut writer, b"AutoOpen Shell CreateObject").unwrap();
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    /// Positive: macro detection works with the default configuration.
+    #[test]
+    fn macro_detection_works_by_default() {
+        let cfg = ScanConfig::default();
+        let findings = analyze(&macro_payload(), &cfg);
+        assert!(
+            !findings.is_empty(),
+            "the default configuration must detect a macro; got none"
+        );
+    }
+
+    /// The defect this fixes: turning OFF binary heuristic analysis must NOT
+    /// disable macro detection.
+    ///
+    /// `analyze` used to begin `if !cfg.binary_heuristic_enabled || ...`, so an
+    /// operator who disabled PE/ELF structural analysis — a narrow, reasonable
+    /// decision — silently lost Office macro detection as well. Nothing in the
+    /// log or the config said the two were connected.
+    #[test]
+    fn disabling_binary_heuristics_does_not_disable_macro_detection() {
+        let cfg = ScanConfig {
+            binary_heuristic_enabled: false,
+            vba_enabled: true,
+            binary_heuristic_detect_vba: true,
+            ..Default::default()
+        };
+        let findings = analyze(&macro_payload(), &cfg);
+        assert!(
+            !findings.is_empty(),
+            "binary_heuristic_enabled = false must NOT disable macro detection; \
+                 it is a separate capability"
+        );
+    }
+
+    /// Switch: the new master switch actually turns macro detection off.
+    #[test]
+    fn vba_enabled_false_disables_macro_detection() {
+        let cfg = ScanConfig {
+            vba_enabled: false,
+            ..Default::default()
+        };
+        assert!(
+            analyze(&macro_payload(), &cfg).is_empty(),
+            "vba_enabled = false must disable macro detection"
+        );
+    }
+
+    /// Switch: the deprecated per-feature switch still works, so existing
+    /// configurations keep their behaviour.
+    #[test]
+    fn the_deprecated_detect_vba_switch_still_disables_it() {
+        let cfg = ScanConfig {
+            binary_heuristic_detect_vba: false,
+            vba_enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            analyze(&macro_payload(), &cfg).is_empty(),
+            "binary_heuristic_detect_vba = false must keep working as an alias"
+        );
+    }
+
+    /// Boundary: empty content is safe under every switch combination.
+    #[test]
+    fn empty_content_is_safe_under_every_combination() {
+        for binary in [true, false] {
+            for vba in [true, false] {
+                for legacy in [true, false] {
+                    let cfg = ScanConfig {
+                        binary_heuristic_enabled: binary,
+                        vba_enabled: vba,
+                        binary_heuristic_detect_vba: legacy,
+                        ..Default::default()
+                    };
+                    let _ = analyze(&[], &cfg);
+                }
+            }
+        }
     }
 }

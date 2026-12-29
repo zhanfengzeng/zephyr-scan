@@ -27,7 +27,10 @@ use crate::pipeline::{Engine, Finding, Severity};
 /// decompresses `/FlateDecode` object streams to re-scan their content (so
 /// threats hidden inside compressed streams are still caught).
 pub fn analyze(body: &[u8], cfg: &ScanConfig) -> Vec<Finding> {
-    if !cfg.binary_heuristic_enabled || !cfg.binary_heuristic_detect_pdf {
+    // Gated on its OWN switches only — see the comment in `vba::analyze`.
+    // Requiring `binary_heuristic_enabled` meant disabling PE/ELF analysis also
+    // disabled PDF threat detection, silently.
+    if !cfg.pdf_enabled || !cfg.binary_heuristic_detect_pdf {
         return vec![];
     }
 
@@ -634,8 +637,14 @@ mod tests {
 
     #[test]
     fn disabled_returns_empty() {
+        // PDF detection is disabled by its OWN switch.
+        //
+        // This test used to set `binary_heuristic_enabled: false` and assert
+        // empty, which PINNED THE BUG: it encoded the coupling that made
+        // disabling PE/ELF analysis silently disable PDF threat detection as
+        // well. The correct way to disable PDF detection is `pdf_enabled`.
         let cfg = ScanConfig {
-            binary_heuristic_enabled: false,
+            pdf_enabled: false,
             ..Default::default()
         };
         let pdf = b"%PDF-1.4 /JS";
@@ -838,5 +847,77 @@ mod tests {
         };
         // Must not panic / OOM; budget stops the expansion.
         let _ = analyze(&pdf, &c);
+    }
+
+    fn js_pdf() -> Vec<u8> {
+        b"%PDF-1.4\n1 0 obj\n<< /S /JavaScript /JS (app.alert\\(1\\);) >>\nendobj\n%%EOF".to_vec()
+    }
+
+    /// Positive: PDF threat detection works by default.
+    #[test]
+    fn pdf_detection_works_by_default() {
+        let cfg = ScanConfig::default();
+        assert!(
+            !analyze(&js_pdf(), &cfg).is_empty(),
+            "the default configuration must detect JavaScript in a PDF"
+        );
+    }
+
+    /// The defect this fixes: disabling binary heuristics must not disable PDF
+    /// threat detection. See `vba.rs` for the full explanation.
+    #[test]
+    fn disabling_binary_heuristics_does_not_disable_pdf_detection() {
+        let cfg = ScanConfig {
+            binary_heuristic_enabled: false,
+            pdf_enabled: true,
+            binary_heuristic_detect_pdf: true,
+            ..Default::default()
+        };
+        assert!(
+            !analyze(&js_pdf(), &cfg).is_empty(),
+            "binary_heuristic_enabled = false must NOT disable PDF detection"
+        );
+    }
+
+    /// Switch: pdf_enabled = false disables PDF threat detection.
+    #[test]
+    fn pdf_enabled_false_disables_pdf_detection() {
+        let cfg = ScanConfig {
+            pdf_enabled: false,
+            ..Default::default()
+        };
+        assert!(
+            analyze(&js_pdf(), &cfg).is_empty(),
+            "pdf_enabled = false must disable PDF detection"
+        );
+    }
+
+    /// Switch: the deprecated per-feature switch still works.
+    #[test]
+    fn the_deprecated_detect_pdf_switch_still_disables_it() {
+        let cfg = ScanConfig {
+            binary_heuristic_detect_pdf: false,
+            pdf_enabled: true,
+            ..Default::default()
+        };
+        assert!(analyze(&js_pdf(), &cfg).is_empty());
+    }
+
+    /// Boundary: empty input is safe under every switch combination.
+    #[test]
+    fn empty_content_is_safe_under_every_combination() {
+        for binary in [true, false] {
+            for pdf in [true, false] {
+                for legacy in [true, false] {
+                    let cfg = ScanConfig {
+                        binary_heuristic_enabled: binary,
+                        pdf_enabled: pdf,
+                        binary_heuristic_detect_pdf: legacy,
+                        ..Default::default()
+                    };
+                    let _ = analyze(&[], &cfg);
+                }
+            }
+        }
     }
 }

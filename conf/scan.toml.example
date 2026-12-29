@@ -695,6 +695,20 @@ binary_heuristic_detect_overlay = true
 #            suspicious VBA macros (auto-execution, Shell, network APIs)
 binary_heuristic_detect_vba = true
 
+# Detect VBA macros in Office documents — master switch
+#   Type:    Boolean
+#   Default: true
+#   Scope:   INDEPENDENT of binary_heuristic_enabled.
+#   Meaning: Macro detection used to require binary_heuristic_enabled too, so
+#            turning OFF PE/ELF structural analysis silently disabled Office
+#            macro detection as well — two unrelated capabilities sharing one
+#            master switch that named only one of them. This is now the master
+#            switch for macro detection and it stands alone.
+#   Note:    binary_heuristic_detect_vba above still disables it when false, so
+#            existing configurations keep their behaviour. What changed is that
+#            binary_heuristic_enabled = false no longer does.
+vba_enabled = true
+
 # Decompress MS-OVBA compressed VBA containers
 #   Type:    Boolean
 #   Default: true
@@ -710,6 +724,14 @@ vba_decompress = true
 #   Note:    Scans PDF for JavaScript, embedded files, auto-actions,
 #            launch actions, and XFA forms
 binary_heuristic_detect_pdf = true
+
+# Detect threats in PDF documents — master switch
+#   Type:    Boolean
+#   Default: true
+#   Scope:   INDEPENDENT of binary_heuristic_enabled. Same fix as vba_enabled
+#            above: disabling PE/ELF analysis no longer disables PDF threat
+#            detection. binary_heuristic_detect_pdf still disables it when false.
+pdf_enabled = true
 
 # PDF deep parsing: decompress FlateDecode object streams
 #   Type:    Boolean

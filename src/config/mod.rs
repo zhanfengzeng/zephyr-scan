@@ -611,9 +611,47 @@ pub struct ScanConfig {
     /// Binary heuristic: detect overlay/appended data.
     pub binary_heuristic_detect_overlay: bool,
     /// Binary heuristic: detect VBA macros in Office documents.
+    ///
+    /// **Deprecated alias for [`ScanConfig::vba_enabled`], and no longer gated
+    /// by `binary_heuristic_enabled`.** Kept so an existing configuration that
+    /// sets it to false still disables macro detection — see `vba_enabled` for
+    /// the full explanation of why this moved.
     pub binary_heuristic_detect_vba: bool,
     /// Binary heuristic: detect threats in PDF documents.
+    ///
+    /// **Deprecated alias for [`ScanConfig::pdf_enabled`], and no longer gated
+    /// by `binary_heuristic_enabled`.** See `pdf_enabled`.
     pub binary_heuristic_detect_pdf: bool,
+    /// Detect VBA macros in Office documents. Independent of
+    /// `binary_heuristic_enabled`.
+    ///
+    /// # Why this exists separately
+    ///
+    /// Macro detection used to be gated on `binary_heuristic_enabled` as well
+    /// as on its own switch:
+    ///
+    /// ```ignore
+    /// if !cfg.binary_heuristic_enabled || !cfg.binary_heuristic_detect_vba { return; }
+    /// ```
+    ///
+    /// So an operator who turned off PE/ELF structural analysis — a sensible,
+    /// narrow decision — silently lost Office macro detection too, and PDF
+    /// threat detection with it, with nothing said. The two are not related
+    /// capabilities: `vba.rs` and `pdf.rs` are called as independent analyzers
+    /// in the pipeline, not as sub-features of `binary_heuristic`. The config
+    /// taxonomy and the module taxonomy disagreed, and the config won.
+    ///
+    /// This switch is now the master switch for macro detection, and it stands
+    /// alone. `binary_heuristic_detect_vba` still disables it when set to
+    /// false, so existing configurations keep their behaviour; what has changed
+    /// is that `binary_heuristic_enabled = false` no longer does.
+    pub vba_enabled: bool,
+    /// Detect threats in PDF documents. Independent of
+    /// `binary_heuristic_enabled`.
+    ///
+    /// See [`ScanConfig::vba_enabled`] — the same coupling applied here, and the
+    /// same fix. `binary_heuristic_detect_pdf` still disables it when false.
+    pub pdf_enabled: bool,
     /// PDF deep parsing: decompress `/FlateDecode` object streams and re-scan
     /// their content, so JavaScript / embedded files hidden inside a compressed
     /// stream are still detected. Disable to scan only the raw bytes.
@@ -696,6 +734,8 @@ impl Default for ScanConfig {
             binary_heuristic_detect_overlay: true,
             binary_heuristic_detect_vba: true,
             binary_heuristic_detect_pdf: true,
+            vba_enabled: true,
+            pdf_enabled: true,
             pdf_decompress_streams: true,
             pdf_max_decompressed_bytes: 16 * 1024 * 1024,
             vba_decompress: true,
