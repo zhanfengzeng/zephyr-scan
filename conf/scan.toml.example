@@ -99,18 +99,20 @@ precheck_on_error = "skip"
 #     false  — Skip L1, rely only on L2/L3
 #   Default: true
 rules_enabled = true
-# Compile the third-party `imported/` rule library (~35,800 community rules
-# from Neo23x0 signature-base, Yara-Rules, DailyIOC, Mandiant, Elastic,
-# ReversingLabs, Trellix ATR, Chronicle GCTI and YARA Forge mirrors)
-# alongside the curated set (V1). Incompatible files
-# are skipped individually and counted in the load log — the engine always
-# starts; the full library needs ~4 minutes of load time. OFF by default:
-# measure the scan cost on YOUR traffic before enabling. When ON, pair it
-# with a scaled scan budget — at 28k rules the 1000 ms default times out
-# on benign payloads (fail-closed, `rules.scan_timeout` findings); 2000 ms
-# measured clean on the reference corpus. Do not over-raise it: the budget
-# is charged per decoded view, and deeply obfuscated payloads multiply it
-# into the 30 s request deadline.
+# Compile the third-party `imported/` rule library alongside the curated set (V1).
+# The shipped corpus is 35,941 declared rules across 3,262 files, curated
+# rules plus community mirrors (Neo23x0 signature-base, YARA Forge, ReversingLabs,
+# SEKOIA, DitekSHen, Volexity, Mandiant, ESET, Trellix ATR, Chronicle GCTI,
+# BinaryAlert, JPCERT/CC, WithSecure, LOLDrivers, Yara-Rules and others). Per-source
+# licences are in zephyr-scan-signatures/README.md.
+# Incompatible files are skipped individually and counted in the load log — the
+# engine always starts. Measured on the reference machine: ~16 s to compile the
+# whole library in a release build. OFF by default: measure the scan cost on YOUR
+# traffic before enabling. When ON, pair it with a scaled scan budget — the
+# 1000 ms default times out on benign payloads (fail-closed, `rules.scan_timeout`
+# findings); 2000 ms measured clean on the reference corpus. Do not over-raise
+# it: the budget is charged per decoded view, and deeply obfuscated payloads
+# multiply it into the 30 s request deadline.
 #rules_imported_enabled = false
 
 # Rules directory
@@ -170,7 +172,9 @@ rules_scan_timeout_ms = 1000
 #   Note:    Additive signal; a missing corpus simply yields no matches, so
 #            leaving this on where the corpus is absent costs one failed
 #            directory read at startup and nothing per request.
-#   Why on:  The hash corpus ships in this repository (~3,000 digests) and
+#   Why on:  The hash corpus ships in this repository (220,217 digests:
+#            47,437 MD5 + 34,629 SHA-1 + 138,151 SHA-256, each retrieved from a named
+#            public source — see zephyr-scan-signatures/hashes/README.md) and
 #            ioc_dir below already points at it. While this was off, the default
 #            configuration carried a blocklist it never consulted. An exact
 #            digest match cannot false-positive, so enabling it is free.
@@ -497,7 +501,7 @@ feedback_enabled = true
 #            the caller instead of silently dropping the label — an operator
 #            told "accepted" must be able to trust that it is durably
 #            recorded. The in-memory ring is still updated first either way.
-#   Requires: cache.persistence to be configured (see cache.toml.example).
+#   Requires: cache.persistence to be configured (see redis.toml.example).
 feedback_persistence = false
 
 # ┌─────────────────────────────────────────────────────────────────────────┐

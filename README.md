@@ -313,20 +313,24 @@ security-relevant ones additionally in [SECURITY.md](SECURITY.md).
 
 ## 📚 Signatures
 
-Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — **775 YARA files (14,437 declared rules, 13,736 compiling under yara-x 1.25)** and **32,449 IOC digests**. Counts below were measured on this checkout on 2026-12-28; that repo's README carries the current figures and the provenance of every entry.
+Rules and hashes live in a separate repository — **[zephyr-scan-signatures](https://github.com/zhanfengzeng/zephyr-scan-signatures)** — **3,262 YARA files (35,941 declared rules)** and **220,217 IOC digests** plus **4,741 string IOCs**. Counts below were measured on this checkout on 2026-12-28 after the corpus false-positive gate; that repo's README carries the current figures and the provenance of every entry.
 
 | Corpus | Count | Loaded by default |
 |---|---:|---|
-| Curated YARA rules (`yara/documents`, `yara/binary`) | 16 | ✅ yes — can block |
-| Imported third-party YARA rules (`yara/imported`) | 14,421 | ❌ no — `rules_imported_enabled = true`, observe mode |
-| IOC hash digests (MD5 / SHA-1 / SHA-256) | 29,639 / 964 / 1,846 = 32,449 | ✅ yes |
+| Curated YARA rules (`yara/documents`, `yara/binary`, `yara/office`, `yara/pdf`) | 16 | ✅ yes — can block |
+| Imported third-party YARA rules (`yara/imported`) | 35,941 declared | ❌ no — `rules_imported_enabled = true`, observe mode |
+| IOC hash digests (MD5 / SHA-1 / SHA-256) | 47,437 / 34,629 / 138,151 = 220,217 | ✅ yes |
+| String IOCs (domains / IPs / URLs) | 4,741 | ✅ yes |
 
 The imported tier is **opt-in and observe-mode by default**: a community rule's
 `severity = "critical"` is capped to `warn` and cannot drive a block verdict on its own.
-Measured cost of enabling it: **15.8 s** to compile the whole library in a release build,
-with zero false positives across 816 benign samples (745 Windows binaries and DLLs plus
-documents, scripts and libraries). Raise `rules_scan_timeout_ms` to `2000` when the
-library is enabled.
+A false-positive gate was run against 204 benign Windows system binaries on 2026-12-28 and is
+recorded in the signatures repository (`docs/fp-gate-2026-12-28.md`). It found and removed three
+false-positive digests — `sha256("")`, `sha1("26143")` and the digest of a legitimate Windows
+binary — and 37 categorisation YARA rules that matched ordinary executables rather than malware.
+False positives on the same corpus went from **1,652 to 21**. Raise `rules_scan_timeout_ms` to
+`2000` when the imported library is enabled: at this rule count the 1000 ms default times out on
+benign payloads (fail-closed, `rules.scan_timeout` findings).
 
 ```toml
 [scan]
