@@ -16,6 +16,7 @@ pub mod binary_heuristic;
 pub mod cdr;
 pub mod coverage;
 pub mod decode;
+pub mod dist_common;
 pub mod explain;
 pub mod feedback;
 pub mod fuzzy;

@@ -306,21 +306,11 @@ fn write_watermark(path: &Path, sequence: u64) -> Result<()> {
 /// traversal, no absolute paths, no control characters — plus an extension
 /// allowlist, because a model bundle may only carry model artifacts.
 fn is_safe_model_file_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 {
-        return false;
-    }
-    if name == "." || name == ".." {
-        return false;
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
-        return false;
-    }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return false;
-    }
-    ALLOWED_EXTENSIONS
-        .iter()
-        .any(|ext| name.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+    // The boundary rules are shared with the rule channel — see `dist_common`.
+    // This function and `rule_dist::is_safe_file_name` were byte-for-byte
+    // identical apart from the extension test. Only the extension policy below
+    // is specific to models.
+    crate::pipeline::dist_common::is_safe_member(name, &ALLOWED_EXTENSIONS)
 }
 
 /// Verify a model bundle directory against the configured policy.
@@ -881,4 +871,69 @@ mod tests {
         let out = verify_bundle(&bundle_dir, &cfg_for(&bundle_dir, &install));
         assert_eq!(out.unwrap_err(), ModelRejectReason::EmptyBundle);
     }
+}
+
+/// Negative: the model channel rejects traversal and path shapes in manifest
+/// names, exactly as the rule channel does.
+///
+/// # The gap this closes
+///
+/// `is_safe_model_file_name` and `rule_dist::is_safe_file_name` were
+/// consolidated into `dist_common` because they were byte-for-byte
+/// identical. Removing the traversal check from that shared function made
+/// the rule channel's test fail — and **every model_dist test still passed**.
+///
+/// The model channel's path-traversal boundary was therefore untested. That
+/// is precisely the risk the redundancy audit (§1) describes: two copies of
+/// a security check, where hardening one and not the other would open a
+/// traversal in exactly one channel. The consolidation removed the two
+/// copies; this test removes the blind spot that let the gap go unnoticed.
+#[test]
+fn unsafe_manifest_names_are_rejected() {
+    let long = "x".repeat(256);
+    let bad = [
+        "",                          // empty
+        ".",                         // directory
+        "..",                        // parent directory
+        "../evil.onnx",              // traversal
+        "sub/dir.onnx",              // forward separator
+        "sub\\dir.onnx",             // back separator
+        "C:model.onnx",              // Windows drive letter
+        "..\\..\\evil.onnx",         // traversal, backslash
+        "a..b.onnx",                 // `..` anywhere
+        "/etc/passwd",               // absolute path
+        "model\nwith\nnewline.onnx", // control characters
+        "model\0nul.onnx",           // NUL
+        &long,                       // over the length bound
+    ];
+    for name in bad {
+        assert!(
+            !is_safe_model_file_name(name),
+            "{name:?} must be rejected by the model channel's manifest boundary"
+        );
+    }
+}
+
+/// Positive: legitimate model artifact names are accepted, so the boundary
+/// is not simply rejecting everything.
+#[test]
+fn legitimate_model_names_are_accepted() {
+    for name in ["zephyrscan-v1.onnx", "model.json", "UPPER.ONNX"] {
+        assert!(
+            is_safe_model_file_name(name),
+            "{name} should be accepted by the model channel"
+        );
+    }
+}
+
+/// Negative: a safe name with a disallowed extension is rejected — the model
+/// channel may only carry model artifacts.
+#[test]
+fn a_safe_name_with_a_disallowed_extension_is_rejected() {
+    assert!(!is_safe_model_file_name("payload.exe"));
+    assert!(
+        !is_safe_model_file_name("rules.yar"),
+        "that belongs to the rule channel"
+    );
+    assert!(is_safe_model_file_name("model.onnx"));
 }

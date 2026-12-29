@@ -544,19 +544,12 @@ fn verify_signature(manifest: &Manifest, cfg: &RuleDistConfig) -> Result<(), Rej
 /// control characters — the manifest is untrusted input, so this is a
 /// boundary check rather than a formatting nicety.
 fn is_safe_file_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 {
-        return false;
-    }
-    if name == "." || name == ".." {
-        return false;
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
-        return false;
-    }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return false;
-    }
-    name.to_ascii_lowercase().ends_with(".yar")
+    // The boundary rules are shared with the model channel — see
+    // `dist_common`. They were implemented byte-for-byte identically in both
+    // places, which meant a hardening applied to one and not the other would
+    // open a traversal in exactly one channel, silently. Only the extension
+    // policy is specific to rules.
+    crate::pipeline::dist_common::is_safe_member(name, &["yar"])
 }
 
 /// SHA-256 of `data`, lowercase hex.

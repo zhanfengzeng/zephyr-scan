@@ -1078,6 +1078,30 @@ STORED entries work. Real archives use NORMAL or better, so using it would retur
 undecompressed bytes while reporting success, which is worse for a scanning
 gateway than refusing.
 
+### Shared distribution boundary checks
+
+`rule_dist` and `model_dist` implement the same shape of mechanism — fetch a
+signed manifest, verify it, install atomically — and a redundancy audit
+(`docs/design-redundancy-audit-2026-12-28.md`, §1) found several pieces
+implemented twice.
+
+Not all of it was: `model_dist` already imports `sha256_hex` and
+`hmac_sha256_hex` from `rule_dist`, and both use `acl::constant_time_eq`, so the
+crypto primitives were never duplicated. What was duplicated, **byte for byte**,
+is the path-traversal boundary applied to manifest entry names. It now lives in
+`src/pipeline/dist_common.rs` and both channels call it, supplying only their
+own extension policy.
+
+This mattered beyond tidiness. These are security checks on untrusted input: a
+distribution manifest comes from a directory or an HTTP endpoint that whoever
+can write to the distribution source controls. Two copies had to stay in step
+with nothing making them.
+
+Consolidating it exposed a real gap. Removing the traversal check from the
+shared function failed the rule channel's test and **every model_dist test still
+passed** — the model channel's path-traversal boundary had never been tested at
+all. Three tests now cover it, and re-injecting the fault fails all three suites.
+
 ### Detection switches are independent
 
 Each detection layer is disabled by its own switch and by nothing else. Two
