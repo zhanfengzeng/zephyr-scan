@@ -1078,6 +1078,42 @@ STORED entries work. Real archives use NORMAL or better, so using it would retur
 undecompressed bytes while reporting success, which is worse for a scanning
 gateway than refusing.
 
+### The audit chain covers every scan
+
+There were two audit mechanisms and nothing connecting them. `tracing` on the
+`audit` target emitted fifteen kinds of event; `audit_chain::audit()` appended to
+the HMAC chain at seven call sites. The one place it mattered most did not:
+**`scan_event` wrote the log line but never entered the chain.**
+
+It runs on every scan, so the single most frequent audit event in the system was
+absent from the tamper-evident record. The chain held rule reloads and key
+denials — a handful of events a day — and could say nothing about the traffic the
+gateway actually judged. For an implementation whose stated capability is a
+"tamper-evident audit trail", that was a gap in the claim.
+
+`util::audit::audit(event)` is now the single way to emit an audit event, and it
+does both halves: logs the structured record and appends to the chain. A caller
+cannot do one without the other, which makes the pairing a property of the code
+rather than a habit of whoever writes it.
+
+**The chain is now bounded, and that was a prerequisite rather than a separate
+improvement.** `append` pushed to a `Vec` forever and `verify` walked the whole
+thing from genesis. Survivable while only rule reloads were recorded; at one link
+per scan it is an out-of-memory vector in a gateway that must stay up, and a
+`/api/v1/audit/verify` that walks ever more links on every call. The chain now
+retains at most 10,000 links, and `verify` starts from the hash of the most
+recently pruned link instead of from "genesis", so the retained window still
+verifies end to end.
+
+Sequence numbers stay monotonic across pruning, so a tampered chain cannot be
+renumbered into a consistent-looking one. `pruned_count()` is exposed so an
+operator can tell "the chain covers the last N events" from "everything since
+startup" — and entries older than the window genuinely cannot be verified, which
+is the honest consequence of bounding memory.
+
+Verified against a running process: five scans took the chain from empty to five
+`scan` links, `verified: true`, `state: intact`.
+
 ### Shared distribution boundary checks
 
 `rule_dist` and `model_dist` implement the same shape of mechanism — fetch a

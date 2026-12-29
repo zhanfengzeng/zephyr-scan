@@ -291,13 +291,7 @@ pub(crate) async fn rules_lint() -> impl IntoResponse {
 pub(crate) fn audit_verify_json(chain: &crate::util::audit_chain::AuditChain) -> serde_json::Value {
     let len = chain.len();
     let result = chain.verify();
-    let recent = chain
-        .links()
-        .iter()
-        .rev()
-        .take(10)
-        .cloned()
-        .collect::<Vec<_>>();
+    let recent = chain.links().rev().take(10).cloned().collect::<Vec<_>>();
     serde_json::json!({
         "chain_length": len,
         // P0-1: an empty chain is NOT "verified" — "never recorded" is

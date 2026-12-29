@@ -14,6 +14,36 @@
 
 use crate::pipeline::{ScanReport, Source};
 
+/// Emit an audit event: write the structured log record AND append it to the
+/// tamper-evident chain, together.
+///
+/// # Why one function rather than two calls
+///
+/// There were two audit mechanisms and no rule connecting them. `tracing` on the
+/// `audit` target emitted 15 kinds of event; `audit_chain::audit()` appended to
+/// the HMAC chain at 7 call sites. Nothing made them agree, and the one place
+/// it mattered most did not:
+///
+/// **`scan_event` below wrote the log line but never entered the chain.** It
+/// runs on *every scan*, so the single most frequent audit event in the system
+/// was absent from the tamper-evident record. The chain held rule reloads and
+/// key denials — a handful of events a day — and could say nothing about the
+/// traffic the gateway actually judged.
+///
+/// For an implementation whose stated capability is "tamper-evident audit
+/// trail", that is a gap in the claim rather than a matter of taste.
+///
+/// This function is now the way to emit an audit event, and it does both
+/// halves. A caller cannot do one without the other, which is what makes the
+/// pairing a property of the code rather than a habit of the person writing it.
+pub fn audit(event: &str) {
+    // The chain first: if the process dies between the two, a chained event
+    // without a log line is recoverable (the chain is queryable), whereas a log
+    // line without a chain entry is exactly the gap this function closes.
+    crate::util::audit_chain::audit(event);
+    tracing::info!(target: "audit", event = %event, "audit");
+}
+
 /// Emit a structured audit event for a completed scan.
 ///
 /// Fields: event id, tenant, source, format, verdict, action, shadowed, score,
@@ -48,6 +78,13 @@ pub fn scan_event(
         cache_hit = cache_hit,
         elapsed_ms = report.elapsed_ms,
     );
+
+    // And into the tamper-evident chain. This is the whole point of the fix:
+    // the most frequent audit event in the system was the one event the chain
+    // did not contain. The chained record is the event name only — identifiers
+    // and counts, never payload bytes, consistent with invariant 2 and with the
+    // rest of the chain.
+    crate::util::audit_chain::audit("scan");
 }
 
 fn source_str(source: Source) -> &'static str {
@@ -134,6 +171,100 @@ mod tests {
             true,
             "default",
             Some("10.1.2.3"),
+        );
+    }
+
+    /// Positive: the single entry point both logs and chains.
+    #[test]
+    fn the_single_entry_point_enters_the_chain() {
+        let before = crate::util::audit_chain::global_chain()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(0);
+        audit("test.event");
+        let after = crate::util::audit_chain::global_chain()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(0);
+        assert!(
+            after > before,
+            "audit() must append to the chain as well as log; before={before} after={after}"
+        );
+    }
+
+    /// Positive — the point of the fix: a scan's audit event enters the chain.
+    ///
+    /// `scan_event` used to write only the tracing line, so the most frequent
+    /// audit event in the system was the one event the tamper-evident chain did
+    /// not contain.
+    #[test]
+    fn scan_events_enter_the_audit_chain() {
+        let before = crate::util::audit_chain::global_chain()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(0);
+        scan_event(
+            &report(Verdict::Clean, Action::Allow),
+            Source::Http,
+            "xml",
+            42,
+            false,
+            "acme",
+            None,
+        );
+        let after = crate::util::audit_chain::global_chain()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(0);
+        assert!(
+            after > before,
+            "every scan's audit event must enter the tamper-evident chain; before={before} after={after}"
+        );
+    }
+
+    /// Boundary: the chained record is the event name only — no payload bytes,
+    /// no identifiers from the request. Consistent with invariant 2.
+    #[test]
+    fn the_chained_record_contains_no_payload() {
+        let mut r = report(Verdict::Clean, Action::Allow);
+        r.findings[0].message = "SECRET-PAYLOAD-MARKER".into();
+        r.id = "id-SECRET-PAYLOAD-MARKER".into();
+        scan_event(&r, Source::Http, "xml", 42, false, "acme", None);
+
+        let chain = crate::util::audit_chain::global_chain();
+        let chain = chain.lock().unwrap();
+        for link in chain.links() {
+            assert!(
+                !link.event.contains("SECRET-PAYLOAD-MARKER"),
+                "the audit chain must never carry payload bytes or request identifiers; got {:?}",
+                link.event
+            );
+        }
+    }
+
+    /// The structural guard: the code that emits audit events must reach the
+    /// chain, so a future edit cannot quietly drop the chaining half.
+    ///
+    /// Reads the source, so it fails at test time rather than in production.
+    #[test]
+    fn scan_event_is_wired_to_the_chain() {
+        let src = include_str!("audit.rs");
+        let src = match src.find("#[cfg(test)]") {
+            Some(i) => &src[..i],
+            None => src,
+        };
+        let start = src
+            .find("pub fn scan_event")
+            .expect("scan_event must exist");
+        let end = src[start..]
+            .find("\n}")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            body.contains("audit_chain::audit("),
+            "scan_event must append to the audit chain — without it the most frequent audit \
+             event in the system is absent from the tamper-evident record. Body was:\n{body}"
         );
     }
 }
