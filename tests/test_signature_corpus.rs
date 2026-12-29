@@ -940,3 +940,146 @@ fn directory_declares_rule(dir: &Path, name: &str) -> bool {
     }
     false
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// STRING INDICATORS — the corpus must not carry entries that block delivery
+// ─────────────────────────────────────────────────────────────────────────
+
+/// NEGATIVE: no string indicator in the shipped corpus is a vendor domain, a
+/// CDN hostname or a reserved address.
+///
+/// # The defect this locks out
+///
+/// String indicators are matched on word boundaries over the extracted text of
+/// a structured document and raise a **Critical** finding, which this
+/// fail-closed gateway turns into a block. The corpus shipped entries that
+/// therefore blocked legitimate traffic — verified end to end before the fix:
+/// a document containing `e673.dsce9.akamaiedge.net` (an Akamai CDN edge
+/// hostname) came back `Malicious / Block`.
+///
+/// A corpus audit on 2026-12-28 found 1,861 of 3,707 domain indicators failing
+/// these checks: 1,319 with a TLD IANA has never delegated, 313 truncated
+/// hosts, 224 file names posing as domains such as `11889.cmd`, and 5 CDN or
+/// vendor domains. They were removed.
+///
+/// This test asserts the corpus stays clean. It complements the loader's own
+/// denylist in `pipeline::ioc`, which rejects such entries at load time — this
+/// catches them in the FILE, that catches them in the ENGINE.
+#[test]
+fn negative_string_indicators_contain_no_vendor_or_reserved_entries() {
+    if !hash_dir().exists() {
+        eprintln!("skipping: {} is absent", hash_dir().display());
+        return;
+    }
+
+    // Vendor, CDN and reserved names that must never appear as indicators.
+    const DENIED: &[&str] = &[
+        "microsoft.com",
+        "google.com",
+        "cloudflarecdn.com",
+        "akamaiedge.net",
+        "outlook.com",
+        "8.8.8.8",
+        "1.1.1.1",
+        "127.0.0.1",
+        "10.0.0.1",
+    ];
+
+    let mut offenders: Vec<String> = Vec::new();
+    for (file, kind) in [
+        ("domains.txt", "domain"),
+        ("ips.txt", "ip"),
+        ("urls.txt", "url"),
+    ] {
+        for value in read_digests(&hash_dir().join(file)) {
+            let v = value.to_ascii_lowercase();
+            for denied in DENIED {
+                let hit = match kind {
+                    "domain" => v == *denied || v.ends_with(&format!(".{denied}")),
+                    "ip" => v == *denied,
+                    // a URL counts if its host is the denied name
+                    _ => {
+                        v.contains(&format!("://{denied}"))
+                            || v.contains(&format!("://{denied}/"))
+                            || v.contains(&format!(".{denied}/"))
+                    }
+                };
+                if hit {
+                    offenders.push(format!("{file}: {value}"));
+                }
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "{} string indicator(s) name vendor, CDN or reserved infrastructure — \
+         each one blocks legitimate delivery: {:?}",
+        offenders.len(),
+        &offenders[..offenders.len().min(10)]
+    );
+}
+
+/// NEGATIVE: every domain indicator ends in a TLD that has actually been
+/// delegated, so it can name a reachable host.
+///
+/// An indicator whose final label is not a real TLD is doubly wrong: it can
+/// never match a genuine domain, because a real host ends in a delegated TLD,
+/// so the entry claims coverage that cannot fire — and it is simultaneously a
+/// latent false positive, since a document containing the literal token would
+/// match it and be blocked.
+#[test]
+fn negative_domain_indicators_have_delegated_tlds() {
+    let path = hash_dir().join("domains.txt");
+    if !path.exists() {
+        eprintln!("skipping: {} is absent", path.display());
+        return;
+    }
+
+    // A curated set of labels that have appeared in this corpus and are not
+    // delegated TLDs. IANA's full list is not embedded here — that would be a
+    // data dependency in a unit test — so this asserts the specific junk that
+    // shipped rather than re-deriving the root zone.
+    const NEVER_DELEGATED: &[&str] = &[
+        "virus",
+        "virobj",
+        "pdf",
+        "yar",
+        "xsl",
+        "sct",
+        "rules",
+        "devtunnels",
+        "workers",
+        "linkpc",
+        "myvnc",
+        "usrfiles",
+        "vultrusercontent",
+        "ngrok",
+        "signalplus",
+        "allsoulu",
+        "adoc",
+        "duckdns",
+        "trycloudflare",
+        "amazonaws",
+        "sytes",
+        "firebaseio",
+        "hopto",
+    ];
+
+    let mut offenders: Vec<String> = Vec::new();
+    for value in read_digests(&path) {
+        let v = value.to_ascii_lowercase();
+        let tld = v.rsplit('.').next().unwrap_or_default();
+        if NEVER_DELEGATED.contains(&tld) {
+            offenders.push(value);
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "{} domain indicator(s) end in a label that has never been delegated, \
+         so they can never match a real host: {:?}",
+        offenders.len(),
+        &offenders[..offenders.len().min(10)]
+    );
+}

@@ -207,11 +207,158 @@ pub fn string_ioc_count() -> usize {
         .unwrap_or(0)
 }
 
+/// Domains that must never be loaded as indicators, whatever the corpus file says.
+///
+/// # Why the loader needs its own guard
+///
+/// String indicators are matched on word boundaries over the **extracted
+/// text** of a structured document, and a hit raises a **Critical** finding —
+/// which, in a fail-closed gateway, blocks delivery. Until now the only
+/// denylist lived in the signatures repository's harvest script, so anyone who
+/// hand-edited `domains.txt` could put `microsoft.com` in it and block every
+/// document that so much as mentioned Microsoft. The loader checked shape
+/// only, and `microsoft.com` is a perfectly well-shaped domain.
+///
+/// That is a fleet-wide false positive reachable by editing one line of a
+/// data file, so the guard belongs here as well: defence in depth, and the
+/// last gate before an indicator can block traffic.
+///
+/// The list mirrors the harvester's `DOMAIN_DENYLIST` — vendor infrastructure,
+/// CDN and edge hostnames, and the reserved names from RFC 2606. A hit is
+/// rejected at load time and logged, so a hand-edited corpus is visible rather
+/// than silently effective.
+const DOMAIN_DENYLIST: &[&str] = &[
+    // RFC 2606 / reserved
+    "example.com",
+    "example.org",
+    "example.net",
+    "localhost",
+    "invalid",
+    // vendor infrastructure
+    "microsoft.com",
+    "microsoft.net",
+    "windowsupdate.com",
+    "office.com",
+    "live.com",
+    "microsoftonline.com",
+    "outlook.com",
+    "office365.com",
+    "msn.com",
+    "bing.com",
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "gmail.com",
+    "youtube.com",
+    "android.com",
+    "apple.com",
+    "icloud.com",
+    "amazon.com",
+    "amazonaws.com",
+    "cloudfront.net",
+    "cloudflare.com",
+    "cloudflarecdn.com",
+    "akamai.com",
+    "akamaiedge.net",
+    "akamaihd.net",
+    "akamaitechnologies.com",
+    "edgekey.net",
+    "edgesuite.net",
+    "fastly.net",
+    "fastlylb.net",
+    "llnwd.net",
+    "github.com",
+    "githubusercontent.com",
+    "gitlab.com",
+    "wikipedia.org",
+    "mozilla.org",
+    "apache.org",
+    "python.org",
+    "rust-lang.org",
+    "cisco.com",
+    "twitter.com",
+    "x.com",
+    "facebook.com",
+    "linkedin.com",
+    "yahoo.com",
+];
+
+/// Whether `domain` is on the denylist, exactly or as a subdomain of a listed
+/// entry. Denylisting `twitter.com` also rejects `api.twitter.com`, matching
+/// the harvester's behaviour.
+fn domain_is_denylisted(domain: &str) -> bool {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    let parts: Vec<&str> = d.split('.').collect();
+    for i in 0..parts.len() {
+        let candidate = parts[i..].join(".");
+        if DOMAIN_DENYLIST.contains(&candidate.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `ip` is an address that must never be an indicator: reserved,
+/// private, loopback, multicast, link-local, unspecified — and the public DNS
+/// resolvers that appear in ordinary configuration text, where a match would
+/// be an immediate fleet-wide false positive.
+fn ip_is_denylisted(ip: &std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || o[0] == 0                                    // this-network
+                || (o[0] == 100 && (64..=127).contains(&o[1]))  // CGNAT
+                || (o[0] == 192 && o[1] == 0)                   // TEST-NET / GWARD
+                || (o[0] == 198 && matches!(o[1], 18 | 19 | 51 | 100))
+                || (o[0] == 203 && o[1] == 0)                   // TEST-NET-3
+                || o[0] >= 224                                  // reserved + multicast
+                || matches!(
+                    v4.to_string().as_str(),
+                    // public resolvers named in ordinary configuration text
+                    "8.8.8.8"
+                        | "8.8.4.4"
+                        | "1.1.1.1"
+                        | "1.0.0.1"
+                        | "9.9.9.9"
+                        | "149.112.112.112"
+                        | "208.67.222.222"
+                        | "208.67.220.220"
+                        | "223.5.5.5"
+                        | "223.6.6.6"
+                        | "114.114.114.114"
+                        | "119.29.29.29"
+                        | "182.254.116.116"
+                        | "77.88.8.8"
+                        | "77.88.8.1"
+                )
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Basic shape validation per kind — a malformed indicator never matches
 /// and would silently claim coverage.
+///
+/// Shape alone is not enough. See [`DOMAIN_DENYLIST`] and
+/// [`ip_is_denylisted`]: a well-formed vendor domain or a public DNS resolver
+/// would still block legitimate traffic, so those are rejected here too.
 fn valid_indicator(kind: &str, v: &str) -> bool {
     match kind {
-        "ip" => v.parse::<std::net::IpAddr>().is_ok(),
+        "ip" => match v.parse::<std::net::IpAddr>() {
+            Ok(ip) => !ip_is_denylisted(&ip),
+            Err(_) => false,
+        },
         "domain" => {
             !v.is_empty()
                 && v.len() <= 253
@@ -219,8 +366,26 @@ fn valid_indicator(kind: &str, v: &str) -> bool {
                 && v.split('.').count() >= 2
                 && v.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+                && !domain_is_denylisted(v)
         }
-        "url" => v.contains("://") && v.len() <= 2048 && !v.chars().any(|c| c.is_whitespace()),
+        "url" => {
+            if !(v.contains("://") && v.len() <= 2048 && !v.chars().any(|c| c.is_whitespace())) {
+                return false;
+            }
+            // The host is what the indicator actually keys on, so a URL whose
+            // host is denylisted is denylisted too.
+            let after_scheme = v.split_once("://").map(|(_, r)| r).unwrap_or("");
+            let authority = after_scheme.split('/').next().unwrap_or("");
+            let host_port = authority.rsplit('@').next().unwrap_or("");
+            let host = host_port.split(':').next().unwrap_or("");
+            if host.is_empty() {
+                return false;
+            }
+            match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => !ip_is_denylisted(&ip),
+                Err(_) => !domain_is_denylisted(host),
+            }
+        }
         _ => false,
     }
 }
@@ -568,5 +733,176 @@ mod tests {
         assert_eq!(d[0].1.len(), 32);
         assert_eq!(d[1].1.len(), 40);
         assert_eq!(d[2].1.len(), 64);
+    }
+
+    // ── loader denylist: the last gate before an indicator can block ──────
+    //
+    // String indicators are matched on word boundaries over the extracted text
+    // of a structured document and raise a Critical finding, which a
+    // fail-closed gateway turns into a block. Before these tests, the only
+    // denylist lived in the signatures repository's harvest script, so
+    // hand-editing domains.txt could block every document that mentioned
+    // Microsoft. valid_indicator checked shape only.
+
+    /// Positive: an ordinary malicious indicator is accepted by the loader.
+    #[test]
+    fn denylist_accepts_ordinary_malicious_indicators() {
+        assert!(valid_indicator("domain", "evil-c2.ru"));
+        assert!(valid_indicator("domain", "malware-host.example-c2.net"));
+        assert!(valid_indicator("ip", "185.141.27.249"));
+        assert!(valid_indicator("url", "http://evil-c2.ru/x.dll"));
+        assert!(valid_indicator("url", "https://185.141.27.249:8443/gate"));
+    }
+
+    /// Negative: a vendor domain is rejected even though it is perfectly
+    /// well-shaped — this is the case that used to slip through.
+    #[test]
+    fn denylist_rejects_vendor_domains_despite_valid_shape() {
+        // Each of these is a well-shaped domain — non-empty, <= 253 chars, no
+        // scheme, two or more labels, legal characters. Shape alone would accept
+        // every one of them, which is precisely why the denylist is needed.
+        for d in [
+            "microsoft.com",
+            "google.com",
+            "e673.dsce9.akamaiedge.net",
+            "cloudflarecdn.com",
+            "smtp-mail.outlook.com",
+            "api.twitter.com",
+            "sub.domain.microsoft.com",
+        ] {
+            assert!(
+                !valid_indicator("domain", d),
+                "{d} must never load as an indicator — a match blocks delivery \
+                 for every document that mentions it"
+            );
+        }
+    }
+
+    /// Negative: reserved and public-resolver addresses are rejected.
+    #[test]
+    fn denylist_rejects_reserved_and_public_resolver_ips() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.1",
+            "172.16.5.5",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "100.64.0.1",
+            "8.8.8.8",
+            "1.1.1.1",
+            "9.9.9.9",
+            "223.5.5.5",
+        ] {
+            assert!(
+                !valid_indicator("ip", ip),
+                "{ip} must never load as an indicator"
+            );
+        }
+    }
+
+    /// Negative: a URL whose HOST is denylisted is rejected, even though the
+    /// URL as a whole is well-formed.
+    #[test]
+    fn denylist_rejects_urls_with_denylisted_hosts() {
+        assert!(!valid_indicator("url", "http://microsoft.com/download"));
+        assert!(!valid_indicator(
+            "url",
+            "https://e673.dsce9.akamaiedge.net/asset.js"
+        ));
+        assert!(!valid_indicator("url", "http://8.8.8.8/"));
+        assert!(!valid_indicator(
+            "url",
+            "https://user@cloudflarecdn.com:8443/x"
+        ));
+    }
+
+    /// Positive: reserved TLDs and file-name shapes are still rejected on shape
+    /// grounds, and a real host that merely looks unusual is still accepted.
+    #[test]
+    fn denylist_keeps_legitimate_unusual_hosts() {
+        for d in [
+            "corp-microsoft.com",
+            "microsoft-home-en.com",
+            "evil.duckdns.org",
+        ] {
+            assert!(
+                valid_indicator("domain", d),
+                "{d} is a real indicator and must load"
+            );
+        }
+        assert!(!valid_indicator("domain", "payload.dll"));
+        assert!(!valid_indicator("domain", "evil.onion"));
+    }
+
+    /// Switch: the whole string-IOC layer is off when ioc_enabled is false, so
+    /// a denylist miss cannot block traffic either.
+    #[test]
+    fn denylist_is_unreachable_when_ioc_disabled() {
+        let mut cfg = cfg();
+        cfg.ioc_enabled = false;
+        assert!(match_strings("see microsoft.com now", &[], &cfg).is_empty());
+    }
+
+    /// Boundary: empty, whitespace and single-label inputs are rejected without
+    /// panicking, and the denylist check does not overreach into them.
+    #[test]
+    fn denylist_handles_boundary_inputs() {
+        assert!(!valid_indicator("domain", ""));
+        assert!(!valid_indicator("domain", "   "));
+        assert!(!valid_indicator("domain", "localhost"));
+        assert!(!valid_indicator("domain", "com"));
+        assert!(!valid_indicator("ip", ""));
+        assert!(!valid_indicator("ip", "not-an-ip"));
+        assert!(!valid_indicator("url", ""));
+        assert!(!valid_indicator("url", "no-scheme-here"));
+        // an unknown kind is never valid, whatever its contents
+        assert!(!valid_indicator("bogus", "evil-c2.ru"));
+    }
+
+    /// End-to-end: a denylisted entry in a corpus file is dropped at load, so
+    /// it can never reach the matcher. This is the hand-edited-domains.txt
+    /// scenario the guard exists for.
+    #[test]
+    fn denylisted_entries_in_a_corpus_file_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("domains.txt"),
+            "evil-c2.ru\nmicrosoft.com\ne673.dsce9.akamaiedge.net\ncloudflarecdn.com\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("ips.txt"),
+            "185.141.27.249\n8.8.8.8\n127.0.0.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("urls.txt"),
+            "http://evil-c2.ru/a.dll\nhttp://microsoft.com/b\n",
+        )
+        .unwrap();
+
+        let loaded = load_string_iocs(dir.path());
+        assert_eq!(
+            loaded, 3,
+            "only the three legitimate indicators should load; got {loaded}"
+        );
+
+        let cfg = cfg();
+        let text = "a document mentioning microsoft.com and e673.dsce9.akamaiedge.net and 8.8.8.8";
+        let findings = match_strings(text, &[], &cfg);
+        assert!(
+            findings.is_empty(),
+            "denylisted indicators must not be loaded, so they cannot fire: {:?}",
+            findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        );
+
+        // …while the real indicator in the same corpus still works.
+        let hits = match_strings("payload at evil-c2.ru", &[], &cfg);
+        assert!(
+            hits.iter().any(|f| f.rule_id == "ioc.domain_match"),
+            "the legitimate indicator in the same file must still match"
+        );
     }
 }
